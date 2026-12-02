@@ -9,13 +9,13 @@ import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from xml.dom import minidom
 
 from aristotlelib import local_file_utils
 from aristotlelib.ci import location
 from aristotlelib.ci.results import (
     NEVER_STARTED_REASON,
     PROOF_CHECK_FAILED_REASON,
+    STATEMENT_CHECK_FAILED_REASON,
     STOPPED_REASON,
     UNCHECKED_NOTE,
     UNCHECKED_PROOFS_NOTE,
@@ -55,6 +55,8 @@ def _failure_text(result: PropertyResult, workspace: Path | None, run_summary: s
     where = location.describe(declaration, workspace) if declaration else None
     if where:
         lines.append(f"Source: {where}")
+    if result.statement_failure is not None:
+        lines.extend(["", result.statement_failure.reason])
     if result.requested and result.requested != result.description:
         lines.extend(["", f"Requested: {result.requested}"])
     if result.assumptions:
@@ -67,7 +69,7 @@ def _failure_text(result: PropertyResult, workspace: Path | None, run_summary: s
         lines.extend(["", *artifacts])
     if run_summary:
         heading = "Aristotle's summary of the run" + (
-            "" if result.expect_refuted else ", which usually names the counterexample"
+            "" if result.expect_refuted or result.statement_failure else ", which usually names the counterexample"
         )
         lines.extend(["", f"{heading}:", run_summary])
     return "\n".join(lines)
@@ -84,6 +86,10 @@ def _no_verdict_message(result: PropertyResult, results: RunResults) -> str:
         return results.not_registered_reason
     if result.declaration.failure_reason == DeclarationFailureReason.PROOF_CHECK_FAILED:
         return f"Unresolved: {PROOF_CHECK_FAILED_REASON}"
+    if result.declaration.failure_reason == DeclarationFailureReason.STATEMENT_CHECK_FAILED:
+        error = (result.declaration.failure_message or "").strip()
+        said = f"{STATEMENT_CHECK_FAILED_REASON.removesuffix('.')}: {error}" if error else STATEMENT_CHECK_FAILED_REASON
+        return f"Unresolved: {said}"
     if reason := result.failure_reason:
         return f"Unresolved ({reason}): the run stopped before reaching a verdict."
     message = f"In progress. {results.in_progress_reason}"
@@ -95,8 +101,8 @@ def _add_testcase(suite: ET.Element, result: PropertyResult, results: RunResults
     declaration = result.declaration
     path = location.reported_path(declaration) if declaration and result.requested is None else None
     attributes = {"name": result.name, "classname": path or SUITE_NAME}
-    if declaration and declaration.source_file:
-        attributes["file"] = results.path_prefix + declaration.source_file
+    if declaration and (source := location.contained(declaration.source_file)):
+        attributes["file"] = results.path_prefix + source
         line = location.line_in_checkout(declaration, workspace)
         if line:
             attributes["line"] = str(line)
@@ -104,8 +110,13 @@ def _add_testcase(suite: ET.Element, result: PropertyResult, results: RunResults
     testcase = ET.SubElement(suite, "testcase", attributes)
 
     if result.failed:
-        # A proof the manifest didn't expect says so; its description is what was proved.
-        message = f"{result.name} {result.label}" if result.expect_refuted else result.description
+        # A proof the manifest didn't expect says so, as does a lean statement's failure; else its description says what
+        # failed.
+        message: str | None = result.description
+        if result.statement_failure is not None:
+            message = f"{result.name} {result.label}: {result.statement_failure.reason}"
+        elif result.expect_refuted:
+            message = f"{result.name} {result.label}"
         failure = ET.SubElement(
             testcase, "failure", {"message": message or f"{result.name} {result.label}", "type": result.label}
         )
@@ -196,9 +207,12 @@ def build_root(results: RunResults, workspace: Path | None = None) -> ET.Element
 
 
 def to_string(results: RunResults, workspace: Path | None = None) -> str:
-    """Render results as pretty-printed JUnit XML."""
-    raw = ET.tostring(build_root(results, workspace), encoding="unicode")
-    return minidom.parseString(raw).toprettyxml(indent="  ")
+    """Render results as pretty-printed JUnit XML, every attribute's line breaks kept, on every Python."""
+    root = build_root(results, workspace)
+    # Not minidom's toprettyxml(): before 3.13 it writes an attribute's line breaks as they are, which parsers read as
+    # spaces.
+    ET.indent(root, space="  ")
+    return f'<?xml version="1.0" ?>\n{ET.tostring(root, encoding="unicode")}\n'
 
 
 def write(results: RunResults, destination: Path, workspace: Path | None = None, checkout: Iterable[Path] = ()) -> None:

@@ -33,10 +33,16 @@ def escape_controls(text: str) -> str:
     return _CONTROL.sub(_escape, text.replace("\r\n", "\n"))
 
 
+def on_one_line(text: str) -> str:
+    """escape_controls(``text``), with each line break shown as ``\\n`` too, so that it keeps to one line."""
+    return escape_controls(text).replace("\n", "\\n")
+
+
 def printable(text: str) -> str:
     """escape_controls(``text``), with no line a CI system would run as a command.
 
-    ``##vso[`` and ``##teamcity[`` take a zero-width space; on GitHub Actions a backslash also goes before a line's
+    ``##vso[`` and ``##teamcity[`` take a zero-width space; wherever GITHUB_ACTIONS is set, ``false`` included, as
+    GitHub's runner reads a step's log whatever the step's environment says, a backslash also goes before a line's
     leading ``::``, and after every ``##[`` that could name a command, as _BRACKETED_COMMAND tells.
     """
     text = _LOGGING_COMMAND.sub("##\\1\u200b[", escape_controls(text))

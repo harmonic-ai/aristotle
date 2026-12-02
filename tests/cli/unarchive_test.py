@@ -105,7 +105,7 @@ def test_unarchive_finds_an_archived_project_by_name_and_brings_it_back(api_serv
 
     lookup, unarchive = sent
     assert (lookup.method, lookup.url.path) == ("GET", f"/api/v{api_request.API_VERSION}/project")
-    assert parse_qs(lookup.url.query.decode()) == {"limit": ["100"], "archived": ["true"]}
+    assert parse_qs(lookup.url.query.decode()) == {"limit": ["100"], "archived": ["true"], "name": ["Old fifo"]}
     assert (unarchive.method, unarchive.url.path) == (
         "POST",
         f"/api/v{api_request.API_VERSION}/project/{PROJECT_ID}/unarchive",

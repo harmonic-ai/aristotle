@@ -1,5 +1,6 @@
 """Reading and validating ``aristotle.toml``, the properties ``aristotle ci`` checks."""
 
+import codecs
 import dataclasses
 import math
 import re
@@ -15,6 +16,10 @@ MANIFEST_NAME = "aristotle.toml"
 MAX_WALL_TIME_SECONDS = 7 * 24 * 60 * 60
 """A week: far beyond any real run, and small enough that the deadline arithmetic stays finite."""
 
+MAX_LISTED_PROPERTIES = 100
+"""The most properties the log names of the manifest's before the run, of those without a verdict, and of the ids
+a warning or an error names; it counts the rest."""
+
 _ID = re.compile(r"[A-Za-z0-9_-]+")
 """A property id: the characters of a TOML bare key."""
 
@@ -29,6 +34,9 @@ class Kind(str, Enum):
     C_FUNCTION_NO_UB = "c_function_no_ub"
     """A C function, named by ``identifier``, that must have no undefined behavior."""
 
+    LEAN = "lean"
+    """A Lean statement Aristotle published, named by ``identifier`` in ``file``, which is committed unchanged."""
+
     def __str__(self) -> str:
         return self.value
 
@@ -38,11 +46,39 @@ STATEMENT_KEYS = {
     Kind.NATURAL_LANGUAGE: "property",
     Kind.SVA: "identifier",
     Kind.C_FUNCTION_NO_UB: "identifier",
+    Kind.LEAN: "identifier",
 }
 
 _TOP_LEVEL_KEYS = ("repo_id", "check", "requested_properties")
 _CHECK_KEYS = ("enable_proof_repair", "max_wall_time_seconds", "max_cost_dollars")
-_PROPERTY_KEYS = ("kind", "property", "identifier", "assumptions", "expect", "property_result_id")
+_PROPERTY_KEYS = ("kind", "property", "identifier", "file", "assumptions", "expect", "property_result_id")
+
+LEAN_SUFFIX = ".lean"
+"""The suffix of a ``lean`` property's ``file``."""
+
+_GENERATED = (
+    "AristotleHWLib/",
+    "AristotleHWLib.lean",
+    "AristotleHWOut/",
+    "AristotleHWOut.lean",
+    "VeriLean/",
+    "VeriLean.lean",
+    "VeriLeanOut/",
+    "VeriLeanOut.lean",
+    "C2Lean/",
+    "C2lean/",
+    "Mir/",
+    "Mir.lean",
+    "Mir2Lean/",
+    "Aeneas/",
+    "SepLogic/Public.lean",
+    "SepLogic/Pure.lean",
+    "SepLogic/PublicGeneric.lean",
+    "Spec/Rust.lean",
+    "Spec/Rust/",
+)
+"""Where Aristotle's translators write the libraries and interfaces a run installs or generates from the code again,
+which a run must be free to rebuild, so they never go in read-only files."""
 
 EXPECT_REFUTED = "refuted"
 """The one value of a property's ``expect``: a deliberate counterexample, which passes while refuted."""
@@ -61,6 +97,9 @@ class RequestedProperty:
     """What the property is checked under, such as answers agreed with Aristotle; sent to the run with it."""
     expect_refuted: bool = False
     """``expect = "refuted"``: the property passes while it is refuted, and fails once it is proved."""
+    file: str | None = None
+    """Where a ``lean`` property's statement is, ``/``-separated and relative to the folder `aristotle ci` checks: the
+    path Aristotle published it at. None for any other kind."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -100,24 +139,38 @@ class ManifestError(Exception):
 
 
 def load(path: Path) -> Manifest:
-    """Read and validate the manifest at ``path``; raises FileNotFoundError when there is none, else ManifestError."""
+    """Read and validate the manifest at ``path``; raises FileNotFoundError when there is none, a file on the way to it
+    included, else ManifestError."""
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
         raise
+    except NotADirectoryError as e:
+        raise FileNotFoundError(e.errno, e.strerror, e.filename) from None
     except OSError as e:
         raise ManifestError(f"Cannot read {path}: {e.strerror or e}") from None
     try:
         # utf-8-sig: a byte-order mark from a Windows editor is not a TOML error worth failing a build on.
         text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise ManifestError(f"{path} is not UTF-8 text.") from None
+    except UnicodeDecodeError as e:
+        raise ManifestError(_not_utf8(path, raw, e)) from None
     try:
         document = tomllib.loads(text)
     # ValueError: a TOMLDecodeError, or an integer past int()'s digit limit; RecursionError: nesting past the stack.
     except (ValueError, RecursionError) as e:
         raise ManifestError(f"{path} is not valid TOML: {e}") from None
     return parse(document, path)
+
+
+def _not_utf8(path: Path, raw: bytes, error: UnicodeDecodeError) -> str:
+    """The error for the manifest at ``path``, whose bytes ``raw`` aren't UTF-8 from where ``error`` says: UTF-16 text,
+    by its byte-order mark, else the first byte that isn't, with its offset in the file and its line."""
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return f'{path} is UTF-16 text, as Windows Notepad saves "Unicode". Save it as UTF-8.'
+    # The error's offset counts from the end of a UTF-8 byte-order mark, which it leaves out of the bytes it holds.
+    offset = len(raw) - len(error.object) + error.start
+    line = raw.count(b"\n", 0, offset) + 1
+    return f"{path} is not UTF-8 text: byte 0x{raw[offset]:02x}, at offset {offset} on line {line}, isn't UTF-8."
 
 
 def parse(document: dict[str, Any], path: Path) -> Manifest:
@@ -158,7 +211,9 @@ def parse(document: dict[str, Any], path: Path) -> Manifest:
 def _unknown_keys(table: dict[str, Any], allowed: tuple[str, ...], prefix: str, problems: list[str]) -> None:
     for key in table:
         if key not in allowed:
-            problems.append(f"{prefix}{key}: unknown key; expected one of {', '.join(allowed)}")
+            # Repr for a key that isn't bare, as for an id, so that one with a line break stays on its line.
+            shown = key if is_valid_id(key) else repr(key)
+            problems.append(f"{prefix}{shown}: unknown key; expected one of {', '.join(allowed)}")
 
 
 def _optional_string(table: dict[str, Any], key: str, name: str, problems: list[str]) -> str | None:
@@ -248,12 +303,17 @@ def _property(property_id: str, entry: dict[str, Any], name: str, problems: list
         # Compared, as Kind(raw_kind) reprs a value it doesn't know, which can raise as _shown() says.
         kind = next((member for member in Kind if member.value == raw_kind), None)
         if kind is None:
-            problems.append(f"{name}.kind: {_shown(raw_kind)} is not one of {kinds}")
+            lowered = raw_kind.lower() if isinstance(raw_kind, str) else None
+            cased = any(member.value == lowered for member in Kind)
+            hint = f': kinds are lower case, as in kind = "{lowered}"' if cased else ""
+            problems.append(f"{name}.kind: {_shown(raw_kind)} is not one of {kinds}{hint}")
     if kind is None:
         # The statement the kind needs is unknown, so check whichever is given.
         for key in ("property", "identifier"):
             if key in entry:
                 _statement(entry[key], f"{name}.{key}", key, problems)
+        if "file" in entry:
+            _file(entry["file"], f"{name}.file", problems)
         return None
 
     key = STATEMENT_KEYS[kind]
@@ -266,6 +326,17 @@ def _property(property_id: str, entry: dict[str, Any], name: str, problems: list
     else:
         _statement(statement, f"{name}.{key}", key, problems)
 
+    file = None
+    if kind is Kind.LEAN:
+        if "file" not in entry:
+            problems.append(f"{name}.file: missing; kind {kind} needs the path Aristotle published its statement at")
+        else:
+            file = _file(entry["file"], f"{name}.file", problems)
+        if assumptions is not None:
+            problems.append(f"{name}.assumptions: not used by kind {kind}, whose statement states its own")
+    elif "file" in entry:
+        problems.append(f"{name}.file: not used by kind {kind}; only a {Kind.LEAN} property names a file")
+
     if len(problems) > before or not isinstance(statement, str):
         return None
     return RequestedProperty(
@@ -275,6 +346,7 @@ def _property(property_id: str, entry: dict[str, Any], name: str, problems: list
         property_result_id=property_result_id,
         assumptions=None if assumptions is None else assumptions.strip(),
         expect_refuted=expect == EXPECT_REFUTED,
+        file=file,
     )
 
 
@@ -284,6 +356,49 @@ def _statement(statement: object, label: str, key: str, problems: list[str]) -> 
         problems.append(f"{label}: must be a non-empty string")
     elif key == "identifier" and any(c.isspace() for c in statement):
         problems.append(f"{label}: must be a single name, with no spaces")
+
+
+def _file(value: object, label: str, problems: list[str]) -> str | None:
+    """``value`` as a ``lean`` property's ``file``, or None after noting why it isn't one: a path to a .lean file under
+    the folder `aristotle ci` checks, as Aristotle publishes one, ``/``-separated, with no ``.`` or ``..`` part."""
+    if not isinstance(value, str) or not value.strip():
+        problems.append(f"{label}: must be a non-empty string")
+        return None
+    parts = value.split("/")
+    if (
+        value != value.strip()
+        or "\\" in value
+        or value[1:2] == ":"
+        or any(part in ("", ".", "..") or part.lower().rstrip(". ") == ".git" for part in parts)
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value)
+    ):
+        problems.append(
+            f"{label}: must be a path under the folder `aristotle ci` checks, with / between folders and no . or .. "
+            "part, as Aristotle published it, such as Spec/Property.lean"
+        )
+        return None
+    # From the name's text, as Path.suffix reads a name that starts with dots differently from Python 3.14 on.
+    if not value.endswith(LEAN_SUFFIX) or parts[-1].strip(".") == "lean":
+        problems.append(f"{label}: must name a {LEAN_SUFFIX} file, such as Spec/Property.lean")
+        return None
+    if generated(value):
+        problems.append(
+            f"{label}: names a file Aristotle generates from the code, which every run builds again; name the file in "
+            "Spec/ that holds the statement"
+        )
+        return None
+    return value
+
+
+def generated(path: str) -> bool:
+    """Whether ``path`` is a library or an interface Aristotle generates from the code, which a run must be free to
+    build again."""
+    return path.startswith(_GENERATED)
+
+
+def is_valid_file(value: object) -> bool:
+    """Whether ``value`` can be a ``lean`` property's ``file``."""
+    return _file(value, "file", []) is not None
 
 
 def _shown(value: object) -> str:
@@ -346,6 +461,8 @@ def render(
             lines.append(_comment(notes[requested.id]))
         lines.append(f"[requested_properties.{requested.id}]")
         lines.append(f"kind = {_toml_string(requested.kind.value)}")
+        if requested.file is not None:
+            lines.append(f"file = {_toml_string(requested.file)}")
         lines.append(f"{STATEMENT_KEYS[requested.kind]} = {_toml_string(requested.statement)}")
         if requested.assumptions is not None:
             lines.append(f"assumptions = {_toml_string(requested.assumptions)}")

@@ -2,8 +2,8 @@
 
 ## Formal verification as a merge gate
 
-Aristotle proves the properties your team lists in `aristotle.toml` about your Verilog, C, and Rust on
-every pull request that could affect them, reported the same way your unit tests are.
+Aristotle proves the properties your team lists in `aristotle.toml` about your code on every
+pull request that could affect them, reported the same way your unit tests are.
 
 No new dashboard to check. No specialist to schedule. If a change breaks a property your
 team cares about, the build goes red and the engineer who wrote the change finds out on
@@ -82,15 +82,21 @@ identifier = "fifo.assert_no_overflow"
 [requested_properties.fifo_push_no_ub]
 kind = "c_function_no_ub"
 identifier = "fifo_push"
+
+[requested_properties.fifo_no_underflow]
+kind = "lean"
+file = "Spec/Property.lean"
+identifier = "Fifo.fifo_no_underflow"
 ```
 
 | Key | Meaning |
 |---|---|
 | `[requested_properties.<id>]` | One property; at least one is required. The id uses letters, digits, `_` and `-`. It names the test that reports the property and stays the same from run to run, so GitLab and Jenkins keep a history per property. |
-| `kind` | Required: `natural_language`, `sva` or `c_function_no_ub`. |
+| `kind` | Required: `natural_language`, `sva`, `c_function_no_ub` or `lean`. |
 | `property` | The property in plain language. `natural_language` only. |
-| `identifier` | One name, with no spaces: the labelled concurrent SystemVerilog assertion that must hold (`sva`), or the C function that must have no undefined behavior (`c_function_no_ub`). An `sva` property names an assertion written `<label>: assert property (...)`, by its label, optionally after its module (`fifo.a_no_overflow`). An immediate assertion (`assert (...)`, `assert #0`, `assert final`) or an unlabelled one can't be named: state it as `natural_language`. |
-| `assumptions` | Optional. What the property is checked under, in plain language, such as an answer to one of Aristotle's questions. It goes to the run with the property, and the log, the JUnit report and the job summary show it with the verdict, as "holds, assuming …" for an ordinary pass. It's the only place for such answers on an `sva` property, whose statement is the assertion's name. |
+| `identifier` | One name, with no spaces: the labelled concurrent SystemVerilog assertion that must hold (`sva`), or the C function that must have no undefined behavior (`c_function_no_ub`). An `sva` property names an assertion written `<label>: assert property (...)`, by its label, optionally after its module (`fifo.a_no_overflow`). An immediate assertion (`assert (...)`, `assert #0`, `assert final`) or an unlabelled one can't be named: state it as `natural_language`. For `lean`, the name of a Lean statement Aristotle published, as `aristotle property` shows it (`Fifo.fifo_no_underflow`). |
+| `file` | `lean` only, and required: the file Aristotle published the statement in, by its path from the folder the step checks, with `/` between folders (`Spec/Property.lean`). See [Lean statements](#lean-statements). |
+| `assumptions` | Optional. What the property is checked under, in plain language, such as an answer to one of Aristotle's questions. It goes to the run with the property, and the log, the JUnit report and the job summary show it with the verdict, as "holds, assuming …" for an ordinary pass. It's the only place for such answers on an `sva` property, whose statement is the assertion's name. Not for `lean`, whose statement states its own. |
 | `check.max_wall_time_seconds` | The time budget in whole seconds, from 1 to 604800 (a week). It applies when the `timeout` input, `--timeout` and `ARISTOTLE_TIMEOUT` are all unset; when this is unset too, the budget is 60 minutes. |
 | `expect` | Optional, and only `"refuted"`: a deliberate counterexample. A refutation of it passes, reported as `refuted, as expected`; a proof of it fails, as `unexpectedly proved: update the manifest`, since the counterexample is gone, usually because the bug was fixed. Without a checked verdict it has none, as any property. |
 | `repo_id`, `check.max_cost_dollars`, `check.enable_proof_repair`, `property_result_id` | Accepted but not yet enforced: a manifest may set them, and the log lists the ones it sets. `repo_id` and a property's `property_result_id` are non-empty strings, `max_cost_dollars` a positive number, and `enable_proof_repair` `true` or `false`. |
@@ -105,7 +111,7 @@ before anything is uploaded, and the error names every problem under its dotted 
 
 ```
 ERROR - /workspace/aristotle.toml is not valid:
-  requested_properties.fifo_no_overflow.identifer: unknown key; expected one of kind, property, identifier, assumptions, expect, property_result_id
+  requested_properties.fifo_no_overflow.identifer: unknown key; expected one of kind, property, identifier, file, assumptions, expect, property_result_id
   requested_properties.fifo_no_overflow.identifier: missing; kind sva needs it
 ```
 
@@ -124,20 +130,26 @@ modules matter most), and proposes properties. The command writes them to `arist
 under the id Aristotle chose and a comment naming the code it is about, and lists them. A property is `natural_language`,
 and its statement names the file it is about, and the Verilog module, adding them when Aristotle
 didn't; a list number from a prompt, as in `(1) No overflow: …`, is dropped, and so is a lead-in
-from Aristotle's report, `Suggested:` or `Claim that`. A property on a
+from Aristotle's report: `Suggested:` or `Suggestion:`, either with `(not requested)`,
+`(unrequested)` or `(optional)` before the colon, or `Claim that`. A property on a
 labelled SystemVerilog assertion already in the code is written as `sva`, naming that assertion,
 when it says it is that assertion: its name ends with the label, or its description opens by
-saying the assertion holds. What a property holds under, such as an answer you gave, goes under
-its `assumptions`. Aristotle is asked to propose rather than prove, but it may check
+saying the assertion holds. A property whose statement the run published in Lean is written as
+`lean` instead, even one on a labelled assertion, and the file it is in is saved: see
+[Lean statements](#lean-statements). What a property holds
+under, such as an answer you gave, goes under its `assumptions`. Aristotle is asked to propose rather than prove, but it may check
 some as it goes; the comment says when a property was already proved or refuted, or when
-Aristotle expects it to be refuted, and the command warns about both, since `aristotle ci` would fail
-on them. A property Aristotle says shows its counterexample on purpose, as a demonstration does,
+Aristotle expects it to be refuted, and the command warns about both: `aristotle ci` fails on a
+refuted property as it stands, and on one Aristotle expects to be refuted only if a run refutes
+it or, with `--fail-on no-verdict`, leaves it without a verdict. A property Aristotle says shows its
+counterexample on purpose, as a demonstration does,
 is written with `expect = "refuted"` instead, unless a checked proof settles it, and the command
 names it so you can make sure it is deliberate. A verdict the run never checked is noted as unchecked instead: any from a setup run that
 ran out of budget, and a proof from one that failed or was cancelled. A refutation noted so draws
 no warning unless Aristotle also expects the property to be refuted, or calls it a deliberate
 counterexample. A property with both sentences isn't marked. Review and edit the file, check it
-with `aristotle ci --dry-run`, which starts no run, then commit it:
+with `aristotle ci --dry-run`, which starts no run, then commit it. When it saved Lean statements'
+files, stage them with the file before the dry run, as [Lean statements](#lean-statements) says:
 
 ```
 $ aristotle ci setup
@@ -161,8 +173,8 @@ pass `--force`. Run from a subfolder, it writes the manifest `aristotle ci` woul
 new one in that folder; `--directory .` sets up the folder itself, as does `--manifest` without
 `--directory`. A CI job reads a manifest below the top level only with `--directory`, so the command
 then prints the `aristotle ci` line the job needs. Its project is named like a run's, as
-`rtl: ci setup @ main 1a2b3c4`, unless `--name` says
-otherwise. The manifest's time budget, `check.max_wall_time_seconds`, is half as long again as
+`rtl: ci setup @ main 1a2b3c4`, unless `--name` or `ARISTOTLE_NAME` says otherwise; a name over
+200 characters exits `2`. The manifest's time budget, `check.max_wall_time_seconds`, is half as long again as
 the run it is written from took (for `--from`, the run that last updated the properties it
 copies, the longest if several did, which the comment names), and at least an hour; give the CI
 job longer than that. A
@@ -170,15 +182,97 @@ GitHub-hosted job stops after 6 hours, so a budget past that needs a self-hosted
 `max_wall_time_seconds`.
 `--from <project>` (`ARISTOTLE_FROM`) writes the manifest from a finished project's properties
 instead, without a run or a terminal: a project you worked on in the web app, or a setup run you
-stopped following with Ctrl-C, which keeps going on the server, once it finishes. It copies their
-statements as they are, and flags one that may depend on that project's run, such as one whose
-statement or `assumptions` mention "the input contract", which may come from its conversation, or
-fix a parameter to a number the code sets only to others, with a comment and a warning: check those
-before you commit.
+stopped following with Ctrl-C, which keeps going on the server, once it finishes. From a setup run's
+project, it copies its properties' statements as they are, but for the suggestions below, and writes
+`assumptions` and `expect = "refuted"` where Aristotle ended a description with the sentences that
+run asks for. From a project `aristotle ci` ran, it downloads the project's files and copies the
+manifest that run checked, which it finds by the digests the run recorded of its properties and of
+their expectations, with each property's kind, statement, `assumptions` and `expect` as committed, and
+writes the run's own suggestions from their descriptions. It writes a manifest property the project
+has no property for as the manifest had it, and names it, since the run may never have got to it or
+a run removed it, and warns of one a later run changed, which may have restated it, and of one
+marked `expect = "refuted"` that the run proved, or a `lean` one whose committed statement the run
+reports no longer builds, either of which `aristotle ci` fails on. If the files don't hold that
+manifest, as when it wasn't committed or a later run changed it, the command says so and writes each
+property the project lists from its description, leaving out any manifest property the project has
+nothing under. A run recorded before `aristotle ci` recorded expectations vouches only for the
+properties, so the command warns that each `expect` it copies from such a run's project may not be
+that run's, and writes from the descriptions where the files hold that manifest with differing
+`expect`. From any other project, it copies statements as they are, but for the suggestions below,
+and writes `assumptions` or `expect` only where a description happens to end with those sentences,
+which its run isn't asked for. A property it writes from a description is a `lean` property where
+that project's run published its statement, and where that run published a `lean` property's file,
+it saves that file as published. It flags one that may depend on that project's run, with a comment
+and a warning: one that fixes a parameter to a number the code sets only to others, and, unless its
+statement is the manifest's own, one whose statement or `assumptions` mention "the input contract",
+which may come from that run. It also warns of a property written from a description whose file, as
+Aristotle recorded it, the repository doesn't have, which its statement may name. A `lean`
+property's statement is its file's, so it draws neither warning. Check those before you commit. A
+property Aristotle suggested on its own under a lead-in such as `Suggestion (not requested):`,
+beside the ones its run was asked for, as an `aristotle ci` run suggests one beside the manifest's,
+loses the lead-in, and its comment says Aristotle suggested it. Written as a `lean` or `sva`
+property, it keeps that entry. Written in natural language, as when its run published no usable Lean
+statement for it, its statement is the first sentence after the lead-in, with any sentences after it
+that start "Then", "Otherwise" or "Else", and its comment holds the rest of what Aristotle wrote,
+such as why. The command names each property it shortened so: check that its statement says all it
+should before you commit. One whose first sentence holds a quote, a backtick or a bracket keeps all
+its text, since that sentence could end inside one, as does one whose next sentence opens with a
+lowercase name, a parenthesis or a straight single quote, before which no sentence break is found.
+Its comment says so when it may go on past its first sentence, and the command names it too: remove
+any remarks it ends with before you commit.
 
 A manifest can also be written by hand in the format above. `aristotle ci --dry-run` reads it,
 reports any problem, and lists the properties it would check, without submitting anything or needing an
 API key.
+
+### Lean statements
+
+Aristotle writes the Lean itself, and doesn't verify Lean you write. A statement it published is the
+exception: commit its file unchanged, and a `lean` property asks every run to prove exactly that
+statement, where a property of any other kind is formalized afresh each time. A statement names your
+code through the interface Aristotle generates from it, which each run builds again, so a change to the
+code, an assertion's included, reaches the statement as long as it still builds.
+
+`aristotle ci setup` writes a `lean` property for each property whose statement its run published, in
+a file the project holds that has the statement exactly once, with the statement's Lean name as its
+`identifier` and the file as its `file`. It saves that file under the folder the step checks, at the
+path Aristotle published it at, with each file in its folder that it imports, directly or not, such as
+`Spec/Setup.lean`, but no library and no interface Aristotle generates from your code, which each run
+installs or builds again. It lists the files it saved, and its `git add` line names them: stage those
+before you check the manifest with `aristotle ci --dry-run`, which reads them only once git tracks them,
+then commit them, and not the rest of the run's download. It won't replace a file there that differs
+from the published one, or a symbolic link, which `aristotle ci` refuses, unless you pass `--force`; one
+that matches, line endings aside, it leaves as it is. A folder on the way that is a symbolic link, beyond
+which git tracks no file, stops it, even with `--force`. A property without such a statement, such as a
+claim Aristotle stated only in prose, is written as before, and so is one whose statement Aristotle
+reports doesn't build, or whose statement's file imports a file of its folder that the project doesn't
+hold, with a comment that says so.
+
+Before the upload, the step checks that each `lean` property's file, and each file of its folder that it
+imports, goes up as committed: one that isn't in the checkout, isn't tracked by git, is held back by an
+ignore rule, is a link or in a folder that is one, or isn't UTF-8 stops the step with exit `2`, naming
+it. The run is asked to register each statement under its id with that name, file and text, to prove or
+refute it as written, and to leave its file, and the committed files of its folder that it imports, as
+they are, and to state any other property in a file of its own. An interface Aristotle generates from
+your code is never among them, since a run must be free to build it again, even if you commit one. The
+run is also sent those files as read-only, which `--dry-run` lists. A file you edit is no longer one
+Aristotle published, and the run gets it as Lean you wrote, which nothing yet stops from passing: review
+a change to one of those files in the pull request as you would a change to the manifest. Once Aristotle
+refuses a run over such a file, the step exits `2` with Aristotle's reason. When the account has used up
+its hourly budget of read-only Lean files, which counts every file a run lists, the step exits `6`, as
+for a rate limit, with Aristotle's message and without waiting to try again: run the step again once the
+hour is out, or with fewer files listed. A run that lists more files than the whole budget can't be
+checked: Aristotle refuses it at once, and the step exits `2`, as for a manifest to change.
+
+A `lean` property passes or fails on the statement it names alone. Whatever its verdict, it fails the
+build as `not the committed statement` when the run registered it under another name, in another file,
+or with text that isn't the whole of its declaration as the file holds it, or when the run published its
+file, or a file it imports, changed. It fails as `statement doesn't build` when Aristotle reports that the
+statement no longer builds against the code, as when a signal it names was renamed, with Lean's error where
+Aristotle gives it. Then make the code fit the statement again, or replace the property: in plain
+language, or with a statement a new run publishes for the code as it is now, which `aristotle ci setup`
+saves. Until Aristotle enforces read-only files, a run is asked to leave them as they are, and a change
+it makes without publishing it goes unseen.
 
 ---
 
@@ -186,13 +280,13 @@ API key.
 
 The GitLab and Jenkins recipes below pull the image `ghcr.io/harmonic-ai/aristotle:3`, which
 each release publishes. The GitHub Action runs the same image at its own release's version, so
-`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.4.0` stays on 3.4.0. The image is
+`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.5.0` stays on 3.5.0. The image is
 built for x86-64 (`linux/amd64`) only, so a runner on Arm needs x86-64 emulation to run it.
 
 Until Aristotle can re-check results it has already established, every `aristotle ci` run is a
 full proving run of every property in the manifest, with the time and cost that implies. That is
 why each recipe runs the step only when relevant files change: list the directories your
-properties depend on, and `aristotle.toml` itself.
+properties depend on, the files of your `lean` properties' statements, and `aristotle.toml` itself.
 
 ### GitHub Actions
 
@@ -202,6 +296,7 @@ on:
   pull_request:
     paths:
       - "rtl/**"
+      - "Spec/**"
       - "aristotle.toml"
 
 concurrency:            # a new push cancels the jobs, and their runs, for the commit before it
@@ -277,6 +372,7 @@ formal-verification:
   rules:
     - changes:
         - rtl/**/*
+        - Spec/**/*
         - aristotle.toml
   script:
     - aristotle ci
@@ -328,6 +424,7 @@ To run the stage only when relevant files change, give it a condition:
       when {
         anyOf {
           changeset 'rtl/**'
+          changeset 'Spec/**'
           changeset 'aristotle.toml'
         }
       }
@@ -445,6 +542,9 @@ Aristotle — formal verification
   Full run: https://aristotle.harmonic.fun/projects/<project-id>
 ```
 
+The log names at most 100 of the manifest's properties before the run, of those without a verdict after
+it, and of the ids a warning names, and counts the rest, which the JUnit report lists.
+
 A property in the manifest is proved (pass), refuted (fail), or left
 without a verdict. It is in progress when the run finished without checking it, or the time budget
 ran out with the run left going. It is unresolved when the run ended short of it, by failing,
@@ -465,10 +565,7 @@ One the run has no property under, because Aristotle registered none or withdrew
 without a verdict too, as `not registered`, or `not registered, run cut short` when the run ended before
 registering it: ran out of budget or time, failed or was cancelled. A run that verifies none of the manifest's properties fails
 the build, even under the default `fail-on`. The JUnit report records it as an error, and the log names the likely
-causes and links the run.
-Aristotle leaves out files in a language the account can't verify, and the step can't always ask
-whether it can, so the log names that as a possible cause. Only `fail-on: never` lets such a run
-pass. Aristotle checks a
+causes and links the run. Only `fail-on: never` lets such a run pass. Aristotle checks a
 run's results when the run finishes, so a run that runs out of budget, or hits the time budget,
 reports what it reached as unchecked: a proof or refutation it reported has no verdict, labelled
 `proved, unchecked` or `refuted, unchecked`, and the step fails with `3`: for a run the time
@@ -490,12 +587,16 @@ the run checked, and the branch and commit, such as `rtl/hw: ci @ main 1a2b3c4`,
 `rtl: review changed @ feature/fifo 9f8e7d6`, so the runs of different subprojects and commits can be
 told apart there. The repository is the last part of `origin`'s URL, else the CI system's repository,
 else the checkout's folder. The branch is the one the CI system reports, else git's, and a detached
-checkout outside CI shows the commit alone. A run whose directory holds tracked files that differ from
+checkout outside CI shows the commit alone. On a GitHub `pull_request` event, where `actions/checkout`
+checks out GitHub's merge of the pull request into its base, the commit is the pull request's head, which
+the pull request shows, not that merge. A run whose directory holds tracked files that differ from
 that commit, staged or not, as when you check a change before committing it, is named
-`@ main 1a2b3c4+changes`, and the log says so. Set the `project-name` input (`--name`,
-`ARISTOTLE_NAME`) to name it yourself. The name is set just after the project is created; if that
-fails or takes over 10 seconds, the run goes ahead under the name of the directory it uploaded, and
-the log says so. `--dry-run` prints the name a run would get.
+`@ main 1a2b3c4+changes`, and the log says so. Aristotle takes a name of at most 200 characters, so
+a longer one lists fewer of a review's globs, then cuts its longest parts, the commit last, each cut
+ending in `…`. Set the `project-name` input (`--name`, `ARISTOTLE_NAME`) to name it yourself; a name
+over 200 characters exits `2`. The name is set just after the project is created;
+if that fails or takes over 10 seconds, the run goes ahead under the name of the directory it
+uploaded, and the log says so. `--dry-run` prints the name a run would get.
 
 A failing row shows the property as Aristotle formalized it. When Aristotle links files to a
 refuted property, such as its counterexample's waveform (a VCD) or a testbench that reproduces
@@ -517,14 +618,21 @@ you can see which commit turned a property red.
 
 Exit codes follow the [CLI's table](cli-reference.md#exit-codes), so a pipeline can tell a proof failure
 from an outage. `1` means the verdicts on the manifest's properties failed the build: a
-property that fails it (refuted, or proved while marked `expect = "refuted"`), a run that verified none of them, or with `--fail-on no-verdict` also a
+property that fails it (refuted, proved while marked `expect = "refuted"`, or a `lean` property's
+`not the committed statement` or `statement doesn't build`), a run that verified none of them, or with
+`--fail-on no-verdict` also a
 property without a verdict, one not registered included. It also means Aristotle stopped the run
 before finishing for decisions only you can make; the log prints the run's summary, which lists
 them. A run that failed or was cancelled elsewhere before it finished exits `3`, unless a property
 had already failed. A run that ran out of budget, or hit the time budget, exits `3`
 whatever it reported, since its results are unchecked. With `--fail-on never`, a run that finishes
 exits `0` even if it failed, while one the time budget cut exits `3`, as it hasn't finished; the other codes still report a run that could not be started or
-followed. A missing or invalid manifest exits `2`. Four
+followed. A missing or invalid manifest exits `2`, and so does a tracked file the step can't read, as a
+repository it can't read does, but on Windows, where a file another program holds open gives the same error,
+it exits `3`. A `lean` property's file that can't go up as committed exits `2` too, as does a run Aristotle
+refuses over one, or a run that lists more read-only Lean files than an hour's budget admits. A run it
+refuses once the account has used up its hourly budget of read-only Lean files exits `6`, as for a rate
+limit, at once, since no retry within the hour gets past it. Four
 things differ from the table for `aristotle ci` and `aristotle review`: an interrupted job
 cancels its run unless `--on-timeout leave` is set (`aristotle ci --project` leaves it going
 unless `--on-timeout cancel` is), a transient error (5xx, 429, network) that
@@ -538,10 +646,8 @@ and follows it, exiting `7` if it can't find it.
 
 ## What gets verified
 
-| Language | What Aristotle proves |
-|---|---|
-| **Verilog / SystemVerilog** | Temporal properties over module traces — liveness, bounded response, mutual exclusion, no-deadlock, protocol conformance, overflow freedom |
-| **C** | Memory safety, absence of undefined behavior, functional correctness against a specification |
+Aristotle's documentation lists
+[the languages it verifies](https://aristotle.harmonic.fun/docs/faq#which-languages-can-aristotle-verify).
 
 You choose the properties, and stating one takes a sentence or a name, not a formal
 specification. Aristotle formalizes each one and describes it in plain language, so a reviewer
@@ -581,7 +687,23 @@ The step waits up to 5 seconds for Aristotle to answer a cancel and then checks 
 by a few seconds at most; if the run doesn't read cancelled by then, the log gives the `aristotle cancel` command.
 When the budget runs out on a run left going, the log says so, with the `aristotle show` command
 that follows it. It also says how to report on the run later, in the log and on GitHub in the job
-summary: run the same command with `--project` and the run's id.
+summary: run the same command with `--project` and the run's id, or, in the GitHub Action, which has
+no input for it, set `ARISTOTLE_PROJECT` to the run's id and re-run the job. That takes a step whose `env`
+reads it from a repository variable from before the run started: the workflow is among the files a run of the
+whole repository uploads, so a commit that adds it changes them, and `--project` refuses the run. So add it
+with `on-timeout: leave`:
+
+```yaml
+      - uses: harmonic-ai/aristotle@v3
+        env:
+          ARISTOTLE_PROJECT: ${{ vars.ARISTOTLE_PROJECT }}   # empty: a fresh run
+        with:
+          api-key: ${{ secrets.ARISTOTLE_API_KEY }}
+          on-timeout: leave
+```
+
+An empty variable leaves it unset, so the step starts a fresh run, but one left set makes every job that reads it
+report on that one run: clear it once the run is reported.
 
 To report on a run left going, run the same command again with `--project` (or
 `ARISTOTLE_PROJECT`) and the run's id, which that log names. `aristotle ci --project <id>`
@@ -589,12 +711,14 @@ uploads nothing: it waits for the run within the time budget, then reports the m
 properties as a new run would, with the same JUnit report, job summary and exit code. If the
 budget runs out again, or the command is stopped, it leaves the run going and says how to report
 on it later, in the log and on GitHub in the job summary, unless `--on-timeout cancel` is given. Each run
-`aristotle ci` starts records the commit it started at, a digest of the files it uploads and one
-of the manifest's properties (`--dry-run` shows the record), and `--project` exits `2` before
-waiting unless the run matches the checkout it is in: the project's only run, recorded by
-`aristotle ci`, on the files this checkout would upload, uncommitted changes included, and for the
-same properties: the same ids, kinds, statements and assumptions, in any order. A manifest among the
-uploaded files counts as one of them, so any edit to it counts; of a manifest outside them, only the
+`aristotle ci` starts records the commit it started at, a digest of the files it uploads, one of the
+manifest's properties and, on a line of its own, one of which of them are expected to be refuted,
+which `ci setup --from` checks a copied manifest's `expect` against (`--dry-run` shows the record),
+and `--project` exits `2` before waiting unless the run matches the checkout it is in: the project's
+only run, recorded by `aristotle ci`, on the files this checkout would upload, uncommitted changes
+included, and for the same properties: the same ids, kinds, statements and assumptions, in any
+order. A manifest among the uploaded files counts as one of them, so any edit to it counts; of a
+manifest outside them, only the
 properties do. Its message says what differs, and to check out the run's commit, if the run started
 from a clean checkout, or start a fresh run with plain `aristotle ci`, with `ARISTOTLE_PROJECT` unset
 if that named the run, and, if the run hasn't ended, gives the `aristotle cancel` command that stops
@@ -693,7 +817,7 @@ aristotle review --scope all         # every source file — for a nightly job
 ```
 
 Source files are Verilog and SystemVerilog (`.v`, `.sv`, `.svh`, `.vh`), C (`.c`, `.h`), and Rust (`.rs`).
-Aristotle doesn't verify Lean, so a change to a `.lean` file is never in a run's scope.
+Aristotle doesn't verify Lean you write, so a change to a `.lean` file is never in a review's scope.
 
 `--instructions` (`ARISTOTLE_INSTRUCTIONS`) adds instructions to the run, for example to use the
 assertions already in the repository.
@@ -753,7 +877,7 @@ build files (`lakefile.lean`, `lakefile.toml`, `lake-manifest.json` and `lean-to
 folder), which go up whenever git tracks them, and the design's files that `--allow-untracked`
 lets through.
 The step names each tracked file it holds back, other than a `.lean` file, with the rule that
-matched it and how to upload it.
+matched it and how to upload it; a `lean` property's file held back stops `aristotle ci` with exit `2`.
 With an `aristotle.f` at the root, it, every filelist it names, every file it names or
 includes, and the file any link among them leads to, must be tracked by git in the folder the step
 uploads, neither named like a credential nor in a folder that holds credentials, and none of them
@@ -872,8 +996,9 @@ each other's results, so every later run proves every property again.
 
 **Can a property be advisory instead of blocking?**
 Not within one manifest. `fail-on` applies to all of the manifest's properties: `failure` (the
-default) fails the build on a property that fails it (refuted, or proved while marked
-`expect = "refuted"`), when no property got a verdict, or when
+default) fails the build on a property that fails it (refuted, proved while marked
+`expect = "refuted"`, or a `lean` property's `not the committed statement` or `statement doesn't build`),
+when no property got a verdict, or when
 Aristotle stopped the run for decisions only you can make, or with `3` when the run failed or
 was cancelled elsewhere before it finished, or ran out of budget or time before Aristotle
 checked its results; `no-verdict` also fails it when any property has no
@@ -883,7 +1008,8 @@ still exits non-zero when no run can be started or followed — `2` for a usage 
 manifest or an unreadable repository, `3` when the service cannot be reached or the time budget
 cuts the run, `5` for a missing or rejected API key, or one that can't be sent, such as a secret
 with a space or a non-ASCII character in it (whitespace around it is ignored), `6` for too many requests at once, when no run slot frees up in time (see
-[Concurrent pipelines](#concurrent-pipelines)), or when your organization doesn't have the credits to start a run, and `7` when the response to creating the
+[Concurrent pipelines](#concurrent-pipelines)), when the account has used up its hourly budget of read-only Lean files,
+or when your organization doesn't have the credits to start a run, and `7` when the response to creating the
 run was lost and the step can't find the run among your newest projects. To gate on some properties and not
 the rest, put the advisory ones in a second manifest and run a second step with `manifest`
 pointing at it and `fail-on: never`; each step is a full run of its own, and that step still
@@ -906,7 +1032,7 @@ they concern.
 
 **Does it work on forked pull requests?**
 Not out of the box. CI systems withhold secrets from pull requests opened from forks, so the
-step has no API key and exits with the authentication-error code (`5`). Skip the step for
+step has no API key and exits with the authentication-error code (`5`), saying so. Skip the step for
 forked pull requests, or run it only on branches of the main repository.
 
 **What does it cost to run on every PR?**

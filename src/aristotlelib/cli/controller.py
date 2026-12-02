@@ -20,7 +20,7 @@ import aristotlelib.cli.command as _command_pkg
 from aristotlelib import progress_utils
 from aristotlelib.api_request import get_web_url, set_surface
 from aristotlelib.ci import context, github
-from aristotlelib.cli.api_action import VERBOSE_HELP, APIAction, HelpFormatter
+from aristotlelib.cli.api_action import VERBOSE_HELP, APIAction, HelpFormatter, interrupt_newline, interrupted
 from aristotlelib.cli.version import get_version
 from aristotlelib.exit_codes import EXIT_BROKEN_PIPE, EXIT_INFRASTRUCTURE_ERROR, EXIT_USAGE_ERROR
 from aristotlelib.printable import printable
@@ -31,8 +31,9 @@ VERILOG_REMOVED_MESSAGE = (
     'out the sources, includes and macros itself:\n  aristotle submit "<prompt>" --project-dir rtl'
 )
 FORMALIZE_REMOVED_MESSAGE = (
-    "`aristotle formalize` has been removed. Aristotle verifies Verilog, C, and Rust code: submit the folder that "
-    'holds it, with the property to prove in the prompt:\n  aristotle submit "<prompt>" --project-dir <folder>'
+    "`aristotle formalize` has been removed. Aristotle verifies your code as it is, and says what it can't verify. "
+    "Submit the folder that holds your code, with the property to prove in the prompt:\n"
+    '  aristotle submit "<prompt>" --project-dir <folder>'
 )
 RETIRED_COMMANDS = {
     "ask": ASK_REPLACED_MESSAGE,
@@ -218,7 +219,12 @@ class _LogFormatter(logging.Formatter):
 class _AfterStdoutHandler(logging.StreamHandler):
     """Log to stderr after flushing stdout, so a message follows what was printed before it where both go to one pipe
     or file, as with ``2>&1``: stdout is block-buffered there, and stderr isn't. A wait's progress frame on the terminal
-    moves below the message."""
+    moves below the message. The first message logged once the command has been interrupted starts on a new line,
+    below the ^C a terminal echoes."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        return interrupt_newline() + text if interrupted() else text
 
     def emit(self, record: logging.LogRecord) -> None:
         with progress_utils.frame_lifted():

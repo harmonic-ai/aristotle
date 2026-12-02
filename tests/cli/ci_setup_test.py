@@ -2,6 +2,10 @@
 
 import argparse
 import asyncio
+import dataclasses
+import errno
+import gzip
+import io
 import itertools
 import logging
 import os
@@ -17,34 +21,52 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from aristotlelib import api_request
+from aristotlelib import api_request, local_file_utils
 from aristotlelib.agent_task import INCOMPLETE_ENDING, AgentTask, TaskStatus
 from aristotlelib.api_request import AristotleAPIError
-from aristotlelib.ci import context, manifest, runner
+from aristotlelib.ci import context, manifest, runner, scope
+from aristotlelib.ci.record import RunRecord, expectations_digest, manifest_digest
 from aristotlelib.cli.ci_setup import (
+    REFUTED_RULE,
     SETUP_PROMPT,
     SetupAction,
     _assertion,
     _code,
     _code_values,
     _endings,
+    _first_sentence,
     _in_repository,
     _name_fits,
     _path_arg,
+    _recorded_manifest,
     _without_attributes,
 )
 from aristotlelib.cli.command.ci import CIAction
-from aristotlelib.declaration import DeclarationEvidence, DeclarationStatus, DeclarationType
+from aristotlelib.declaration import (
+    DeclarationEvidence,
+    DeclarationFailureReason,
+    DeclarationSource,
+    DeclarationStatus,
+    DeclarationType,
+)
 from aristotlelib.event import EventType
 from aristotlelib.exit_codes import (
     EXIT_INFRASTRUCTURE_ERROR,
+    EXIT_NOT_FOUND,
     EXIT_SUCCESS,
     EXIT_USAGE_ERROR,
     EXIT_VERIFICATION_FAILED,
 )
-from aristotlelib.project import AgentQuestionsSetting, Project, ProjectStatus, create_sent
+from aristotlelib.project import (
+    AgentQuestionsSetting,
+    Project,
+    ProjectHasNoFilesError,
+    ProjectStatus,
+    create_sent,
+)
 from aristotlelib.shell import shell_commands
 from tests.ci.conftest import make_declaration, merge_conflict, refusing_git, without_git
+from tests.conftest import cancel_from_the_loop
 
 
 def _line(*words: str) -> str:
@@ -52,6 +74,9 @@ def _line(*words: str) -> str:
     [(shell, [line])] = shell_commands(words)
     assert shell is None
     return line
+
+
+STATEMENT_FILES = ("Spec/Property.lean", "Spec/Setup.lean")
 
 
 PROJECT_ID = "2fa30605-0000-4000-8000-000000000001"
@@ -140,9 +165,11 @@ def _task(
     live: bool = False,
     wait: AsyncMock | None = None,
     took: timedelta = timedelta(minutes=10),
+    description: str | None = None,
 ) -> MagicMock:
     task = MagicMock()
     task.status = status
+    task.description = description
     task.created_at = datetime(2000, 1, 1)  # Before any proposal here, so each is this run's verdict.
     task.live = live
     task.wait_for_completion = wait or AsyncMock(return_value=[])
@@ -157,8 +184,41 @@ def _event(event_type: EventType, created_at: datetime) -> MagicMock:
     return MagicMock(event_type=event_type, created_at=created_at)
 
 
-async def _setup(argv: list[str], declarations, task: MagicMock | None = None, ci_argv: tuple[str, ...] = ()):
-    """Run setup through preflight and run_action with the API patched out; returns (code, create mock)."""
+def _archive_bytes(files: dict[str, str]) -> bytes:
+    """A gzipped archive of each of ``files``' paths with its text."""
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz") as tar:
+        for name, content in files.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(content.encode())
+            tar.addfile(member, io.BytesIO(content.encode()))
+    return archive.getvalue()
+
+
+def _saving(uploaded: dict[str, str] | bytes | None) -> AsyncMock:
+    """Project.get_files saving ``uploaded``: _archive_bytes() of it, or the bytes given; with None, the project has no
+    files."""
+
+    async def get_files(destination: Path) -> Path:
+        if uploaded is None:
+            raise ProjectHasNoFilesError(f"Project {PROJECT_ID} has no files to download yet.")
+        destination.write_bytes(uploaded if isinstance(uploaded, bytes) else _archive_bytes(uploaded))
+        return destination
+
+    return AsyncMock(side_effect=get_files)
+
+
+async def _setup(
+    argv: list[str],
+    declarations,
+    task: MagicMock | None = None,
+    ci_argv: tuple[str, ...] = (),
+    uploaded: dict[str, str] | bytes | None = None,
+    published: dict[str, str | bytes] | None = None,
+):
+    """Run setup through preflight and run_action with the API patched out, the project's files ``uploaded`` as
+    _saving() saves them, and the files its run ``published`` as _serving() serves them; returns (code, create
+    mock)."""
     args, action = _parse([*ci_argv, "setup", *argv])
     code = action.preflight(args)
     if code is not None:
@@ -167,6 +227,8 @@ async def _setup(argv: list[str], declarations, task: MagicMock | None = None, c
         patch.object(Project, "create", AsyncMock(return_value=_project())) as create,
         patch.object(Project, "get_tasks", AsyncMock(return_value=([task or _task()], None))),
         patch.object(Project, "get_declarations", AsyncMock(return_value=declarations)),
+        patch.object(Project, "get_files", _saving(uploaded)),
+        patch.object(Project, "save_files", _serving(published or {})),
     ):
         return await action.run_action(args), create
 
@@ -226,6 +288,56 @@ async def test_setup_asks_for_proposals_with_questions_on_and_uploads_no_secret(
     assert uploaded == ["fifo.v"]
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+@pytest.mark.parametrize(
+    ("locked", "mode"), [("rtl/sub.v", 0), ("rtl", 0o600)], ids=["unreadable", "in a folder it can't enter"]
+)
+async def test_a_tracked_file_it_cant_read_stops_setup_before_the_create(repo: Path, caplog, locked: str, mode: int):
+    """Neither is missing, so the run doesn't go on without it; exit 2, as `aristotle ci` gives, since no retry helps."""
+    (repo / "rtl").mkdir()
+    (repo / "rtl" / "sub.v").write_text("module sub; endmodule\n")
+    subprocess.run(["git", "-C", str(repo), "add", "rtl/sub.v"], check=True)
+    (repo / locked).chmod(mode)
+    try:
+        code, create = await _setup([], [_proposal("p", "It holds.", 1)])
+    finally:
+        (repo / locked).chmod(0o755)
+
+    assert code == EXIT_USAGE_ERROR
+    create.assert_not_awaited()
+    assert re.fullmatch(r"Could not archive .*/rtl/sub\.v: Permission denied\.", caplog.messages[-1])
+
+
+async def test_a_file_another_process_holds_on_windows_stops_setup_with_a_retry(repo: Path, caplog):
+    """As os.open() raises it on Windows, from EACCES, with no Windows error."""
+    held = PermissionError(errno.EACCES, "Permission denied", str(repo / "fifo.v"))
+    held.winerror = None
+
+    with patch("aristotlelib.cli.ci_setup.runner.build_tarball", side_effect=held):
+        code, create = await _setup([], [_proposal("p", "It holds.", 1)])
+
+    assert code == EXIT_INFRASTRUCTURE_ERROR
+    create.assert_not_awaited()
+    assert caplog.messages[-1] == (
+        f"Could not archive {repo / 'fifo.v'}: Permission denied. If another program has the file open, try again "
+        "once it closes it."
+    )
+
+
+async def test_a_file_that_changes_while_it_is_archived_stops_setup_with_a_retry(repo: Path, caplog):
+    changed = local_file_utils.FileChangedError.at(repo / "fifo.v")
+
+    with patch("aristotlelib.cli.ci_setup.runner.build_tarball", side_effect=changed):
+        code, create = await _setup([], [_proposal("p", "It holds.", 1)])
+
+    assert code == EXIT_INFRASTRUCTURE_ERROR
+    create.assert_not_awaited()
+    assert (
+        caplog.messages[-1]
+        == f"Could not archive {repo / 'fifo.v'}: it changed while it was being uploaded. Try again."
+    )
+
+
 async def test_a_repository_folder_whose_name_is_not_utf8_goes_up_under_an_ascii_name(tmp_path, monkeypatch):
     if os.name == "nt":
         pytest.skip("Windows file names are Unicode")
@@ -267,6 +379,36 @@ async def test_a_given_name_replaces_the_default_on_either_side_of_setup(repo: P
 
     assert code == EXIT_SUCCESS
     rename.assert_awaited_once_with(PROJECT_ID, "fifo setup")
+
+
+@pytest.mark.parametrize(
+    ("argv", "variable", "length"),
+    [
+        (["setup", "--name", "é" * 201], None, "201"),
+        (["setup", "--name", "é" * 199 + b"\xe9".decode("utf-8", "surrogateescape")], None, "203"),
+        (["--name", "é" * 201, "setup"], None, "201"),
+        (["setup"], "é" * 201, "201"),
+    ],
+    ids=["setup --name", "setup --name not utf8", "ci --name", "ARISTOTLE_NAME"],
+)
+def test_a_name_over_200_characters_is_a_usage_error(
+    monkeypatch: pytest.MonkeyPatch, capsys, argv: list[str], variable: str | None, length: str
+):
+    """A byte that isn't UTF-8 counts as the escape that names it, which is what Aristotle would get."""
+    if variable is not None:
+        monkeypatch.setenv("ARISTOTLE_NAME", variable)
+
+    with pytest.raises(SystemExit) as exit_info:
+        _parse(argv)
+
+    assert exit_info.value.code == EXIT_USAGE_ERROR
+    assert f"Project name can have at most 200 characters; this one has {length}" in capsys.readouterr().err
+
+
+def test_a_setup_name_of_200_characters_is_taken_without_the_whitespace_around_it():
+    args, _ = _parse(["setup", "--name", f" {'é' * 200}\t"])
+
+    assert args.name == "é" * 200
 
 
 async def test_a_failed_rename_does_not_stop_setup(repo: Path, rename: AsyncMock, caplog):
@@ -398,6 +540,46 @@ async def test_a_wait_that_ends_early_says_how_to_write_the_manifest_later(
     assert code == EXIT_INFRASTRUCTURE_ERROR
     assert not (repo / "aristotle.toml").exists()
     assert f"aristotle ci setup --from {PROJECT_ID}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("status", "says"),
+    [
+        (
+            TaskStatus.COMPLETE_WITH_ERRORS,
+            "The setup run has ended, but nothing was written, since the command was "
+            f"interrupted. Write aristotle.toml from it with:\n  aristotle ci setup --from {PROJECT_ID}",
+        ),
+        (
+            TaskStatus.IN_PROGRESS,
+            f"Once it finishes, write aristotle.toml from it with:\n  aristotle ci setup --from {PROJECT_ID}",
+        ),
+        (
+            TaskStatus.FAILED,
+            "The setup run did not finish, so nothing was written. Run `aristotle ci setup` again, or write "
+            f"aristotle.toml from what it did with:\n  aristotle ci setup --from {PROJECT_ID}",
+        ),
+    ],
+    ids=["ended", "running", "failed"],
+)
+async def test_an_interrupt_in_the_wait_says_whether_the_setup_run_has_ended(repo: Path, caplog, status, says):
+    """A refresh can see the run end before the wait says so."""
+    waiter = asyncio.current_task()
+    assert waiter is not None
+    task = _task(status=TaskStatus.IN_PROGRESS, live=True)
+
+    async def interrupted(**_: object) -> list:
+        task.status = status
+        cancel_from_the_loop(waiter)
+        await asyncio.Event().wait()
+        return []
+
+    task.wait_for_completion = AsyncMock(side_effect=interrupted)
+    with caplog.at_level(logging.INFO, logger="aristotle"), pytest.raises(asyncio.CancelledError):
+        await _setup([], [], task=task)
+
+    assert caplog.messages[-1] == says
+    assert not (repo / "aristotle.toml").exists()
 
 
 async def test_ctrl_c_during_the_wait_says_how_to_write_the_manifest_later(repo: Path, caplog):
@@ -772,9 +954,18 @@ def test_a_checkout_git_cannot_read_still_counts_as_a_repository(
     assert _in_repository(repo)
 
 
-async def _setup_from(repo: Path, files: dict[str, str], declarations) -> str:
-    """Track ``files`` in ``repo``, run ``ci setup --from`` on ``declarations`` and return the manifest it wrote."""
+async def _setup_from(
+    repo: Path,
+    files: dict[str, str],
+    declarations,
+    task: MagicMock | None = None,
+    uploaded: dict[str, str] | bytes | None = None,
+    published: dict[str, str | bytes] | None = None,
+) -> str:
+    """Track ``files`` in ``repo``, run ``ci setup --from`` on ``declarations`` of a project whose one run is ``task``,
+    whose files are ``uploaded`` and that ``published`` Lean files, and return the manifest it wrote."""
     for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
     if files:
         subprocess.run(["git", "-C", str(repo), "add", *files], check=True)
@@ -782,9 +973,11 @@ async def _setup_from(repo: Path, files: dict[str, str], declarations) -> str:
         patch.object(Project, "_resolve", AsyncMock(return_value=(PROJECT_ID, None))),
         patch.object(Project, "from_id", AsyncMock(return_value=_project())),
     ):
-        code, _ = await _setup(["--from", PROJECT_ID], declarations, task=_task())
+        code, _ = await _setup(
+            ["--from", PROJECT_ID], declarations, task=task or _task(), uploaded=uploaded, published=published
+        )
     assert code == EXIT_SUCCESS
-    return (repo / "aristotle.toml").read_text()
+    return (repo / "aristotle.toml").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -956,6 +1149,795 @@ async def test_from_warns_of_nothing_it_would_not_upload(repo: Path, caplog):
         )
 
     assert "Not uploading" not in caplog.text
+
+
+async def test_from_warns_of_a_property_whose_file_the_repository_does_not_have(repo: Path, caplog):
+    pending = {"status": DeclarationStatus.IN_PROGRESS}
+    anchor = "a_ok: assert property (@(posedge clk) ok);"
+    declarations = [
+        _proposal("moved", "Credits never exceed 4.", 1, source_file="original/credit.sv", **pending),
+        _proposal("here", "The FIFO never overflows.", 2, source_file="rtl/fifo.v", **pending),
+        _proposal("nested", "The FIFO never underflows.", 3, source_file="fifo.v", **pending),
+        _proposal("dotted", "The FIFO keeps order.", 4, source_file="./rtl/../rtl/fifo.v", **pending),
+        _proposal("external", "Each macro is guarded.", 5, source_file="_ext/common/defs.svh", **pending),
+        _proposal(
+            "assertion", "The assertion a_ok holds.", 6, source_file="original/top.sv", source_anchor=anchor, **pending
+        ),
+        _proposal("untracked", "The scratch model agrees.", 7, source_file="scratch.v", **pending),
+        _proposal("prose", "In `original/credit.sv`, credits never exceed 4.", 8, **pending),
+        _proposal("spaced", "The ALU never overflows.", 9, source_file="my lab/alu.v", **pending),
+        _proposal("rooted", "The FIFO drains.", 10, source_file="/rtl/fifo.v", **pending),
+    ]
+    (repo / "scratch.v").write_text("module scratch;\nendmodule\n")
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(
+            repo, {"rtl/fifo.v": "module fifo;\nendmodule\n", "my lab/alu.v": "module alu;\nendmodule\n"}, declarations
+        )
+
+    assert "# Fifo.moved (original/credit.sv); its file, original/credit.sv, isn't in the repository\n" in text
+    assert 'property = "Credits never exceed 4. (In `original/credit.sv`.)"' in text
+    assert "# Fifo.here (rtl/fifo.v)\n" in text
+    assert "# Fifo.nested (fifo.v)\n" in text
+    assert "# Fifo.dotted (./rtl/../rtl/fifo.v)\n" in text
+    assert "# Fifo.external (_ext/common/defs.svh)\n" in text
+    assert (
+        "# Fifo.assertion (original/top.sv); Aristotle describes it as: The assertion a_ok holds; its file, "
+        "original/top.sv, isn't in the repository\n" in text
+    )
+    assert 'identifier = "a_ok"' in text
+    assert "# Fifo.untracked (scratch.v); its file, scratch.v, isn't in the repository\n" in text
+    assert "# Fifo.prose\n" in text
+    assert "# Fifo.spaced (my lab/alu.v)\n" in text
+    assert "# Fifo.rooted (/rtl/fifo.v)\n" in text
+    assert (
+        "moved, assertion, untracked are about files that aren't in the repository: original/credit.sv, "
+        "original/top.sv, scratch.v. Correct each, or track those files, before you commit."
+    ) in caplog.text
+
+
+async def test_from_lists_the_repository_only_for_a_property_with_a_file(repo: Path, monkeypatch):
+    listed: list[Path] = []
+    monkeypatch.setattr("aristotlelib.cli.ci_setup._repository_files", listed.append)
+
+    await _setup_from(repo, {}, [_proposal("plain", "In `original/credit.sv`, the FIFO never overflows.", 1)])
+
+    assert listed == []
+
+
+async def test_from_warns_once_of_a_file_several_properties_are_about(repo: Path, caplog):
+    declarations = [
+        _proposal(name, "It holds.", minute, source_file="original/credit.sv") for minute, name in enumerate("ab")
+    ]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from(repo, {}, declarations)
+
+    assert (
+        "a, b are about a file that isn't in the repository: original/credit.sv. Correct each, or track that file, "
+        "before you commit."
+    ) in caplog.text
+
+
+async def test_from_a_checkout_git_refuses_writes_without_checking_for_missing_files(repo: Path, monkeypatch, caplog):
+    refusing_git(monkeypatch, repo)
+    declarations = [_proposal("moved", "In `original/credit.sv`, it holds.", 1, source_file="original/credit.sv")]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(repo, {}, declarations)
+
+    assert "# Fifo.moved (original/credit.sv); proved when proposed\n" in text
+    assert "in the repository" not in caplog.text
+
+
+async def test_a_setup_run_of_this_repository_is_not_checked_for_missing_files(repo: Path, caplog):
+    declarations = [_proposal("p", "In `original/credit.sv`, it holds.", 1, source_file="original/credit.sv")]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code, _ = await _setup([], declarations)
+
+    assert code == EXIT_SUCCESS
+    assert "in the repository" not in caplog.text
+    assert "in the repository" not in (repo / "aristotle.toml").read_text()
+
+
+def _ci_run(*properties: manifest.RequestedProperty, recorded: bool = True, expectations: bool = True) -> MagicMock:
+    """A finished run of `aristotle ci` on a manifest of ``properties``, its prompt ending with the run's record unless
+    not ``recorded``, which records the manifest's expectations unless not ``expectations``, as runs before did."""
+    checked = manifest.Manifest(path=Path("aristotle.toml"), properties=list(properties))
+    prompt = runner.build_manifest_prompt(checked, scope.ScopeResult(upload_files=[], focus_files=[]))
+    if recorded:
+        expected = expectations_digest(checked) if expectations else None
+        prompt += f"\n\n{RunRecord(None, '0' * 64, manifest_digest(checked), expected).prompt_ending}"
+    task = _task()
+    newest = task.get_events.return_value
+
+    async def events(limit: int = 50, newest_first: bool = True, **kwargs):
+        return newest if newest_first else ([MagicMock(event_type=EventType.MESSAGE, content=prompt)], None)
+
+    task.get_events = AsyncMock(side_effect=events)
+    return task
+
+
+def _uploaded(*properties: manifest.RequestedProperty, name: str = "aristotle.toml") -> dict[str, str]:
+    """A project's files: the code, and a manifest of ``properties`` at ``name``."""
+    return {"fifo.v": "module fifo;\nendmodule\n", name: manifest.render(list(properties), header=[])}
+
+
+CI_RUN_PROPERTIES = (
+    manifest.RequestedProperty("ack", manifest.Kind.SVA, "top.assert_ack", assumptions="assert_en is 1 after reset."),
+    manifest.RequestedProperty(
+        "never_overflows",
+        manifest.Kind.NATURAL_LANGUAGE,
+        "The FIFO never accepts a write while full.",
+        assumptions="push is low in reset.",
+    ),
+    manifest.RequestedProperty(
+        "parse", manifest.Kind.C_FUNCTION_NO_UB, "parse_header", property_result_id="result-parse"
+    ),
+    manifest.RequestedProperty(
+        "demo", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty raises underflow.", expect_refuted=True
+    ),
+    manifest.RequestedProperty("dropped", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty is ignored."),
+)
+
+CI_RUN_DECLARATIONS = [
+    _proposal(
+        "ack", "The SystemVerilog assertion top.assert_ack holds, with assert_en 1 after reset: ack follows req.", 1
+    ),
+    _proposal("never_overflows", "In fifo, a write while full is dropped, assuming push is low in reset.", 2),
+    _proposal("parse", "parse_header reads within its buffer.", 3),
+    _proposal("suggested", "Count resets to 0.", 4),
+    _proposal(
+        "demo",
+        "Popping an empty FIFO raises underflow.",
+        5,
+        status=DeclarationStatus.REFUTED,
+        evidence=DeclarationEvidence.COUNTEREXAMPLE,
+    ),
+]
+
+
+async def test_from_an_aristotle_ci_project_keeps_its_manifests_kinds_statements_assumptions_and_expect(
+    repo: Path, caplog
+):
+    top = (
+        "module top (input clk, input req, output ack);\n  assert_ack: assert property (@(posedge clk) req |=> ack);\n"
+    )
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(
+            repo,
+            {"top.sv": f"{top}endmodule\n"},
+            CI_RUN_DECLARATIONS,
+            task=_ci_run(*CI_RUN_PROPERTIES),
+            uploaded=_uploaded(*CI_RUN_PROPERTIES),
+        )
+
+    written = manifest.load(repo / "aristotle.toml").properties
+    assert [(p.id, p.kind, p.statement, p.assumptions, p.expect_refuted) for p in written] == [
+        ("ack", manifest.Kind.SVA, "top.assert_ack", "assert_en is 1 after reset.", False),
+        (
+            "never_overflows",
+            manifest.Kind.NATURAL_LANGUAGE,
+            "The FIFO never accepts a write while full.",
+            "push is low in reset.",
+            False,
+        ),
+        ("parse", manifest.Kind.C_FUNCTION_NO_UB, "parse_header", None, False),
+        ("suggested", manifest.Kind.NATURAL_LANGUAGE, "Count resets to 0.", None, False),
+        ("demo", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty raises underflow.", None, True),
+        ("dropped", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty is ignored.", None, False),
+    ]
+    assert [p.property_result_id for p in written] == [None, None, "result-parse", None, None, None]
+    assert (
+        "# Fifo.ack; proved when proposed; Aristotle describes it as: The SystemVerilog assertion top.assert_ack holds, "
+        "with assert_en 1 after reset: ack follows req.\n" in text
+    )
+    assert (
+        "# Fifo.parse; proved when proposed; Aristotle describes it as: parse_header reads within its buffer.\n" in text
+    )
+    assert "# Fifo.demo; refuted when proposed, a deliberate counterexample\n" in text
+    assert (
+        "# dropped; the project has no property under this id, as when the `aristotle ci` run never got to it or a run "
+        "removed it\n" in text
+    )
+    assert (
+        "The project this copies has no property under dropped, which its `aristotle ci` run's manifest lists, as when "
+        "the run never got to it or a run removed it, so it is written as the manifest had it, with no verdict yet: "
+        "remove it if you no longer want it checked."
+    ) in caplog.text
+    # The manifest's expect is the user's, not something Aristotle said.
+    assert "on purpose" not in caplog.text
+    assert "already refuted" not in caplog.text
+    assert "files hold no manifest" not in caplog.text
+
+
+async def test_from_an_aristotle_ci_project_warns_of_a_proof_its_manifest_expects_to_be_refuted(repo: Path, caplog):
+    checked = (
+        manifest.RequestedProperty(
+            "fixed", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty raises underflow.", expect_refuted=True
+        ),
+        manifest.RequestedProperty(
+            "pending", manifest.Kind.NATURAL_LANGUAGE, "A full FIFO drops the write.", expect_refuted=True
+        ),
+        manifest.RequestedProperty("broken", manifest.Kind.NATURAL_LANGUAGE, "Count never wraps."),
+    )
+    declarations = [
+        _proposal("fixed", None, 1),
+        _proposal("pending", None, 2, status=DeclarationStatus.IN_PROGRESS),
+        _proposal("broken", None, 3, status=DeclarationStatus.REFUTED, evidence=DeclarationEvidence.COUNTEREXAMPLE),
+    ]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(repo, {}, declarations, task=_ci_run(*checked), uploaded=_uploaded(*checked))
+
+    assert [p.expect_refuted for p in manifest.load(repo / "aristotle.toml").properties] == [True, True, False]
+    assert (
+        "# Fifo.fixed; proved when proposed, so CI fails on it as it stands: the manifest expects it to be refuted\n"
+        in text
+    )
+    assert "# Fifo.pending\n" in text
+    assert (
+        "Aristotle proved fixed, though the manifest this copies expects it to be refuted, so `aristotle ci` fails on "
+        'it as it stands: remove expect = "refuted" from it if it should hold.'
+    ) in caplog.text
+    assert "# Fifo.broken; refuted when proposed, so CI fails on it as it stands\n" in text
+    assert "Aristotle already refuted broken, so `aristotle ci` fails on it as it stands." in caplog.text
+    assert "on purpose" not in caplog.text
+
+
+async def test_from_an_aristotle_ci_project_predicts_nothing_of_a_proof_its_run_never_checked(repo: Path, caplog):
+    checked = (
+        manifest.RequestedProperty(
+            "fixed", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty raises underflow.", expect_refuted=True
+        ),
+    )
+    run = _ci_run(*checked)
+    run.status = TaskStatus.FAILED
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(repo, {}, [_proposal("fixed", None, 1)], task=run, uploaded=_uploaded(*checked))
+
+    assert "# Fifo.fixed; proved when proposed, unchecked\n" in text
+    assert "Aristotle proved" not in caplog.text
+
+
+async def test_from_an_aristotle_ci_project_leaves_a_proof_a_later_run_restated_to_its_restated_warning(
+    repo: Path, caplog
+):
+    checked = (
+        manifest.RequestedProperty("demo", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty raises.", expect_refuted=True),
+    )
+    run = _ci_run(*checked)
+    run.agent_task_id = "ci-run"
+    follow_up = _task()
+    follow_up.agent_task_id = "follow-up"
+    follow_up.created_at = datetime(2026, 1, 3)
+    restated = _proposal("demo", "Pop on empty is ignored.", 1).model_copy(
+        update={"last_updated": datetime(2026, 1, 4)}
+    )
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from_listing([restated], [follow_up, run], run, _uploaded(*checked))
+
+    text = (repo / "aristotle.toml").read_text()
+    assert [p.expect_refuted for p in manifest.load(repo / "aristotle.toml").properties] == [True]
+    assert (
+        "# Fifo.demo; proved when proposed; a later run changed it after the `aristotle ci` run; Aristotle describes it "
+        "as: Pop on empty is ignored.\n" in text
+    )
+    # The later run's proof is of its own statement, which says nothing of the manifest's.
+    assert "Aristotle proved" not in caplog.text
+    assert "A later run changed demo after the `aristotle ci` run this copies" in caplog.text
+
+
+EDITED = manifest.render([manifest.RequestedProperty("ack", manifest.Kind.SVA, "top.assert_req")], header=[])
+"""A manifest a later run changed: the same id, another assertion."""
+
+RUN_CHECKED = (
+    manifest.RequestedProperty("ack", manifest.Kind.SVA, "top.assert_ack"),
+    manifest.RequestedProperty("unreached", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty is ignored."),
+)
+"""The manifest a run checked, whose digest its record gives."""
+
+SPANNING = gzip.decompress(
+    _archive_bytes({"aristotle.toml": manifest.render(list(RUN_CHECKED), header=[f"line {n}" for n in range(2000)])})
+)
+"""An uncompressed archive whose one file, the run's manifest, runs through its middle."""
+
+COMPRESSED = gzip.compress(SPANNING)
+TRUNCATED = COMPRESSED[: len(COMPRESSED) // 2]
+CORRUPT = gzip.compress(SPANNING[: len(SPANNING) // 2]) + b"not gzip"
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        {"ci/props.toml": "checked"},
+        {
+            "pyproject.toml": '[project]\nname = "fifo"\n',
+            "notes.toml": "[[",
+            "old/aristotle.toml": EDITED,
+            "aristotle.toml": "checked",
+        },
+        {"hw/aristotle.toml": "checked"},
+    ],
+    ids=["under another name", "beside other TOML files", "in a folder"],
+)
+async def test_from_an_aristotle_ci_project_finds_the_manifest_its_run_checked_by_its_digest(repo: Path, layout):
+    checked = (manifest.RequestedProperty("ack", manifest.Kind.SVA, "top.assert_ack", assumptions="en is 1."),)
+    text = manifest.render(list(checked), header=[])
+    uploaded = {name: text if content == "checked" else content for name, content in layout.items()}
+
+    await _setup_from(repo, {}, [_proposal("ack", "Ack follows req.", 1)], task=_ci_run(*checked), uploaded=uploaded)
+
+    assert [(p.kind, p.statement, p.assumptions) for p in manifest.load(repo / "aristotle.toml").properties] == [
+        (manifest.Kind.SVA, "top.assert_ack", "en is 1.")
+    ]
+
+
+@pytest.mark.parametrize(
+    "uploaded",
+    [
+        None,
+        {"aristotle.toml": EDITED},
+        {"fifo.v": "module fifo;\nendmodule\n"},
+        b"not an archive",
+        TRUNCATED,
+        CORRUPT,
+        {"aristotle.toml": "#" * (4 * 1024 * 1024) + "\n" + manifest.render(list(RUN_CHECKED), header=[])},
+    ],
+    ids=["no files", "changed", "not uploaded", "unreadable", "truncated", "corrupt", "too large"],
+)
+async def test_from_an_aristotle_ci_project_whose_files_lack_its_manifest_writes_descriptions(
+    repo: Path, caplog, uploaded
+):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(
+            repo,
+            {},
+            [_proposal("ack", "Ack follows the input contract.", 1)],
+            task=_ci_run(*RUN_CHECKED),
+            uploaded=uploaded,
+        )
+
+    # The manifest's unreached, which the project lists nothing under, is unknown without the manifest.
+    assert [(p.kind, p.statement) for p in manifest.load(repo / "aristotle.toml").properties] == [
+        (manifest.Kind.NATURAL_LANGUAGE, "Ack follows the input contract.")
+    ]
+    # Written from its description, which may lean on the assumptions the manifest gave it.
+    assert 'check it before you commit: it says "the input contract"' in text
+    assert (
+        f"Project {PROJECT_ID}'s files hold no manifest with the properties its `aristotle ci` run checked, as when it "
+        "wasn't committed or a later run changed it, so the properties the project lists are written from Aristotle's "
+        "descriptions, which may lose the kinds, `assumptions` and `expect` that manifest gave them, and one it lists "
+        "nothing under is left out: compare them with that manifest before you commit."
+    ) in caplog.text
+
+
+EXPECTED = (
+    manifest.RequestedProperty("ack", manifest.Kind.SVA, "top.assert_ack"),
+    manifest.RequestedProperty(
+        "demo", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty raises underflow.", expect_refuted=True
+    ),
+)
+"""A manifest whose second property is a deliberate counterexample."""
+
+UNEXPECTED = (EXPECTED[0], dataclasses.replace(EXPECTED[1], expect_refuted=False))
+"""The same properties, none of them expected to be refuted."""
+
+EXPECTED_DECLARATIONS = [
+    _proposal("ack", "Ack follows req.", 1),
+    _proposal("demo", "Pop on empty raises underflow.", 2),
+]
+
+
+def _two_manifests(first: tuple[manifest.RequestedProperty, ...], second: tuple[manifest.RequestedProperty, ...]):
+    """A project's files: the code, and a manifest of ``first`` before one of ``second``."""
+    return {
+        "fifo.v": "module fifo;\nendmodule\n",
+        "aristotle.toml": manifest.render(list(first), header=[]),
+        "ci/other.toml": manifest.render(list(second), header=[]),
+    }
+
+
+@pytest.mark.parametrize("checked_first", [True, False], ids=["checked first", "checked second"])
+@pytest.mark.parametrize("checked", [EXPECTED, UNEXPECTED], ids=["one expected refuted", "none expected refuted"])
+async def test_from_copies_expect_only_from_the_manifest_whose_expectations_its_run_recorded(
+    repo: Path, caplog, checked, checked_first: bool
+):
+    other = UNEXPECTED if checked is EXPECTED else EXPECTED
+    uploaded = _two_manifests(checked, other) if checked_first else _two_manifests(other, checked)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from(repo, {}, EXPECTED_DECLARATIONS, task=_ci_run(*checked), uploaded=uploaded)
+
+    written = manifest.load(repo / "aristotle.toml").properties
+    assert [(p.kind, p.statement, p.expect_refuted) for p in written] == [
+        (p.kind, p.statement, p.expect_refuted) for p in checked
+    ]
+    assert "recorded expectations" not in caplog.text
+    assert "other expectations" not in caplog.text
+
+
+async def test_from_writes_descriptions_where_the_files_hold_its_runs_manifest_only_with_other_expectations(
+    repo: Path, caplog
+):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from(repo, {}, EXPECTED_DECLARATIONS, task=_ci_run(*EXPECTED), uploaded=_uploaded(*UNEXPECTED))
+
+    written = manifest.load(repo / "aristotle.toml").properties
+    assert [(p.kind, p.statement, p.expect_refuted) for p in written] == [
+        (manifest.Kind.NATURAL_LANGUAGE, "Ack follows req.", False),
+        (manifest.Kind.NATURAL_LANGUAGE, "Pop on empty raises underflow.", False),
+    ]
+    assert (
+        f"Project {PROJECT_ID}'s files hold the properties its `aristotle ci` run checked only with other expectations "
+        "than that run recorded, as when a later run changed an `expect`, so the properties the project lists are "
+        "written from Aristotle's descriptions, which may lose the kinds, `assumptions` and `expect` that manifest gave "
+        "them, and one it lists nothing under is left out: compare them with that manifest before you commit."
+    ) in caplog.messages
+
+
+async def test_from_a_run_recorded_before_expectations_writes_descriptions_where_its_manifests_differ_in_expect(
+    repo: Path, caplog
+):
+    uploaded = _two_manifests(EXPECTED, UNEXPECTED)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from(
+            repo, {}, EXPECTED_DECLARATIONS, task=_ci_run(*EXPECTED, expectations=False), uploaded=uploaded
+        )
+
+    written = manifest.load(repo / "aristotle.toml").properties
+    assert [(p.kind, p.expect_refuted) for p in written] == [
+        (manifest.Kind.NATURAL_LANGUAGE, False),
+        (manifest.Kind.NATURAL_LANGUAGE, False),
+    ]
+    assert (
+        f"Project {PROJECT_ID}'s files hold the properties its `aristotle ci` run checked in manifests whose `expect` "
+        "differ, and that run's record, from before `aristotle ci` recorded expectations, doesn't say which it "
+        "checked, so the properties the project lists are written from Aristotle's descriptions, which may lose the "
+        "kinds, `assumptions` and `expect` that manifest gave them, and one it lists nothing under is left out: "
+        "compare them with that manifest before you commit."
+    ) in caplog.messages
+
+
+@pytest.mark.parametrize(
+    "uploaded", [_uploaded(*EXPECTED), _two_manifests(EXPECTED, EXPECTED)], ids=["one manifest", "two that agree"]
+)
+async def test_from_a_run_recorded_before_expectations_copies_its_manifest_and_warns_its_expect_is_unchecked(
+    repo: Path, caplog, uploaded
+):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from(
+            repo, {}, EXPECTED_DECLARATIONS, task=_ci_run(*EXPECTED, expectations=False), uploaded=uploaded
+        )
+
+    written = manifest.load(repo / "aristotle.toml").properties
+    assert [(p.kind, p.statement, p.expect_refuted) for p in written] == [
+        (p.kind, p.statement, p.expect_refuted) for p in EXPECTED
+    ]
+    assert (
+        f"Project {PROJECT_ID}'s `aristotle ci` run was recorded before `aristotle ci` recorded expectations, so which "
+        'properties this marks expect = "refuted" is as the project\'s files have it, which may not be what that run '
+        "checked: make sure it is what you mean before you commit."
+    ) in caplog.messages
+
+
+BROKEN_AFTER = gzip.compress(
+    gzip.decompress(
+        _archive_bytes(
+            {
+                "aristotle.toml": manifest.render(list(EXPECTED), header=[]),
+                "noise.v": random.Random(0).randbytes(100_000).hex(),
+            }
+        )
+    )
+)
+"""An archive whose first file is EXPECTED's manifest, and whose second, incompressible, runs on past where it breaks."""
+
+
+@pytest.mark.parametrize("expectations", [True, False], ids=["recorded", "recorded before"])
+async def test_from_an_archive_that_breaks_off_after_the_runs_manifest(repo: Path, caplog, expectations: bool):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from(
+            repo,
+            {},
+            EXPECTED_DECLARATIONS,
+            task=_ci_run(*EXPECTED, expectations=expectations),
+            uploaded=BROKEN_AFTER[: len(BROKEN_AFTER) // 2],
+        )
+
+    written = manifest.load(repo / "aristotle.toml").properties
+    # Only a record of the expectations vouches for the manifest before the files that couldn't be read.
+    assert [p.kind for p in written] == (
+        [p.kind for p in EXPECTED] if expectations else [manifest.Kind.NATURAL_LANGUAGE] * len(EXPECTED)
+    )
+    unread = (
+        f"Project {PROJECT_ID}'s files couldn't be read in full, and those read don't settle which manifest its "
+        "`aristotle ci` run checked, so the properties the project lists are written from Aristotle's descriptions"
+    )
+    assert (unread in caplog.text) is not expectations
+
+
+async def test_from_an_aristotle_ci_project_flags_a_value_but_not_the_wording_of_its_manifest(repo: Path):
+    checked = (
+        manifest.RequestedProperty("vendor", manifest.Kind.NATURAL_LANGUAGE, "Grant follows the contract we agreed."),
+        manifest.RequestedProperty(
+            "depth", manifest.Kind.NATURAL_LANGUAGE, "With DEPTH = 8, the FIFO never overflows."
+        ),
+        manifest.RequestedProperty("ack", manifest.Kind.SVA, "fifo.a_ack"),
+    )
+
+    fifo = (
+        "module fifo (input clk, input ack);\n  localparam DEPTH = 4;\n  a_ack: assert property (@(posedge clk) ack);\n"
+    )
+
+    text = await _setup_from(
+        repo,
+        {"fifo.v": f"{fifo}endmodule\n"},
+        [
+            _proposal("vendor", None, 1),
+            _proposal("depth", None, 2),
+            _proposal("suggested", "It meets the input contract.", 3),
+            _proposal("ack", None, 4, source_file="original/fifo.v"),
+        ],
+        task=_ci_run(*checked),
+        uploaded=_uploaded(*checked),
+    )
+
+    assert "# Fifo.vendor; proved when proposed\n" in text
+    assert (
+        '# Fifo.suggested; proved when proposed; check it before you commit: it says "the input contract", which may '
+        "refer to the conversation of the run it was copied from\n" in text
+    )
+    assert (
+        '# Fifo.depth; proved when proposed; check it before you commit: it says "DEPTH = 8", and the code sets DEPTH '
+        "only to 4 in fifo.v\n" in text
+    )
+    # The manifest's statement is its own, not one written from where Aristotle placed the property.
+    assert "# Fifo.ack (original/fifo.v); proved when proposed\n" in text
+
+
+async def _setup_from_listing(
+    declarations,
+    listed: list[MagicMock],
+    first: MagicMock,
+    uploaded: dict[str, str] | None = None,
+    published: dict[str, str | bytes] | None = None,
+) -> None:
+    """Run ``ci setup --from`` on ``declarations`` of a project whose tasks list as ``listed``, newest first, whose
+    first run is ``first``, whose files are ``uploaded`` and that ``published`` Lean files."""
+
+    async def tasks(limit: int = 50, newest_first: bool = True, **kwargs):
+        return listed[:limit] if newest_first else [first], None
+
+    args, action = _parse(["setup", "--from", PROJECT_ID])
+    assert action.preflight(args) is None
+    with (
+        patch.object(Project, "_resolve", AsyncMock(return_value=(PROJECT_ID, None))),
+        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
+        patch.object(Project, "get_tasks", AsyncMock(side_effect=tasks)),
+        patch.object(Project, "get_declarations", AsyncMock(return_value=declarations)),
+        patch.object(Project, "get_files", _saving(uploaded)),
+        patch.object(Project, "save_files", _serving(published or {})),
+    ):
+        assert await action.run_action(args) == EXIT_SUCCESS
+
+
+async def test_from_an_aristotle_ci_project_flags_wording_but_not_its_manifests(repo: Path):
+    checked = (
+        manifest.RequestedProperty("vendor", manifest.Kind.NATURAL_LANGUAGE, "Grant follows the contract we agreed."),
+    )
+    run = _ci_run(*checked)
+    run.agent_task_id = "ci-run"
+    follow_up = _task()
+    follow_up.agent_task_id = "follow-up"
+    follow_up.created_at = datetime(2026, 1, 3)
+    declarations = [
+        _proposal("vendor", None, 1),
+        _proposal("suggested", "It meets the input contract.", 2),
+        _proposal("held", "As agreed, a request is held until granted.", 3).model_copy(
+            update={"last_updated": datetime(2026, 1, 4)}
+        ),
+    ]
+
+    await _setup_from_listing(declarations, [follow_up, run], run, _uploaded(*checked))
+
+    text = (repo / "aristotle.toml").read_text()
+    assert "# Fifo.vendor; proved when proposed\n" in text
+    assert '# Fifo.suggested; proved when proposed; check it before you commit: it says "the input contract"' in text
+    assert '# Fifo.held; proved when proposed; check it before you commit: it says "As agreed"' in text
+
+
+async def test_from_an_aristotle_ci_project_keeps_its_manifests_ids(repo: Path):
+    checked = (
+        manifest.RequestedProperty("foo_bar", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty is ignored."),
+        manifest.RequestedProperty("gone", manifest.Kind.NATURAL_LANGUAGE, "Push on full is ignored."),
+    )
+    declarations = [
+        _proposal("foo bar", "Count resets to 0.", 1),
+        _proposal("foo_bar", None, 2),
+        _proposal("gone!", "Count never wraps.", 3),
+    ]
+
+    await _setup_from(repo, {}, declarations, task=_ci_run(*checked), uploaded=_uploaded(*checked))
+
+    assert [(p.id, p.statement) for p in manifest.load(repo / "aristotle.toml").properties] == [
+        ("foo_bar_2", "Count resets to 0."),
+        ("foo_bar", "Pop on empty is ignored."),
+        ("gone_2", "Count never wraps."),
+        ("gone", "Push on full is ignored."),
+    ]
+
+
+async def test_from_an_aristotle_ci_project_warns_of_a_manifest_property_a_later_run_changed(repo: Path, caplog):
+    checked = (
+        manifest.RequestedProperty("kept", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty is ignored."),
+        manifest.RequestedProperty(
+            "safe", manifest.Kind.NATURAL_LANGUAGE, "The FIFO never accepts a write while full, as agreed."
+        ),
+    )
+    run = _ci_run(*checked)
+    run.agent_task_id = "ci-run"
+    follow_up = _task()
+    follow_up.agent_task_id = "follow-up"
+    follow_up.created_at = datetime(2026, 1, 3)
+    restated = "A write while full is dropped unless bypass is high."
+    declarations = [
+        _proposal("kept", None, 1),
+        _proposal("safe", restated, 2).model_copy(update={"last_updated": datetime(2026, 1, 4)}),
+    ]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from_listing(declarations, [follow_up, run], run, _uploaded(*checked))
+
+    text = (repo / "aristotle.toml").read_text()
+    assert [p.statement for p in manifest.load(repo / "aristotle.toml").properties] == [
+        "Pop on empty is ignored.",
+        "The FIFO never accepts a write while full, as agreed.",
+    ]
+    assert "# Fifo.kept; proved when proposed\n" in text
+    assert (
+        "# Fifo.safe; proved when proposed; a later run changed it after the `aristotle ci` run; Aristotle describes it "
+        f"as: {restated}\n" in text
+    )
+    # Its statement is the manifest's, which no conversation wrote.
+    assert "check it before you commit" not in text
+    assert (
+        "A later run changed safe after the `aristotle ci` run this copies, and may have restated it, but its statement "
+        "is the manifest's: compare it with how Aristotle describes it in its comment before you commit."
+    ) in caplog.text
+
+
+async def test_from_an_aristotle_ci_project_keeps_each_manifest_property_the_project_has_none_under(repo: Path, caplog):
+    checked = (
+        manifest.RequestedProperty("kept", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty is ignored."),
+        manifest.RequestedProperty("gone", manifest.Kind.SVA, "fifo.a_full"),
+        manifest.RequestedProperty(
+            "unreached", manifest.Kind.NATURAL_LANGUAGE, "It holds, as agreed.", assumptions="rst is held for 2 cycles."
+        ),
+    )
+    run = _ci_run(*checked)
+    run.agent_task_id = "ci-run"
+    follow_up = _task()
+    follow_up.agent_task_id = "follow-up"
+    follow_up.created_at = datetime(2026, 1, 3)
+    # The project lists no removed property, so "gone", which a run may have removed, isn't listed at all.
+    declarations = [_proposal("kept", None, 1)]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from_listing(declarations, [follow_up, run], run, _uploaded(*checked))
+
+    text = (repo / "aristotle.toml").read_text()
+    assert [(p.id, p.kind, p.assumptions) for p in manifest.load(repo / "aristotle.toml").properties] == [
+        ("kept", manifest.Kind.NATURAL_LANGUAGE, None),
+        ("gone", manifest.Kind.SVA, None),
+        ("unreached", manifest.Kind.NATURAL_LANGUAGE, "rst is held for 2 cycles."),
+    ]
+    assert (
+        "# gone; the project has no property under this id, as when the `aristotle ci` run never got to it or a run "
+        "removed it\n" in text
+    )
+    assert "has no property under gone, unreached, which its `aristotle ci` run's manifest lists" in caplog.text
+    # Its statement is the manifest's own.
+    assert "check it before you commit" not in text
+
+
+async def test_from_an_aristotle_ci_project_writes_a_suggestion_on_a_manifest_assertion_in_words(repo: Path):
+    checked = (manifest.RequestedProperty("ack", manifest.Kind.SVA, "top.assert_ack"),)
+    top = (
+        "module top (input clk, input req, output ack);\n  assert_ack: assert property (@(posedge clk) req |=> ack);\n"
+    )
+    on_it = {"source_file": "top.sv", "source_anchor": "assert_ack: assert property (@(posedge clk) req |=> ack);"}
+    declarations = [
+        _proposal("before", "The assertion assert_ack holds: ack follows req.", 1, **on_it),
+        _proposal("ack", None, 2),
+        _proposal("after", "The assertion assert_ack holds: ack follows req.", 3, **on_it),
+    ]
+
+    await _setup_from(
+        repo, {"top.sv": f"{top}endmodule\n"}, declarations, task=_ci_run(*checked), uploaded=_uploaded(*checked)
+    )
+
+    assert [(p.id, p.kind) for p in manifest.load(repo / "aristotle.toml").properties] == [
+        ("before", manifest.Kind.NATURAL_LANGUAGE),
+        ("ack", manifest.Kind.SVA),
+        ("after", manifest.Kind.NATURAL_LANGUAGE),
+    ]
+
+
+async def test_from_a_project_whose_prompt_holds_no_run_record_writes_its_descriptions(repo: Path, caplog):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from(
+            repo,
+            {},
+            CI_RUN_DECLARATIONS,
+            task=_ci_run(*CI_RUN_PROPERTIES, recorded=False),
+            uploaded=_uploaded(*CI_RUN_PROPERTIES),
+        )
+
+    assert [(p.kind, p.assumptions) for p in manifest.load(repo / "aristotle.toml").properties] == [
+        (manifest.Kind.NATURAL_LANGUAGE, None)
+    ] * 5
+    assert "files hold no manifest" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("first_run", "files", "code", "hint"),
+    [
+        (
+            AristotleAPIError("Service unavailable", status_code=503),
+            None,
+            EXIT_INFRASTRUCTURE_ERROR,
+            "Once Aristotle answers",
+        ),
+        (None, AristotleAPIError("Not found", status_code=404), EXIT_NOT_FOUND, "Once Aristotle answers"),
+        (None, OSError(28, "No space left on device"), EXIT_INFRASTRUCTURE_ERROR, "Once that's fixed"),
+    ],
+    ids=["first run", "files", "saving the files"],
+)
+async def test_from_a_project_whose_first_run_or_files_cannot_be_read_writes_nothing(
+    repo: Path, caplog, first_run, files, code, hint
+):
+    run = _ci_run(manifest.RequestedProperty("p", manifest.Kind.NATURAL_LANGUAGE, "It holds."))
+
+    async def tasks(limit: int, newest_first: bool = True, **kwargs):
+        if not newest_first and first_run is not None:
+            raise first_run
+        return [run], None
+
+    args, action = _parse(["setup", "--from", PROJECT_ID])
+
+    assert action.preflight(args) is None
+    with (
+        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
+        patch.object(Project, "get_tasks", AsyncMock(side_effect=tasks)),
+        patch.object(Project, "get_declarations", AsyncMock(return_value=[_proposal("p", "It holds.", 1)])),
+        patch.object(Project, "get_files", AsyncMock(side_effect=files)),
+        caplog.at_level(logging.INFO, logger="aristotle"),
+    ):
+        assert await action.run_action(args) == code
+
+    assert not (repo / "aristotle.toml").exists()
+    assert (
+        f"Project {PROJECT_ID}'s first run or files couldn't be read, so the manifest its first run checked, if any, "
+        "can't be copied, and nothing was written"
+    ) in caplog.text
+    assert f"{hint}, run it again with" in caplog.text
+    assert f"aristotle ci setup --from {PROJECT_ID}" in caplog.text
+
+
+def test_a_manifest_copy_that_cannot_be_written_is_an_error_not_a_missing_manifest(tmp_path: Path):
+    archive = tmp_path / "files.tar.gz"
+    archive.write_bytes(_archive_bytes({"aristotle.toml": manifest.render(list(RUN_CHECKED), header=[])}))
+    checked = manifest.Manifest(path=Path("aristotle.toml"), properties=list(RUN_CHECKED))
+    record = RunRecord(None, "0" * 64, manifest_digest(checked), expectations_digest(checked))
+
+    with pytest.raises(OSError):
+        _recorded_manifest(archive, record, tmp_path / "missing" / "aristotle.toml")
 
 
 async def test_without_a_terminal_setup_refuses_and_points_at_from(repo: Path, monkeypatch, caplog):
@@ -1133,10 +2115,13 @@ async def test_from_takes_its_budget_from_the_run_that_set_the_properties_not_a_
     args, action = _parse(["setup", "--from", PROJECT_ID])
     assert action.preflight(args) is None
 
+    async def tasks(limit: int, newest_first: bool = True, **kwargs):
+        return ([follow_up, run] if newest_first else [run, follow_up])[:limit], None
+
     with (
         patch.object(Project, "_resolve", AsyncMock(return_value=(PROJECT_ID, None))),
         patch.object(Project, "from_id", AsyncMock(return_value=_project())),
-        patch.object(Project, "get_tasks", AsyncMock(return_value=([follow_up, run], None))),
+        patch.object(Project, "get_tasks", AsyncMock(side_effect=tasks)),
         patch.object(
             Project, "get_declarations", AsyncMock(return_value=[_proposal("p", "It holds.", 1, status=status)])
         ),
@@ -1354,8 +2339,11 @@ async def test_an_unchecked_verdict_settles_no_expected_failure_or_deliberate_co
     )
     assert [p.expect_refuted for p in manifest.load(repo / "aristotle.toml").properties] == [False, True]
     assert (
-        "Aristotle expects wraps to be refuted, so `aristotle ci` would fail on it. A refuted property" in caplog.text
+        "Aristotle expects wraps to be refuted, though its run didn't settle it: `aristotle ci` fails on it if "
+        "Aristotle refutes it, and if it gets no verdict only with --fail-on no-verdict. A refuted property"
+        in caplog.text
     )
+    assert "would fail" not in caplog.text
     assert 'Aristotle says demo shows a counterexample on purpose, so it is written with expect = "refuted"' in (
         caplog.text
     )
@@ -1490,11 +2478,17 @@ async def test_statements_lose_the_prompts_numbering_and_name_their_module_and_f
         _proposal("numbered_claim", "12. Claim that in fifo, empty is low after a push.", 12, **in_fifo),
         _proposal("signal", "claim that is granted stays high until ack.", 13),
         _proposal("suggested_numbered", "Suggested: (2) In module `fifo`, count is never negative.", 14),
+        _proposal("suggestion", "Suggestion: In module `fifo`, pop on empty is ignored.", 15),
+        # Every property here is Aristotle's own, so none is a suggestion beside requested ones: each keeps its text.
+        _proposal(
+            "unrequested", "Suggested (not requested): In module `fifo`, count wraps. This holds from reset.", 16
+        ),
     ]
 
     code, _ = await _setup([], declarations)
 
     assert code == EXIT_SUCCESS
+    assert "suggested it on its own" not in (rtl / "aristotle.toml").read_text()
     assert [p.statement for p in manifest.load(rtl / "aristotle.toml").properties] == [
         "No overflow: count never exceeds DEPTH. (Module `fifo` in `rtl/fifo.v`.)",
         "In module `fifo` of `rtl/fifo.v`, full is high when count is DEPTH.",
@@ -1510,7 +2504,414 @@ async def test_statements_lose_the_prompts_numbering_and_name_their_module_and_f
         "in fifo, empty is low after a push. (In `rtl/fifo.v`.)",
         "claim that is granted stays high until ack.",
         "In module `fifo`, count is never negative.",
+        "In module `fifo`, pop on empty is ignored.",
+        "In module `fifo`, count wraps. This holds from reset.",
     ]
+
+
+BCD_COUNTER_RTL = """\
+module bcd_counter (input clk, input rst, input en, output reg [3:0] count);
+  always @(posedge clk)
+    if (rst) count <= 4'd0;
+    else if (en) count <= (count == 4'd10) ? 4'd0 : count + 4'd1;
+endmodule
+"""
+
+
+def _requested(declaration):
+    """``declaration`` as a property the run was asked for, as a `ci` run registers its manifest's."""
+    return declaration.model_copy(update={"source": DeclarationSource.USER})
+
+
+async def test_from_a_ci_run_writes_its_suggestion_without_the_lead_in_or_remarks_and_its_requests_as_they_were(
+    repo: Path, caplog
+):
+    in_counter = {"source_file": "rtl/bcd_counter.v", "source_anchor": "  always @(posedge clk)"}
+    at_most_nine = (
+        "In module bcd_counter, if cycle t0 is the first cycle in which rst is high, then in every later cycle t > t0 "
+        "the 4-bit output count (unsigned) is at most 9. Nothing is assumed about rst or en after t0."
+    )
+    reset_clears = (
+        "In module bcd_counter, for every clock cycle t: if rst is 1 in cycle t, then count is 4'd0 in cycle t+1 "
+        "(SVA: rst |=> count == 4'd0). No initial reset or other assumption is required."
+    )
+    at_most_ten = (
+        "in module bcd_counter, if cycle t0 is the first cycle in which rst is high, then in every later cycle t > t0 "
+        "the output count is at most 10."
+    )
+    remark = "This is the bound the RTL actually keeps, since count wraps from 4'd10 (not 4'd9) back to 0."
+    refuted = {"status": DeclarationStatus.REFUTED, "evidence": DeclarationEvidence.COUNTEREXAMPLE}
+    declarations = [
+        _requested(_proposal("count_at_most_nine", at_most_nine, 1, **refuted, **in_counter)),
+        _requested(_proposal("reset_clears", reset_clears, 2, **in_counter)),
+        _proposal("count-at-most-ten", f"Suggestion (not requested): {at_most_ten} {remark}", 3, **in_counter),
+    ]
+    (repo / "rtl").mkdir()
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(repo, {"rtl/bcd_counter.v": BCD_COUNTER_RTL}, declarations)
+
+    in_file = "(In `rtl/bcd_counter.v`.)"
+    assert (
+        "# Fifo.count_at_most_nine (rtl/bcd_counter.v); refuted when proposed, so CI fails on it as it stands\n"
+        "[requested_properties.count_at_most_nine]\n"
+        'kind = "natural_language"\n'
+        f'property = "{at_most_nine} {in_file}"\n'
+        "\n"
+        "# Fifo.reset_clears (rtl/bcd_counter.v); proved when proposed\n"
+        "[requested_properties.reset_clears]\n"
+        'kind = "natural_language"\n'
+        f'property = "{reset_clears} {in_file}"\n'
+        "\n"
+        "# Fifo.count-at-most-ten (rtl/bcd_counter.v); proved when proposed; Aristotle suggested it on its own, and "
+        f"its description went on: {remark}\n"
+        "[requested_properties.count-at-most-ten]\n"
+        'kind = "natural_language"\n'
+        f'property = "{at_most_ten} {in_file}"\n'
+    ) in text
+    written = manifest.load(repo / "aristotle.toml").properties
+    assert [p.id for p in written] == ["count_at_most_nine", "reset_clears", "count-at-most-ten"]
+    for p in written:
+        assert f"\n  {p.id}: {p.statement}\n" in caplog.text
+    refused = (
+        f"Aristotle already refuted count_at_most_nine, so `aristotle ci` fails on it as it stands. {REFUTED_RULE}"
+    )
+    assert refused in caplog.messages
+    assert (
+        "Check count-at-most-ten before you commit: Aristotle suggested it on its own, and its statement is only the "
+        "start of Aristotle's description. Its comment has the rest, in case the statement needs it."
+    ) in caplog.messages
+
+
+@pytest.mark.parametrize(
+    ("description", "rest"),
+    [
+        ("Suggestion: count never exceeds 10.", ""),
+        ("Suggested (unrequested): (2) Count never exceeds 10. It wraps at 10.", "It wraps at 10."),
+        ("Suggestion: count resets to 4'd0, and Aristotle's bound is 4'd10. It wraps.", "It wraps."),
+        ("Suggestion: count is at most 10, cf. Section 3. It wraps.", "It wraps."),
+        ("Suggestion: count is small, eg. Ten or less. It wraps.", "It wraps."),
+        ("Suggestion: count is small, ie. Ten or less. It wraps.", "It wraps."),
+        ("Suggestion: q is stable w.r.t. clk while en is low. It is gated.", "It is gated."),
+        ("Suggestion: sum resp. carry is the low resp. high bit. It adds.", "It adds."),
+        ("Suggestion: grant goes to A vs. B by priority. It is fixed.", "It is fixed."),
+        ("Suggestion: grant goes to A resp. B by priority. It is fixed.", "It is fixed."),
+        ("Suggestion: count is at most 10, Cf. Section 3. It wraps.", "It wraps."),
+        ("Suggestion: the low bit is A, Resp. B. It adds.", "It adds."),
+        # Not after a word that only ends like an abbreviation, nor before one that only starts like "Else".
+        ("Suggestion: count is held in a reg. It wraps.", "It wraps."),
+        ("Suggestion: count is at most 10. Elsewhere it holds.", "Elsewhere it holds."),
+        # A note in parentheses saying it wasn't asked for is part of the lead-in.
+        ("Suggestion(not requested): count never exceeds 10.", ""),
+        ("Suggestion (Not requested): count never exceeds 10.", ""),
+        ("Suggestion (optional): count never exceeds 10. It wraps.", "It wraps."),
+        ("Suggestion: y equals sel ? A : B in every cycle. It is a mux.", "It is a mux."),
+        ("Suggestion: count is at most 10 in rtl/bcd_counter.v. This is the bound.", "This is the bound."),
+        ("Suggestion: count equals u_fifo.q. This is the bound.", "This is the bound."),
+        ("Suggestion: for every i in 0 .. N-1, entry i is valid. It is checked.", "It is checked."),
+        ("Suggestion: the pointer stays in 0 ... DEPTH-1. It wraps.", "It wraps."),
+        ("Suggestion: count is at most 10.\nThe RTL wraps at 10. Assumes: en is high.", "The RTL wraps at 10."),
+        # What follows the break may hold anything.
+        ("Suggestion: count is at most 10. `count` wraps at 10.", "`count` wraps at 10."),
+        ('Suggestion: count is at most 10. "Wrap" happens at 10.', '"Wrap" happens at 10.'),
+        ("Suggestion: count is at most 10. “Wrap” happens at 10.", "“Wrap” happens at 10."),
+        ("Suggestion: count is at most 10. ‘Wrap’ happens at 10.", "‘Wrap’ happens at 10."),
+        ("Suggestion: count is at most 10. It wraps from 4'd10 (not 4'd9).", "It wraps from 4'd10 (not 4'd9)."),
+        # A sentence that starts "Then", "Otherwise" or "Else" goes on with the one before it.
+        (
+            "Suggestion: Let t0 be the first cycle with rst high. Then count is at most 10 after t0. It wraps at 10.",
+            "It wraps at 10.",
+        ),
+        (
+            "Suggestion: If count is 9, next count is 0. Otherwise count goes up by 1. Else it holds. It is a BCD "
+            "digit.",
+            "It is a BCD digit.",
+        ),
+        # Any other is cut off, and the warning says to check what the comment keeps.
+        (
+            "Suggestion: Let t0 be the first cycle with rst high. In every later cycle, count is at most 10.",
+            "In every later cycle, count is at most 10.",
+        ),
+        # A quote, backtick or bracket before the first break keeps the whole text, as the break may fall inside it,
+        # and another warning says to check it for remarks.
+        ('Suggestion: report prints "Error. Retry later" and returns -1. It is the fallback.', None),
+        ("Suggestion: report prints “Error. Retry later” and returns -1. It is the fallback.", None),
+        ("Suggestion: report prints 'Error. Retry later' and returns -1. It is the fallback.", None),
+        ("Suggestion: report prints 'Error. Retry later ' and returns. It is the fallback.", None),
+        ("Suggestion: report sets msg='Error. Retry later' and returns -1. It is the fallback.", None),
+        ("Suggestion: report prints f'Error. Retry later' and returns -1. It is the fallback.", None),
+        ("Suggestion: report prints f’Error. Retry later’ and returns -1. It is the fallback.", None),
+        ("Suggestion: report prints `` `Error. Retry` `` and returns. It is the fallback.", None),
+        ('Suggestion: count stays bounded (report prints "]" on failure. The count is unchanged). It wraps.', None),
+        ("Suggestion: count is at most 10 (it wraps at 10. Not at 9). It is the bound.", None),
+        ("Suggestion: In `bcd_counter`, count is at most 10. This is the bound.", None),
+        ("Suggestion: count stays in [0, 10). This is the bound the RTL keeps.", None),
+        ("Suggestion: count stays in (0, 10]. This is the bound the RTL keeps.", None),
+        ("Suggestion: count resets to 'b0. Aristotle's bound is 10.", None),
+        ("Suggestion: the counters' reset holds. It is kept.", None),
+        # So is one whose next sentence opens with a lowercase name, a parenthesis or a straight single quote, before
+        # which no break is found.
+        ("Suggestion: count is at most 10. (It wraps at 10.)", None),
+        ("Suggestion: count is at most 10. rst is synchronous.", None),
+        ("Suggestion: count is at most 10. 'b0 resets it.", None),
+        # And one whose first sentence ends inside a closing quote or bracket.
+        ('Suggestion: count never reads "11." This is the bound the RTL actually keeps.', None),
+        (
+            "Suggestion: count is at most 10 after t0 (the first cycle with rst high.) This is the bound.",
+            None,
+        ),
+        # No sentence may end after an exclamation mark, an abbreviation or a range, or before a "Then".
+        ("Suggestion: fact(n) returns n! For n > 12 it overflows.", ""),
+        ("Suggestion: count is small, e.g. ten or less.", ""),
+        ("Suggestion: for every i in 0 .. n-1, entry i is valid.", ""),
+        ("Suggestion: Let t0 be the first cycle with rst high. Then count is at most 10 after t0.", ""),
+    ],
+)
+async def test_a_suggestion_beside_requested_properties_is_stated_by_its_first_sentence(
+    repo: Path, caplog, description: str, rest: str | None
+):
+    declarations = [_requested(_proposal("asked", "It holds.", 1)), _proposal("suggested", description, 2)]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(repo, {}, declarations)
+
+    head = description.partition(": ")[2].removeprefix("(2) ")
+    expected = head.partition(rest)[0].strip() if rest else head
+    assert [p.statement for p in manifest.load(repo / "aristotle.toml").properties] == ["It holds.", expected]
+    if rest:
+        went_on = f", and its description went on: {rest}"
+    elif rest is None:
+        went_on = ", and its statement is all of its description, which may end with remarks on it"
+    else:
+        went_on = ""
+    assert f"# Fifo.suggested; proved when proposed; Aristotle suggested it on its own{went_on}\n" in text
+    assert ("only the start of Aristotle's description" in caplog.text) == bool(rest)
+    whole = (
+        "Check suggested before you commit: Aristotle suggested it on its own, and its statement is all of Aristotle's "
+        "description, which may end with remarks, such as why the property holds. Remove any you find."
+    )
+    assert (whole in caplog.messages) == (rest is None)
+
+
+def test_a_quote_backtick_or_bracket_of_any_kind_before_the_first_break_keeps_a_suggestion_whole():
+    for mark in "\"“”‘’'`()[]{}«»‹›„‚":
+        text = f"count is {mark}10. It wraps."
+        assert _first_sentence(text) == (text, None), mark
+    # So does a quote straight after a string literal's prefix, which an apostrophe within a word otherwise is not.
+    for prefix in ["b", "f", "r", "t", "u", "l", "n", "e", "x", "br", "fr", "rb", "rf", "rt", "tr", "u8", "F", "Rb"]:
+        text = f"report prints {prefix}'Error. Retry later' and returns -1. It is the fallback."
+        assert _first_sentence(text) == (text, None), prefix
+
+
+def test_a_full_stop_before_a_closing_quote_or_bracket_may_end_a_suggestions_first_sentence():
+    for mark in "\"”’'`)]}»›":
+        text = f"count is at most 10.{mark} It wraps."
+        assert _first_sentence(text) == (text, None), mark
+
+
+async def test_the_warnings_name_every_suggestion_cut_short_or_kept_whole_but_one_written_as_its_assertion(
+    rtl: Path, caplog
+):
+    on_overflow = {"source_file": "rtl/fifo.v", "source_anchor": NO_OVERFLOW_ASSERTION}
+    declarations = [
+        _requested(_proposal("asked", "It holds.", 1)),
+        _proposal("bounded", "Suggestion: count never exceeds DEPTH. It is a 3-bit register.", 2),
+        _proposal("whole", "Suggestion: pop on empty is ignored.", 3),
+        _proposal("guarded", "Suggestion: The assertion a_no_overflow holds. It guards push.", 4, **on_overflow),
+        _proposal("emptied", "Suggested: count is 0 after reset. Reset is synchronous.", 5),
+        _proposal("quoted", 'Suggestion: report prints "Error. Retry later". It is the fallback.', 6),
+        _proposal("spanned", "Suggestion: `count` is at most 10. It wraps.", 7),
+    ]
+    # The repository has the file the assertion is in, so no comment says it lacks it.
+    subprocess.run(["git", "-C", str(rtl), "add", "-A"], check=True, capture_output=True)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(rtl, {}, declarations)
+
+    assert (
+        "Check bounded, emptied before you commit: Aristotle suggested them on its own, and each statement is only the "
+        "start of Aristotle's description. Each comment has the rest, in case the statement needs it."
+    ) in caplog.messages
+    assert (
+        "Check quoted, spanned before you commit: Aristotle suggested them on its own, and each statement is all of "
+        "Aristotle's description, which may end with remarks, such as why the property holds. Remove any you find."
+    ) in caplog.messages
+    assert (
+        "# Fifo.guarded (rtl/fifo.v); proved when proposed; Aristotle suggested it on its own; Aristotle describes it "
+        "as: The assertion a_no_overflow holds. It guards push.\n"
+        "[requested_properties.guarded]\n"
+        'kind = "sva"\n'
+        'identifier = "fifo.a_no_overflow"\n'
+    ) in text
+
+
+async def test_from_writes_the_manifest_an_aristotle_ci_run_checked_as_committed_beside_its_suggestions(
+    repo: Path, caplog
+):
+    committed = (
+        manifest.RequestedProperty("asked", manifest.Kind.NATURAL_LANGUAGE, "Suggestion: count is small. It wraps."),
+        manifest.RequestedProperty("other", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty is ignored."),
+    )
+    declarations = [
+        _requested(_proposal("asked", "Suggestion: count is small. It wraps.", 1)),
+        _proposal("bounded", "Suggestion (not requested): count is at most 10. This is the bound.", 2),
+        # A manifest entry registered as Aristotle's own after a suggestion, with a lead-in and a remark of its own.
+        _proposal("other", "Suggestion (not requested): Pop on empty is ignored. It is checked.", 3),
+        _proposal("quoted", 'Suggestion: report prints "Error. Retry later". It is the fallback.', 4),
+    ]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(repo, {}, declarations, task=_ci_run(*committed), uploaded=_uploaded(*committed))
+
+    written = {p.id: p.statement for p in manifest.load(repo / "aristotle.toml").properties}
+    assert written == {
+        "asked": "Suggestion: count is small. It wraps.",
+        "bounded": "count is at most 10.",
+        "other": "Pop on empty is ignored.",
+        "quoted": 'report prints "Error. Retry later". It is the fallback.',
+    }
+    assert "# Fifo.asked; proved when proposed\n[requested_properties.asked]\n" in text
+    assert "# Fifo.other; proved when proposed\n[requested_properties.other]\n" in text
+    assert "; Aristotle suggested it on its own, and its description went on: This is the bound.\n" in text
+    assert [m.split(" before you commit")[0] for m in caplog.messages if "suggested" in m] == [
+        "Check bounded",
+        "Check quoted",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("argv", "description"),
+    [
+        # A fresh run cuts nothing, whatever its task's description.
+        ([], None),
+        # As the server keeps a setup run's prompt for its task: cut short, from the first `ci setup` on.
+        (["--from", PROJECT_ID], "Read this repository and propose the properties..."),
+    ],
+    ids=["run", "from"],
+)
+async def test_a_setup_run_keeps_every_sentence_of_a_suggestion_beside_one_registered_as_the_users(
+    repo: Path, caplog, argv: list[str], description: str | None
+):
+    declarations = [
+        _requested(_proposal("asked", "It holds.", 1)),
+        _proposal("bounded", "Suggested: count never exceeds 4. This holds from any value of count.", 2),
+    ]
+    setup = _task(description=description)
+
+    with (
+        patch.object(Project, "_resolve", AsyncMock(return_value=(PROJECT_ID, None))),
+        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
+        caplog.at_level(logging.INFO, logger="aristotle"),
+    ):
+        code, _ = await _setup(argv, declarations, task=setup)
+
+    assert code == EXIT_SUCCESS
+    statements = [p.statement for p in manifest.load(repo / "aristotle.toml").properties]
+    assert statements == ["It holds.", "count never exceeds 4. This holds from any value of count."]
+    assert "suggested it on its own" not in (repo / "aristotle.toml").read_text()
+    assert "before you commit" not in caplog.text
+
+
+async def test_from_keeps_a_setup_runs_proposal_a_later_run_updated_whole_and_cuts_that_runs_own_suggestion(
+    repo: Path, caplog
+):
+    setup = _task(description="Read this repository and propose the properties...")
+    follow_up = _task(description="Also check that pop on empty is ignored.")
+    follow_up.created_at = datetime(2026, 1, 1, 0, 20)
+    # Each was last updated by the follow-up, which registered the second as the user's and suggested the third.
+    declarations = [
+        _proposal("bounded", "Suggested: count never exceeds 4. This holds from any value of count.", 5),
+        _requested(_proposal("asked", "Pop on empty is ignored.", 30)),
+        _proposal("ten", "Suggestion (not requested): count is at most 10. This is the bound the RTL keeps.", 31),
+    ]
+    args, action = _parse(["setup", "--from", PROJECT_ID])
+
+    assert action.preflight(args) is None
+    with (
+        patch.object(Project, "_resolve", AsyncMock(return_value=(PROJECT_ID, None))),
+        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([follow_up, setup], None))),
+        patch.object(Project, "get_declarations", AsyncMock(return_value=declarations)),
+        caplog.at_level(logging.INFO, logger="aristotle"),
+    ):
+        code = await action.run_action(args)
+
+    assert code == EXIT_SUCCESS
+    statements = [p.statement for p in manifest.load(repo / "aristotle.toml").properties]
+    assert statements == [
+        "count never exceeds 4. This holds from any value of count.",
+        "Pop on empty is ignored.",
+        "count is at most 10.",
+    ]
+    text = (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert "# Fifo.bounded; proved when proposed\n" in text
+    assert (
+        "# Fifo.ten; proved when proposed; Aristotle suggested it on its own, and its description went on: This is the "
+        "bound the RTL keeps.\n"
+    ) in text
+    assert "Check ten before you commit" in caplog.text
+
+
+async def test_a_suggestion_expected_to_fail_is_noted_so_before_what_its_description_went_on_to_say(repo: Path, caplog):
+    description = "Suggestion: count is at most 9. It wraps at 10. Expected to fail: the RTL wraps at 10."
+    declarations = [
+        _requested(_proposal("asked", "It holds.", 1)),
+        _proposal("nine", description, 2, status=DeclarationStatus.IN_PROGRESS),
+    ]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(repo, {}, declarations)
+
+    assert [p.statement for p in manifest.load(repo / "aristotle.toml").properties] == [
+        "It holds.",
+        "count is at most 9.",
+    ]
+    assert (
+        "# Fifo.nine; Aristotle expects it to be refuted: the RTL wraps at 10; Aristotle suggested it on its own, and "
+        "its description went on: It wraps at 10.\n"
+    ) in text
+    assert "Aristotle expects nine to be refuted" in caplog.text
+
+
+async def test_from_a_run_that_registered_no_property_as_the_users_cuts_no_suggestion(repo: Path, caplog):
+    declarations = [
+        _proposal("first", "It holds.", 1),
+        _proposal("unrequested", "Suggested (not requested): In module fifo, count wraps. This holds from reset.", 2),
+    ]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(repo, {}, declarations)
+
+    statements = [p.statement for p in manifest.load(repo / "aristotle.toml").properties]
+    assert statements == ["It holds.", "In module fifo, count wraps. This holds from reset."]
+    assert "suggested it on its own" not in text
+    assert "before you commit" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("description", "source"),
+    [
+        # A property Aristotle added without a lead-in may take several sentences to state.
+        ("Helper `take` is memory safe. In the refusal phase it returns MORE.", DeclarationSource.AGENT),
+        ("Claim that count wraps at 15. This holds from any value of bin.", DeclarationSource.AGENT),
+        ("Suggestion: count wraps at 15. This holds from any value of bin.", DeclarationSource.USER),
+        # Another note in parentheses may say what the property is about, so it makes no lead-in.
+        ("Suggested (for module fifo): count is at most DEPTH. It is a register.", DeclarationSource.AGENT),
+    ],
+)
+async def test_a_property_without_a_suggestion_lead_in_or_one_requested_keeps_every_sentence(
+    repo: Path, description: str, source: DeclarationSource
+):
+    declarations = [
+        _requested(_proposal("asked", "It holds.", 1)),
+        _proposal("other", description, 2).model_copy(update={"source": source}),
+    ]
+
+    text = await _setup_from(repo, {}, declarations)
+
+    statement = manifest.load(repo / "aristotle.toml").properties[1].statement
+    assert statement == re.sub(r"^(?:Claim that|Suggestion:) ", "", description)
+    assert "suggested it on its own" not in text
 
 
 async def test_a_property_that_names_the_labelled_assertion_it_is_on_is_written_as_that_assertion(rtl: Path, caplog):
@@ -1689,8 +3090,9 @@ async def test_a_property_aristotle_expects_to_fail_is_marked_and_warned_about(r
     ) in text
     assert "# Fifo.failover (fifo.v)\n" in text
     assert (
-        "Aristotle expects full_flag to be refuted, so `aristotle ci` would fail on it. A refuted property means the code "
-        "or the property is wrong" in caplog.text
+        "Aristotle expects full_flag to be refuted, though its run didn't settle it: `aristotle ci` fails on it if "
+        "Aristotle refutes it, and if it gets no verdict only with --fail-on no-verdict. A refuted property means the "
+        "code or the property is wrong" in caplog.text
     )
     assert [p.expect_refuted for p in manifest.load(repo / "aristotle.toml").properties] == [False, False]
 
@@ -1754,7 +3156,7 @@ async def test_a_counterexample_aristotle_also_expects_to_fail_is_not_marked(rep
         "# Fifo.full; Aristotle expects it to be refuted: it is late; Aristotle also calls it a deliberate counterexample: "
         "a demo.\n" in (repo / "aristotle.toml").read_text()
     )
-    assert "Aristotle expects full to be refuted, so `aristotle ci` would fail on it." in caplog.text
+    assert "Aristotle expects full to be refuted, though its run didn't settle it:" in caplog.text
     assert "on purpose" not in caplog.text
 
 
@@ -1789,10 +3191,10 @@ async def test_what_a_property_assumes_goes_under_assumptions_for_either_kind(rt
         (manifest.Kind.NATURAL_LANGUAGE, "In module `fifo` of `rtl/fifo.v`, count resets to 0.", None),
     ]
     assert "  a_no_overflow (sva): fifo.a_no_overflow Assumes: push is held low while rst is high.\n" in caplog.text
-    assert "Aristotle expects bounded to be refuted, so `aristotle ci` would fail on it." in caplog.text
+    assert "Aristotle expects bounded to be refuted, though its run didn't settle it:" in caplog.text
 
 
-async def test_assumes_and_expected_to_fail_split_in_either_order(rtl: Path):
+async def test_assumes_and_expected_to_fail_split_in_either_order(rtl: Path, caplog):
     in_fifo = {
         "source_file": "rtl/fifo.v",
         "source_anchor": "reg [2:0] count;",
@@ -1813,7 +3215,8 @@ async def test_assumes_and_expected_to_fail_split_in_either_order(rtl: Path):
         ),
     ]
 
-    code, _ = await _setup([], declarations)
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code, _ = await _setup([], declarations)
 
     assert code == EXIT_SUCCESS
     assert [(p.id, p.assumptions) for p in manifest.load(rtl / "aristotle.toml").properties] == [
@@ -1823,6 +3226,10 @@ async def test_assumes_and_expected_to_fail_split_in_either_order(rtl: Path):
     text = (rtl / "aristotle.toml").read_text()
     assert "Aristotle expects it to be refuted: count is 3 bits.\n" in text
     assert "Aristotle expects it to be refuted: late.\n" in text
+    assert (
+        "Aristotle expects bounded, full to be refuted, though its run didn't settle them: `aristotle ci` fails on one "
+        "if Aristotle refutes it, and if it gets no verdict only with --fail-on no-verdict."
+    ) in caplog.text
 
 
 class _FullDisk:
@@ -2023,7 +3430,8 @@ async def test_a_manifest_outside_the_working_directory_is_committed_from_its_ow
     ("argv", "named"),
     [
         (["--timeout", "5", "setup"], "--timeout is an option"),
-        (["--no-junit", "--fail-on", "never", "setup"], "--fail-on, --no-junit are options"),
+        (["--no-junit", "--fail-on", "never", "setup"], "--no-junit, --fail-on are options"),
+        (["--timeout", "5", "--dry-run", "--timeout", "6", "setup"], "--timeout, --dry-run are options"),
         (["--project", "1a2b3c4d", "setup"], "--project is an option"),
     ],
 )
@@ -2110,3 +3518,879 @@ async def test_an_upload_over_the_size_limit_is_refused_naming_the_repository(
     create.assert_not_awaited()
     [message] = caplog.messages
     assert message.startswith(f"The upload of {repo.resolve()} is too large: ")
+
+
+LEAN_STATEMENT = (
+    "/-- The FIFO never accepts a write while full. -/\n@[expose] public def no_overflow : Prop :=\n  NoOverflow"
+)
+PUBLISHED = {
+    "Spec/Property.lean": (
+        "module\n\npublic import AristotleHWOut.Public.Fifo\npublic import Spec.Setup\n\n" + LEAN_STATEMENT + "\n"
+    ),
+    "Spec/Setup.lean": "module\n\n@[expose] public def NoOverflow : Prop := True\n",
+    "AristotleHWOut/Public/Fifo.lean": "-- Generated each run from the code.\n",
+}
+"""The files a run published: its property's statement, the helper it imports, and a generated interface."""
+
+
+def _stating(
+    declaration_id: str = "no_overflow",
+    lean_code: str | None = LEAN_STATEMENT,
+    minute: int = 1,
+    description: str = "The FIFO never accepts a write while full.",
+    **kwargs,
+):
+    """A property whose Lean statement is ``lean_code`` in Spec/Property.lean."""
+    return _proposal(declaration_id, description, minute, lean_code=lean_code, **kwargs)
+
+
+def _helper():
+    """The public definition the statement uses, registered in Spec/Setup.lean."""
+    return _proposal(
+        "no_overflow_def",
+        "What overflowing means.",
+        0,
+        declaration_type=DeclarationType.DEFINITION,
+        filename="Spec/Setup.lean",
+        lean_code="@[expose] public def NoOverflow : Prop := True",
+    )
+
+
+def _serving(files: dict[str, str | bytes], asked: list[str] | None = None):
+    """A stand-in for Project.save_files that saves each of ``files`` it is asked for, its text as UTF-8, noting each in
+    ``asked``."""
+
+    async def save_files(self, file_paths, folder):
+        for path in file_paths:
+            if asked is not None:
+                asked.append(path)
+            if path not in files:
+                yield path, None
+                continue
+            target = Path(folder, *path.split("/"))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            content = files[path]
+            target.write_bytes(content.encode() if isinstance(content, str) else content)
+            yield path, target
+
+    return save_files
+
+
+async def _from(declarations, files: dict[str, str | bytes] = PUBLISHED, argv: tuple[str, ...] = (), asked=None) -> int:
+    """``aristotle ci setup --from`` a finished project with ``declarations`` that published ``files``."""
+    args, action = _parse(["setup", "--from", PROJECT_ID, *argv])
+    assert action.preflight(args) is None
+    with (
+        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([_task()], None))),
+        patch.object(Project, "get_declarations", AsyncMock(return_value=declarations)),
+        patch.object(Project, "save_files", _serving(files, asked)),
+    ):
+        return await action.run_action(args)
+
+
+async def test_from_writes_a_lean_property_for_a_published_statement_and_saves_its_files(repo: Path, caplog):
+    asked: list[str] = []
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_helper(), _stating(), _proposal("in_prose", "Reads return data.", 2)], asked=asked)
+
+    assert code == EXIT_SUCCESS
+    written = manifest.load(repo / "aristotle.toml")
+    assert written.properties[0] == manifest.RequestedProperty(
+        "no_overflow", manifest.Kind.LEAN, "Fifo.no_overflow", file="Spec/Property.lean"
+    )
+    assert [(p.id, p.kind) for p in written.properties[1:]] == [("in_prose", manifest.Kind.NATURAL_LANGUAGE)]
+    # The generated interface it imports holds no declaration of the run's, so it is never asked for.
+    assert asked == ["Spec/Property.lean", "Spec/Setup.lean"]
+    assert (repo / "Spec" / "Property.lean").read_text(encoding="utf-8") == PUBLISHED["Spec/Property.lean"]
+    assert (repo / "Spec" / "Setup.lean").read_text(encoding="utf-8") == PUBLISHED["Spec/Setup.lean"]
+    assert not (repo / "AristotleHWOut").exists()
+    assert "  no_overflow (lean): Fifo.no_overflow in Spec/Property.lean" in caplog.text
+    assert (
+        "Saved the files of its Lean statements from the run: Spec/Property.lean, Spec/Setup.lean. Commit them as they "
+        "are: Aristotle checks a lean property only on the statement it published, unchanged." in caplog.text
+    )
+    assert (
+        "then stage it with the files of its Lean statements, which `aristotle ci` reads only once git tracks them:\n"
+        "  git add -- aristotle.toml Spec/Property.lean Spec/Setup.lean\n"
+        "check it without starting a run:\n"
+        "  aristotle ci --dry-run\n"
+        "and commit them:\n"
+        f"  {_line('git', 'commit', '-m', 'Add aristotle.toml', '--', 'aristotle.toml', *STATEMENT_FILES)}\n"
+    ) in caplog.text
+    assert "Aristotle describes it as: The FIFO never accepts a write while full." in (
+        repo / "aristotle.toml"
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("files", "entry", "comment"),
+    [
+        (
+            PUBLISHED,
+            manifest.RequestedProperty(
+                "no_overflow", manifest.Kind.LEAN, "Fifo.no_overflow", file="Spec/Property.lean"
+            ),
+            "Aristotle suggested it on its own; Aristotle describes it as: The FIFO never accepts a write while full. "
+            "It guards push.",
+        ),
+        # Without the file its statement imports, it is no lean entry, and is cut as any suggestion in prose is.
+        (
+            {path: text for path, text in PUBLISHED.items() if path != "Spec/Setup.lean"},
+            manifest.RequestedProperty(
+                "no_overflow", manifest.Kind.NATURAL_LANGUAGE, "The FIFO never accepts a write while full."
+            ),
+            "Aristotle suggested it on its own, and its description went on: It guards push; not a lean property, as "
+            "its Lean statement in Spec/Property.lean imports Spec/Setup.lean, which the project doesn't hold",
+        ),
+    ],
+    ids=["published", "without its import"],
+)
+async def test_a_suggestion_whose_statement_was_published_is_a_lean_entry_its_comment_marks(
+    repo: Path, caplog, files: dict[str, str | bytes], entry: manifest.RequestedProperty, comment: str
+):
+    description = "Suggestion (not requested): The FIFO never accepts a write while full. It guards push."
+    declarations = [
+        _helper(),
+        _requested(_proposal("asked", "It holds.", 1)),
+        _stating(minute=2, description=description),
+    ]
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from(declarations, files)
+
+    assert code == EXIT_SUCCESS
+    assert manifest.load(repo / "aristotle.toml").properties[1] == entry
+    text = (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert f"# Fifo.no_overflow; proved when proposed; {comment}\n" in text
+    shortened = (
+        "Check no_overflow before you commit: Aristotle suggested it on its own, and its statement is only the start"
+    )
+    assert (shortened in caplog.text) == (entry.kind is manifest.Kind.NATURAL_LANGUAGE)
+
+
+async def test_from_a_statement_saved_with_crlf_line_endings_leaves_it_as_published(repo: Path, caplog):
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Property.lean").write_bytes(PUBLISHED["Spec/Property.lean"].replace("\n", "\r\n").encode())
+    (repo / "Spec" / "Setup.lean").write_text(PUBLISHED["Spec/Setup.lean"])
+    before = (repo / "Spec" / "Property.lean").read_bytes()
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_helper(), _stating()])
+
+    assert code == EXIT_SUCCESS
+    assert (repo / "Spec" / "Property.lean").read_bytes() == before
+    assert (
+        "The files of its Lean statements are already there as published: Spec/Property.lean, Spec/Setup.lean."
+        in caplog.text
+    )
+
+
+@pytest.mark.parametrize(
+    ("declaration", "files"),
+    [
+        (_stating(lean_code="@[expose] public def no_overflow : Prop := True"), PUBLISHED),
+        (_stating(), {}),
+        (_stating(), {"Spec/Property.lean": PUBLISHED["Spec/Property.lean"].encode() + b"-- caf\xe9\n"}),
+        (_stating(filename="../Spec/Property.lean"), PUBLISHED),
+        (_stating(lean_code=None), PUBLISHED),
+        (_stating(filename=""), PUBLISHED),
+    ],
+    ids=["statement-not-in-file", "file-not-published", "not-the-statement", "path-out", "no-statement", "no-file"],
+)
+async def test_from_writes_prose_for_a_property_with_no_statement_its_published_file_holds(
+    repo: Path, declaration, files: dict[str, str]
+):
+    code = await _from([declaration], files)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.file) == (manifest.Kind.NATURAL_LANGUAGE, None)
+    assert not (repo / "Spec").exists()
+
+
+async def test_from_writes_one_lean_property_for_a_statement_two_properties_register(repo: Path):
+    again = _stating("no_overflow_again", minute=2).model_copy(update={"name": "Fifo.no_overflow"})
+
+    code = await _from([_helper(), _stating(), again])
+
+    assert code == EXIT_SUCCESS
+    kinds = [(p.id, p.kind) for p in manifest.load(repo / "aristotle.toml").properties]
+    assert kinds == [("no_overflow", manifest.Kind.LEAN), ("no_overflow_again", manifest.Kind.NATURAL_LANGUAGE)]
+
+
+LEAN_ENTRY = manifest.RequestedProperty(
+    "no_overflow", manifest.Kind.LEAN, "Fifo.no_overflow", file="Spec/Property.lean"
+)
+
+
+@pytest.mark.parametrize("published", [PUBLISHED, {}], ids=["its file published", "its file not published"])
+async def test_from_an_aristotle_ci_project_keeps_its_manifests_lean_entry_as_committed(
+    repo: Path, published: dict[str, str | bytes]
+):
+    text = await _setup_from(
+        repo, {}, [_helper(), _stating()], task=_ci_run(LEAN_ENTRY), uploaded=_uploaded(LEAN_ENTRY), published=published
+    )
+
+    assert manifest.load(repo / "aristotle.toml").properties == [LEAN_ENTRY]
+    assert "check it before you commit" not in text
+
+
+async def test_from_an_aristotle_ci_project_writes_no_second_lean_entry_for_a_statement_its_manifest_names(repo: Path):
+    again = _stating("no_overflow_again", minute=2).model_copy(update={"name": "Fifo.no_overflow"})
+
+    await _setup_from(
+        repo,
+        {},
+        [_helper(), _stating(), again],
+        task=_ci_run(LEAN_ENTRY),
+        uploaded=_uploaded(LEAN_ENTRY),
+        published=PUBLISHED,
+    )
+
+    kinds = [(p.id, p.kind) for p in manifest.load(repo / "aristotle.toml").properties]
+    assert kinds == [("no_overflow", manifest.Kind.LEAN), ("no_overflow_again", manifest.Kind.NATURAL_LANGUAGE)]
+
+
+async def test_from_an_aristotle_ci_project_notes_a_lean_statement_only_on_the_suggestion_that_has_it(repo: Path):
+    entry = manifest.RequestedProperty("never_overflows", manifest.Kind.NATURAL_LANGUAGE, "Writes while full drop.")
+    files = {path: text for path, text in PUBLISHED.items() if path != "Spec/Setup.lean"}
+
+    text = await _setup_from(
+        repo,
+        {},
+        [_stating(), _proposal("never_overflows", "In fifo, a write while full is dropped.", 2)],
+        task=_ci_run(entry),
+        uploaded=_uploaded(entry),
+        published=files,
+    )
+
+    written = manifest.load(repo / "aristotle.toml").properties
+    assert [(p.id, p.kind) for p in written] == [
+        ("no_overflow", manifest.Kind.NATURAL_LANGUAGE),
+        ("never_overflows", manifest.Kind.NATURAL_LANGUAGE),
+    ]
+    assert text.count("not a lean property, as its Lean statement in Spec/Property.lean imports") == 1
+
+
+@pytest.mark.parametrize(
+    ("reported", "update"),
+    [
+        (
+            {"status": DeclarationStatus.FAILED, "failure_reason": DeclarationFailureReason.STATEMENT_CHECK_FAILED},
+            {"failure_message": "unknown identifier 'NoOverflow'"},
+        ),
+        (
+            {"status": DeclarationStatus.IN_PROGRESS, "description": "Doesn't build: unknown identifier 'NoOverflow'"},
+            {},
+        ),
+        (
+            {
+                "status": DeclarationStatus.FAILED,
+                "failure_reason": DeclarationFailureReason.STATEMENT_CHECK_FAILED,
+                "lean_code": None,
+            },
+            {"failure_message": "unknown identifier 'NoOverflow'", "filename": ""},
+        ),
+    ],
+    ids=["by its failure reason", "by its description", "on a row with no statement or file of its own"],
+)
+async def test_from_an_aristotle_ci_project_warns_of_its_lean_entry_whose_statement_the_run_says_doesnt_build(
+    repo: Path, caplog, reported: dict, update: dict
+):
+    failed = _stating(**reported).model_copy(update=update)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(
+            repo,
+            {},
+            [_helper(), failed],
+            task=_ci_run(LEAN_ENTRY),
+            uploaded=_uploaded(LEAN_ENTRY),
+            published=PUBLISHED,
+        )
+
+    assert manifest.load(repo / "aristotle.toml").properties == [LEAN_ENTRY]
+    assert (
+        "; Aristotle reports its Lean statement in Spec/Property.lean doesn't build: unknown identifier 'NoOverflow'\n"
+        in text
+    )
+    assert (
+        "Aristotle reports that the committed statement of no_overflow no longer builds against the code, so "
+        "`aristotle ci` fails on it as it stands. Make the code fit it again, or replace the property: in plain "
+        "language, or with a statement a new run publishes for the code as it is now."
+    ) in caplog.text
+    # The build error isn't what the property says.
+    assert "describes it as: Doesn't build" not in text
+
+
+@pytest.mark.parametrize(
+    "registered",
+    [
+        {"name": "Fifo.other"},
+        {"filename": "Spec/Other.lean"},
+        {"lean_code": "@[expose] public def no_overflow : Prop := False"},
+    ],
+    ids=["another name", "another file", "another text"],
+)
+async def test_from_an_aristotle_ci_project_says_nothing_of_a_build_report_on_another_statement_than_its_lean_entrys(
+    repo: Path, caplog, registered: dict
+):
+    other = _stating(**CHECK_FAILED).model_copy(update={**registered, "failure_message": "unknown identifier 'Nope'"})
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(
+            repo,
+            {},
+            [_helper(), other],
+            task=_ci_run(LEAN_ENTRY),
+            uploaded=_uploaded(LEAN_ENTRY),
+            published=PUBLISHED,
+        )
+
+    assert manifest.load(repo / "aristotle.toml").properties == [LEAN_ENTRY]
+    # `aristotle ci` fails it as not the committed statement, which says nothing of whether the committed one builds.
+    assert "doesn't build" not in text
+    assert "doesn't build" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "ended",
+    [TaskStatus.FAILED, TaskStatus.CANCELED, TaskStatus.OUT_OF_BUDGET],
+    ids=["failed", "cancelled", "out of budget"],
+)
+async def test_from_an_aristotle_ci_project_takes_no_build_report_from_a_run_that_stopped_short(
+    repo: Path, caplog, ended: TaskStatus
+):
+    run = _ci_run(LEAN_ENTRY)
+    run.status = ended
+    failed = _stating(**CHECK_FAILED).model_copy(update={"failure_message": "unknown identifier 'NoOverflow'"})
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        text = await _setup_from(
+            repo, {}, [_helper(), failed], task=run, uploaded=_uploaded(LEAN_ENTRY), published=PUBLISHED
+        )
+
+    assert manifest.load(repo / "aristotle.toml").properties == [LEAN_ENTRY]
+    # `aristotle ci` takes no such report from the run either, as it may have stopped before it registered the statement.
+    assert "doesn't build" not in text
+    assert "no longer builds" not in caplog.text
+
+
+async def test_from_an_aristotle_ci_project_leaves_a_lean_entry_a_later_run_changed_to_its_restated_warning(
+    repo: Path, caplog
+):
+    run = _ci_run(LEAN_ENTRY)
+    run.agent_task_id = "ci-run"
+    follow_up = _task()
+    follow_up.agent_task_id = "follow-up"
+    follow_up.created_at = datetime(2026, 1, 3)
+    failed = _stating(**CHECK_FAILED).model_copy(
+        update={"failure_message": "unknown identifier 'NoOverflow'", "last_updated": datetime(2026, 1, 4)}
+    )
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _setup_from_listing([_helper(), failed], [follow_up, run], run, _uploaded(LEAN_ENTRY), PUBLISHED)
+
+    text = (repo / "aristotle.toml").read_text()
+    assert manifest.load(repo / "aristotle.toml").properties == [LEAN_ENTRY]
+    assert "a later run changed it after the `aristotle ci` run" in text
+    # That run's failure is of its own statement, which may not be the committed one.
+    assert "doesn't build" not in text
+    assert "doesn't build" not in caplog.text
+
+
+async def test_from_warns_only_of_a_copied_lean_entry_whose_statement_doesnt_build(repo: Path, caplog):
+    unbuilt = _stating(**CHECK_FAILED).model_copy(update={"failure_message": "unknown identifier 'NoOverflow'"})
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_helper(), unbuilt])
+
+    assert code == EXIT_SUCCESS
+    # Written from its description, it isn't a lean property, so `aristotle ci` doesn't fail it on the build.
+    assert "not a lean property, as Aristotle reports" in (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert "no longer builds against the code" not in caplog.text
+
+
+async def test_from_writes_no_missing_file_note_on_a_lean_property(repo: Path, caplog):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_helper(), _stating(source_file="original/fifo.v")])
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.kind == manifest.Kind.LEAN
+    # Its statement is its file's, which names no design file.
+    assert "isn't in the repository" not in (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert "isn't in the repository" not in caplog.text
+
+
+async def test_from_notes_what_aristotle_says_a_lean_property_assumes(repo: Path):
+    stated = _stating(description="The FIFO never accepts a write while full. Assumes: rst is high in cycle 0.")
+
+    code = await _from([_helper(), stated])
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.assumptions is None
+    assert "; Aristotle says it assumes: rst is high in cycle 0." in (repo / "aristotle.toml").read_text(
+        encoding="utf-8"
+    )
+
+
+async def test_from_writes_nothing_while_a_statement_file_there_differs_from_the_published_one(repo: Path, caplog):
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Property.lean").write_text("-- Mine.\n")
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        code = await _from([_helper(), _stating()])
+
+    assert code == EXIT_USAGE_ERROR
+    assert not (repo / "aristotle.toml").exists()
+    assert (repo / "Spec" / "Property.lean").read_text(encoding="utf-8") == "-- Mine.\n"
+    assert not (repo / "Spec" / "Setup.lean").exists()
+    assert caplog.messages[-1].startswith(
+        f"{Path('Spec', 'Property.lean')} already exists, and differs from the file Aristotle published there, so "
+        "nothing was written. To replace it:"
+    )
+    assert f"aristotle ci setup --from {PROJECT_ID} --force" in caplog.messages[-1]
+
+
+async def test_from_with_force_replaces_a_statement_file_that_differs(repo: Path, caplog):
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Property.lean").write_text("-- Mine.\n")
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_helper(), _stating()], argv=("--force",))
+
+    assert code == EXIT_SUCCESS
+    assert (repo / "Spec" / "Property.lean").read_text(encoding="utf-8") == PUBLISHED["Spec/Property.lean"]
+    assert "Saved the files of its Lean statements from the run: Spec/Property.lean, Spec/Setup.lean." in caplog.text
+
+
+async def test_from_writes_nothing_while_a_statement_file_there_is_a_link_even_to_the_published_text(
+    repo: Path, caplog
+):
+    """`aristotle ci` refuses a link in a statement file's place, whatever it leads to."""
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Elsewhere.lean").write_text(PUBLISHED["Spec/Property.lean"])
+    _link(repo / "Spec" / "Property.lean", Path("Elsewhere.lean"))
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        code = await _from([_helper(), _stating()])
+
+    assert code == EXIT_USAGE_ERROR
+    assert not (repo / "aristotle.toml").exists()
+    assert (repo / "Spec" / "Property.lean").is_symlink()
+    assert caplog.messages[-1].startswith(
+        f"{Path('Spec', 'Property.lean')} is a symbolic link, where `aristotle ci` needs the file Aristotle published, "
+        "so nothing was written. To replace it:"
+    )
+    assert f"aristotle ci setup --from {PROJECT_ID} --force" in caplog.messages[-1]
+
+
+async def test_from_names_a_statement_file_that_differs_and_a_link_in_one_error(repo: Path, caplog):
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Elsewhere.lean").write_text(PUBLISHED["Spec/Property.lean"])
+    _link(repo / "Spec" / "Property.lean", Path("Elsewhere.lean"))
+    (repo / "Spec" / "Setup.lean").write_text("-- Mine.\n")
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        code = await _from([_helper(), _stating()])
+
+    assert code == EXIT_USAGE_ERROR
+    assert caplog.messages[-1].startswith(
+        f"{Path('Spec', 'Setup.lean')} already exists, and differs from the file Aristotle published there, and "
+        f"{Path('Spec', 'Property.lean')} is a symbolic link, where `aristotle ci` needs the file Aristotle published, "
+        "so nothing was written. To replace them:"
+    )
+
+
+async def test_from_with_force_replaces_a_link_with_the_published_statement_file(repo: Path):
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Elsewhere.lean").write_text(PUBLISHED["Spec/Property.lean"])
+    _link(repo / "Spec" / "Property.lean", Path("Elsewhere.lean"))
+
+    code = await _from([_helper(), _stating()], argv=("--force",))
+
+    assert code == EXIT_SUCCESS
+    assert not (repo / "Spec" / "Property.lean").is_symlink()
+    assert (repo / "Spec" / "Property.lean").read_text(encoding="utf-8") == PUBLISHED["Spec/Property.lean"]
+    assert (repo / "Spec" / "Elsewhere.lean").read_text(encoding="utf-8") == PUBLISHED["Spec/Property.lean"]
+
+
+async def test_from_writes_nothing_beyond_a_folder_that_is_a_link_even_with_force(repo: Path, caplog):
+    """git tracks no file beyond a link, so its `git add` line couldn't stage the statement files."""
+    (repo / "Real").mkdir()
+    _link(repo / "Spec", Path("Real"), folder=True)
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        code = await _from([_helper(), _stating()], argv=("--force",))
+
+    assert code == EXIT_USAGE_ERROR
+    assert not (repo / "aristotle.toml").exists()
+    assert list((repo / "Real").iterdir()) == []
+    assert caplog.messages[-1].startswith(
+        "Could not save the Lean statements' files, so the manifest was not written: Spec is a symbolic link, and git "
+        f"tracks no file beyond one, such as {Path('Spec', 'Property.lean')}\n"
+    )
+
+
+async def test_from_writes_nothing_when_a_statement_file_cannot_be_downloaded(repo: Path, caplog):
+    async def save_files(self, file_paths, folder):
+        raise AristotleAPIError("Aristotle is unavailable.", status_code=503)
+        yield  # An async generator, as Project.save_files is.
+
+    args, action = _parse(["setup", "--from", PROJECT_ID])
+    assert action.preflight(args) is None
+    with (
+        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([_task()], None))),
+        patch.object(Project, "get_declarations", AsyncMock(return_value=[_stating()])),
+        patch.object(Project, "save_files", save_files),
+        caplog.at_level(logging.ERROR, logger="aristotle"),
+    ):
+        code = await action.run_action(args)
+
+    assert code == EXIT_INFRASTRUCTURE_ERROR
+    assert not (repo / "aristotle.toml").exists()
+    assert caplog.messages[-1].startswith(
+        f"The files of project {PROJECT_ID}'s Lean statements couldn't be downloaded, so nothing was written: "
+        "Aristotle is unavailable.\nOnce that is fixed, run it again with:"
+    )
+
+
+async def test_a_setup_run_writes_a_lean_property_for_a_statement_it_published(repo: Path):
+    args, action = _parse(["setup"])
+    assert action.preflight(args) is None
+    with (
+        patch.object(Project, "create", AsyncMock(return_value=_project())),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([_task()], None))),
+        patch.object(Project, "get_declarations", AsyncMock(return_value=[_helper(), _stating()])),
+        patch.object(Project, "save_files", _serving(PUBLISHED)),
+    ):
+        code = await action.run_action(args)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.file) == (manifest.Kind.LEAN, "Spec/Property.lean")
+    assert (repo / "Spec" / "Setup.lean").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symbolic links need privileges on Windows")
+async def test_from_writes_nothing_where_a_statement_file_would_land_outside_the_folder(
+    repo: Path, tmp_path_factory, caplog
+):
+    outside = tmp_path_factory.mktemp("outside")
+    (repo / "Spec").symlink_to(outside, target_is_directory=True)
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        code = await _from([_helper(), _stating()])
+
+    assert code == EXIT_USAGE_ERROR
+    assert not (repo / "aristotle.toml").exists()
+    assert list(outside.iterdir()) == []
+    assert caplog.messages[-1].startswith(
+        "Could not save the Lean statements' files, so the manifest was not written: "
+    )
+    assert "is outside" in caplog.messages[-1]
+
+
+async def test_from_writes_no_manifest_when_a_statement_file_cannot_be_saved(repo: Path, caplog):
+    (repo / "Spec").write_text("A file where the statements' folder goes.\n")
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        code = await _from([_helper(), _stating()])
+
+    assert code == EXIT_INFRASTRUCTURE_ERROR
+    assert not (repo / "aristotle.toml").exists()
+    assert caplog.messages[-1].startswith(
+        "Could not save the Lean statements' files, so the manifest was not written: "
+    )
+
+
+async def test_from_saves_a_spec_file_the_statement_imports_though_no_declaration_is_in_it(repo: Path):
+    asked: list[str] = []
+
+    code = await _from([_stating()], asked=asked)
+
+    assert code == EXIT_SUCCESS
+    assert asked == ["Spec/Property.lean", "Spec/Setup.lean"]
+    assert (repo / "Spec" / "Setup.lean").read_text(encoding="utf-8") == PUBLISHED["Spec/Setup.lean"]
+
+
+async def test_from_writes_prose_for_a_registered_statement_that_is_only_part_of_its_declaration(repo: Path):
+    code = await _from([_stating(lean_code="@[expose] public def no_overflow : Prop :=")])
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.kind == manifest.Kind.NATURAL_LANGUAGE
+
+
+async def test_from_writes_prose_for_a_statement_importing_a_file_the_project_does_not_hold(repo: Path):
+    files = {path: text for path, text in PUBLISHED.items() if path != "Spec/Setup.lean"}
+
+    code = await _from([_stating()], files)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.file) == (manifest.Kind.NATURAL_LANGUAGE, None)
+    assert (
+        "; not a lean property, as its Lean statement in Spec/Property.lean imports Spec/Setup.lean, which the "
+        "project doesn't hold"
+    ) in (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert not (repo / "Spec").exists()
+
+
+async def test_from_notes_a_missing_import_only_where_it_alone_keeps_the_statement_out(repo: Path):
+    files = {path: text for path, text in PUBLISHED.items() if path != "Spec/Setup.lean"}
+
+    code = await _from([_stating(lean_code="@[expose] public def no_overflow : Prop :=")], files)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.kind == manifest.Kind.NATURAL_LANGUAGE
+    assert "not a lean property" not in (repo / "aristotle.toml").read_text(encoding="utf-8")
+
+
+CHECK_FAILED = {"status": DeclarationStatus.FAILED, "failure_reason": DeclarationFailureReason.STATEMENT_CHECK_FAILED}
+
+
+@pytest.mark.parametrize(
+    ("unbuilt", "statement", "said"),
+    [
+        (
+            {
+                **CHECK_FAILED,
+                "failure_message": (
+                    "Spec/Property.lean:5:31: unknown identifier 'count'\n\nSpec/Setup.lean:3:4: Lean rejects this line"
+                ),
+            },
+            "The FIFO never accepts a write while full.",
+            ": Spec/Property.lean:5:31: unknown identifier 'count'; Spec/Setup.lean:3:4: Lean rejects this line",
+        ),
+        (CHECK_FAILED, "The FIFO never accepts a write while full.", ""),
+        (
+            {"status": DeclarationStatus.IN_PROGRESS, "description": "Doesn't build: unknown identifier 'count'"},
+            "Fifo.no_overflow",
+            ": unknown identifier 'count'",
+        ),
+        (
+            {
+                "status": DeclarationStatus.IN_PROGRESS,
+                "description": "Doesn't build:\n```\nSpec/Property.lean:5:31: unknown identifier 'count'\n```",
+            },
+            "Fifo.no_overflow",
+            ": Spec/Property.lean:5:31: unknown identifier 'count'",
+        ),
+        (
+            {
+                "status": DeclarationStatus.FAILED,
+                "failure_reason": DeclarationFailureReason.INCOMPLETE,
+                "failure_message": "ran out of steps",
+                "description": "Doesn't build: unknown identifier 'count'",
+            },
+            "Fifo.no_overflow",
+            ": unknown identifier 'count'",
+        ),
+    ],
+    ids=[
+        "statement-check",
+        "statement-check-without-error",
+        "description",
+        "fenced-description",
+        "description-with-another-reason",
+    ],
+)
+async def test_from_writes_a_statement_aristotle_reports_does_not_build_as_before_saying_so(
+    repo: Path, unbuilt: dict, statement: str, said: str
+):
+    message = unbuilt.get("failure_message")
+    stated = _stating(**{key: value for key, value in unbuilt.items() if key != "failure_message"})
+
+    code = await _from([stated.model_copy(update={"failure_message": message})])
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.statement, written.file) == (manifest.Kind.NATURAL_LANGUAGE, statement, None)
+    assert (
+        f"; not a lean property, as Aristotle reports its Lean statement in Spec/Property.lean doesn't build{said}\n"
+    ) in (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert not (repo / "Spec").exists()
+
+
+async def test_from_gives_a_build_report_after_the_missing_import_that_keeps_a_statement_out(repo: Path):
+    files = {path: text for path, text in PUBLISHED.items() if path != "Spec/Setup.lean"}
+    unbuilt = _stating(**CHECK_FAILED).model_copy(
+        update={"failure_message": "Spec/Property.lean:5:31: unknown identifier 'count'"}
+    )
+
+    code = await _from([unbuilt], files)
+
+    assert code == EXIT_SUCCESS
+    text = (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert (
+        "; not a lean property, as its Lean statement in Spec/Property.lean imports Spec/Setup.lean, which the project "
+        "doesn't hold; Aristotle reports its Lean statement in Spec/Property.lean doesn't build: "
+        "Spec/Property.lean:5:31: unknown identifier 'count'\n"
+    ) in text
+    assert text.count("not a lean property, as") == 1
+
+
+@pytest.mark.parametrize(
+    ("filename", "where"), [("Spec/Property.lean", " in Spec/Property.lean"), ("", "")], ids=["unpublished", "no-file"]
+)
+async def test_from_says_why_it_left_out_a_description_that_reports_a_build_error(
+    repo: Path, filename: str, where: str
+):
+    unbuilt = _stating(
+        status=DeclarationStatus.IN_PROGRESS, description="Doesn't build: unknown identifier 'count'", filename=filename
+    )
+
+    code = await _from([unbuilt], {})
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.statement) == (manifest.Kind.NATURAL_LANGUAGE, "Fifo.no_overflow")
+    text = (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert f"; Aristotle reports its Lean statement{where} doesn't build: unknown identifier 'count'\n" in text
+    assert "not a lean property" not in text
+
+
+async def test_from_writes_a_lean_property_whose_description_only_starts_like_a_build_error(repo: Path):
+    stated = _stating(status=DeclarationStatus.IN_PROGRESS, description="Doesn't build a new entry when full.")
+
+    code = await _from([stated])
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.kind == manifest.Kind.LEAN
+
+
+async def test_from_without_a_lean_property_has_the_manifest_checked_before_it_is_staged(repo: Path, caplog):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_stating(lean_code=None)])
+
+    assert code == EXIT_SUCCESS
+    assert (
+        "Review them and edit the file as you see fit, then check it without starting a run:\n"
+        "  aristotle ci --dry-run\n"
+        "and commit it:\n"
+        "  git add -- aristotle.toml\n"
+        f"  {_line('git', 'commit', '-m', 'Add aristotle.toml')}\n"
+    ) in caplog.text
+
+
+async def test_from_names_the_manifest_to_edit_once_it_saved_statements(repo: Path, caplog):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_stating()])
+
+    assert code == EXIT_SUCCESS
+    assert "Review the properties and edit aristotle.toml as you see fit, then stage it with the files of its" in (
+        caplog.text
+    )
+
+
+async def test_from_says_which_statement_files_it_saved_and_which_were_there(repo: Path, caplog):
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Setup.lean").write_text(PUBLISHED["Spec/Setup.lean"])
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_stating()])
+
+    assert code == EXIT_SUCCESS
+    assert (
+        "Saved the files of its Lean statements from the run: Spec/Property.lean. Already there as published: "
+        "Spec/Setup.lean." in caplog.text
+    )
+
+
+async def test_from_names_every_statement_file_that_differs(repo: Path, caplog):
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Property.lean").write_text("-- Mine.\n")
+    (repo / "Spec" / "Setup.lean").write_text("-- Also mine.\n")
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        code = await _from([_stating()])
+
+    assert code == EXIT_USAGE_ERROR
+    assert caplog.messages[-1].startswith(
+        f"{Path('Spec', 'Property.lean')}, {Path('Spec', 'Setup.lean')} already exist, and differ from the files "
+        "Aristotle published there, so nothing was written. To replace them:"
+    )
+
+
+async def test_from_a_subfolder_names_the_statement_files_from_the_manifests_folder(repo: Path, caplog):
+    (repo / "hw").mkdir()
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_stating()], argv=("--directory", "hw"))
+
+    assert code == EXIT_SUCCESS
+    assert (repo / "hw" / "Spec" / "Property.lean").exists()
+    assert "git -C hw add -- aristotle.toml Spec/Property.lean Spec/Setup.lean" in caplog.text
+
+
+async def test_a_save_that_fails_names_the_file(repo: Path, caplog):
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Setup.lean").mkdir()
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        code = await _from([_stating()])
+
+    assert code == EXIT_INFRASTRUCTURE_ERROR
+    assert not (repo / "aristotle.toml").exists()
+    assert caplog.messages[-1].startswith(
+        f"Could not save the Lean statements' files, so the manifest was not written: {Path('Spec', 'Setup.lean')}: "
+    )
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+async def test_a_replacement_that_fails_names_the_lean_file_not_its_temporary_copy(repo: Path, caplog):
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Property.lean").write_text("-- Mine.\n")
+    (repo / "Spec" / "Setup.lean").write_text(PUBLISHED["Spec/Setup.lean"])
+    (repo / "Spec").chmod(0o500)
+    try:
+        with caplog.at_level(logging.ERROR, logger="aristotle"):
+            code = await _from([_stating()], argv=("--force",))
+    finally:
+        (repo / "Spec").chmod(0o755)
+
+    assert code == EXIT_INFRASTRUCTURE_ERROR
+    assert caplog.messages[-1].startswith(
+        "Could not save the Lean statements' files, so the manifest was not written: Spec/Property.lean: "
+    )
+    assert ".aristotle-" not in caplog.messages[-1]
+
+
+async def test_from_writes_prose_for_a_statement_in_a_generated_interface(repo: Path):
+    files = {
+        **PUBLISHED,
+        "AristotleHWOut/Public/Fifo.lean": "@[expose] public def no_overflow : Prop :=\n  NoOverflow\n",
+    }
+    in_interface = _stating(
+        filename="AristotleHWOut/Public/Fifo.lean", lean_code="@[expose] public def no_overflow : Prop :=\n  NoOverflow"
+    )
+
+    code = await _from([in_interface], files)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.kind == manifest.Kind.NATURAL_LANGUAGE
+    assert not (repo / "AristotleHWOut").exists()
+
+
+async def test_from_writes_nothing_when_a_statement_file_cannot_be_saved_to_read(repo: Path, caplog):
+    with (
+        patch("aristotlelib.cli.ci_setup._published", AsyncMock(side_effect=OSError(28, "No space left on device"))),
+        caplog.at_level(logging.ERROR, logger="aristotle"),
+    ):
+        code = await _from([_stating()])
+
+    assert code == EXIT_INFRASTRUCTURE_ERROR
+    assert not (repo / "aristotle.toml").exists()
+    assert caplog.messages[-1].startswith(
+        f"The files of project {PROJECT_ID}'s Lean statements couldn't be downloaded, so nothing was written: No space "
+        "left on device\n"
+    )

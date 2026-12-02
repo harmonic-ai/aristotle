@@ -25,6 +25,7 @@ from aristotlelib.cli.api_action import (
     fetch_properties_and_tasks,
     fetch_tasks,
     interrupted_save_hint,
+    interrupts_land_at_waits,
     judge_properties,
     log_download_hint,
     log_next_steps,
@@ -35,6 +36,7 @@ from aristotlelib.cli.api_action import (
     refresh_quietly,
     resume_commands,
     task_exit_code,
+    task_from_reference,
     with_latest_run,
     with_pagination_key_hint,
 )
@@ -157,7 +159,7 @@ class ShowAction(APIAction):
             "--task",
             type=str,
             dest="task_id",
-            help="Show a specific task instead of the most recent one",
+            help="Show a task by its id or id prefix, not the latest",
         )
         self.parser.add_argument(
             "--limit",
@@ -211,7 +213,7 @@ class ShowAction(APIAction):
         args.project_id = await Project.resolve_id(args.project_id)
         project: Project | None = None
         if args.task_id is not None:
-            task = await AgentTask.from_id(args.task_id)
+            task = await task_from_reference(args.project_id, args.task_id)
             if not same_project_id(task.project_id, args.project_id):
                 logging.error(
                     f"Task {args.task_id} belongs to project {task.project_id}, but project {args.project_id} provided."
@@ -238,6 +240,15 @@ class ShowAction(APIAction):
             task = tasks[0]
 
         is_running = task.status in (TaskStatus.QUEUED, TaskStatus.IN_PROGRESS)
+        # A project fetched once the task had ended, as its latest run's status shows, says whether there is anything to
+        # save at --destination.
+        nothing_to_save = (
+            args.destination is not None
+            and task.status in TERMINAL_STATUSES
+            and project is not None
+            and project.latest_run_status == task.status
+            and not project.has_files
+        )
         default_num_events = 3 if is_running else 0
         num_events = args.limit if args.limit is not None else default_num_events
         if args.pagination_key is not None:
@@ -262,6 +273,9 @@ class ShowAction(APIAction):
                     resume=resume_commands(task, args.destination, non_interactive=args.non_interactive, json=True),
                 )
             except (KeyboardInterrupt, asyncio.CancelledError):
+                if args.destination is not None and task.status in TERMINAL_STATUSES:
+                    # A refresh saw it end before the wait could say so: its files were due at --destination.
+                    logging.warning(interrupted_save_hint(task.project_id, args.destination))
                 # A slice cut short still leaves the task as it last stood, not an empty file.
                 print_json(
                     _snapshot(task.project_id, _cut_short(project, task, args, is_running), task, [], NO_SUMMARY)
@@ -275,8 +289,10 @@ class ShowAction(APIAction):
             pagination_key = None
             result_path: Path | None = None
             saved = True
-            # Whether an interrupt now would leave the finished task's files unsaved at --destination.
-            unsaved = waits and not task.live and args.destination is not None
+            # Whether the finished task's files are to be saved at --destination, and whether an interrupt now would
+            # leave them unsaved, unless the project is known to have none.
+            saves = waits and not task.live and args.destination is not None
+            unsaved = saves and not nothing_to_save
             try:
                 if waits and is_running and project is not None:
                     # It ran while the wait went on; the result says how it stands now.
@@ -296,10 +312,12 @@ class ShowAction(APIAction):
                         )
                         newest_first = []
                     events = newest_first[::-1]
-                if unsaved:
-                    # Before the result, which says where they went, as `submit --wait` does.
-                    saved, result_path = await self._save_files(task.project_id, args.destination)
-                    unsaved = False
+                if saves:
+                    # Before the result, which says where they went, as `submit --wait` does; saved and noted with
+                    # nothing between them for an interrupt to land on.
+                    with interrupts_land_at_waits():
+                        saved, result_path = await self._save_files(task.project_id, args.destination)
+                        unsaved = False
                 # The properties stand as the latest task left them, which a task asked for by id may predate.
                 unjudged: Exception | None
                 try:
@@ -339,15 +357,21 @@ class ShowAction(APIAction):
             )
             return None
         if is_running:
-            await task.wait_for_completion(
-                num_events=num_events,
-                interactive=True,
-                title=project.description if project else None,
-                carry_on=carry_on_hint(task, args.destination, non_interactive=False, json=False)
-                if args.wait
-                else None,
-                resume=resume_commands(task, args.destination, non_interactive=False, json=False),
-            )
+            try:
+                await task.wait_for_completion(
+                    num_events=num_events,
+                    interactive=True,
+                    title=project.description if project else None,
+                    carry_on=carry_on_hint(task, args.destination, non_interactive=False, json=False)
+                    if args.wait
+                    else None,
+                    resume=resume_commands(task, args.destination, non_interactive=False, json=False),
+                )
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                # A refresh saw it end before the wait could say so: its files were due at --destination.
+                if args.destination is not None and task.status in TERMINAL_STATUSES:
+                    logging.warning(interrupted_save_hint(task.project_id, args.destination))
+                raise
             try:
                 properties, judged_by = await fetch_properties_and_tasks(args.project_id, task)
                 log_property_counts(properties, judged_by)
@@ -365,70 +389,81 @@ class ShowAction(APIAction):
                 await log_download_hint(task.project_id)
                 # Followed to its end, it exits as --wait does.
                 code = task_exit_code(task.status)
-            log_next_steps(task, bool(properties))
+            # Nothing says where the project's code came from: the current folder, as `aristotle ci setup` takes.
+            log_next_steps(task, properties, Path())
             return code
-        properties = await fetch_properties(args.project_id)
-        # A task asked for by id may predate the latest: the properties stand as the latest left them, and a follow-up
-        # continues it. Fetched once, and only when one of them needs it.
-        # Only the owner can continue a task, so the command, and with it the latest task, is at stake only for theirs.
-        offers_continue = task.status in ENDED_BADLY and not task.read_only
-        needs_latest = args.task_id is not None and (bool(properties) or offers_continue)
-        fetched: AgentTask | None = task
-        if needs_latest:
-            try:
-                fetched = await _latest_task(args.project_id, project)
-            except Exception as e:
-                fetched = None
-                counts = (
-                    f"the counts go by task {task.agent_task_id}, and a proof or disproof a later task left unchecked "
-                    "may count as checked"
-                    if task.status in TERMINAL_STATUSES
-                    else "the properties aren't counted"
+        try:
+            properties = await fetch_properties(args.project_id)
+            # A task asked for by id may predate the latest: the properties stand as the latest left them, and a follow-up
+            # continues it. Fetched once, and only when one of them needs it.
+            # Only the owner can continue a task, so the command, and with it the latest task, is at stake only for theirs.
+            offers_continue = task.status in ENDED_BADLY and not task.read_only
+            needs_latest = args.task_id is not None and (bool(properties) or offers_continue)
+            fetched: AgentTask | None = task
+            if needs_latest:
+                try:
+                    fetched = await _latest_task(args.project_id, project)
+                except Exception as e:
+                    fetched = None
+                    counts = (
+                        f"the counts go by task {task.agent_task_id}, and a proof or disproof a later task left unchecked "
+                        "may count as checked"
+                        if task.status in TERMINAL_STATUSES
+                        else "the properties aren't counted"
+                    )
+                    lost = [
+                        *([counts] if properties else []),
+                        *(["no command to continue it is offered"] if offers_continue else []),
+                    ]
+                    logging.warning(
+                        f"WARNING: The project's latest task couldn't be fetched, so {'; and '.join(lost)}: {e}"
+                    )
+            latest = fetched or task
+            if latest.status in TERMINAL_STATUSES:
+                log_property_counts(properties, await fetch_tasks(args.project_id, properties, latest))
+            # Unless the latest task is unknown, which a failed fetch has warned about.
+            elif properties and fetched is not None:
+                logging.info(
+                    "Properties: no counts until the project's latest task has ended, since it may still change them."
                 )
-                lost = [
-                    *([counts] if properties else []),
-                    *(["no command to continue it is offered"] if offers_continue else []),
-                ]
-                logging.warning(
-                    f"WARNING: The project's latest task couldn't be fetched, so {'; and '.join(lost)}: {e}"
-                )
-        latest = fetched or task
-        if latest.status in TERMINAL_STATUSES:
-            log_property_counts(properties, await fetch_tasks(args.project_id, properties, latest))
-        # Unless the latest task is unknown, which a failed fetch has warned about.
-        elif properties and fetched is not None:
-            logging.info(
-                "Properties: no counts until the project's latest task has ended, since it may still change them."
-            )
-        await self._show(task, num_events, args, project)
-        if task.status in ENDED_BADLY:
-            # A follow-up continues the latest task, so the command is for this one only when it is known to be that.
+            await self._show(task, num_events, args, project)
+            # A follow-up continues the latest task, and `aristotle ci setup --from` copies what it left, so a command
+            # for either is for this one only when it is known to be that.
             not_latest = fetched is None or fetched.agent_task_id != task.agent_task_id
-            resume = resume_commands(task, args.destination, non_interactive=False, json=False)
-            notice = ending_notice(
-                task.status, task.project_id, task.read_only or not_latest, resume, task.budget_failure_reason
-            )
-            (logging.error if task.status == TaskStatus.FAILED else logging.info)(notice)
-        elif args.wait and task.status == TaskStatus.COMPLETE_WITH_ERRORS:
-            # As a wait that follows the run to its end says, before the exit code it shares.
-            logging.info(INCOMPLETE_ENDING)
+            if task.status in ENDED_BADLY:
+                resume = resume_commands(task, args.destination, non_interactive=False, json=False)
+                notice = ending_notice(
+                    task.status, task.project_id, task.read_only or not_latest, resume, task.budget_failure_reason
+                )
+                (logging.error if task.status == TaskStatus.FAILED else logging.info)(notice)
+            elif args.wait and task.status == TaskStatus.COMPLETE_WITH_ERRORS:
+                # As a wait that follows the run to its end says, before the exit code it shares.
+                logging.info(INCOMPLETE_ENDING)
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            # The finished task's files are due at --destination once it is shown: say they weren't saved.
+            if args.destination is not None and not nothing_to_save:
+                logging.warning(interrupted_save_hint(task.project_id, args.destination))
+            raise
         if not args.wait:
             return None
-        code = await self._wait_result(task, args.destination)
-        log_next_steps(task, bool(properties))
+        code = await self._wait_result(task, args.destination, nothing_to_save)
+        log_next_steps(task, properties, None if not_latest else Path())
         return code
 
-    async def _wait_result(self, task: AgentTask, destination: str | None) -> int:
+    async def _wait_result(self, task: AgentTask, destination: str | None, nothing_to_save: bool = False) -> int:
         """After --wait without --json, as after `submit --wait`: the files saved, or how to get them, and the exit code
-        for how the task ended."""
+        for how the task ended; ``nothing_to_save`` when the project is known to have no files."""
         if destination is None:
             await log_download_hint(task.project_id)
             return task_exit_code(task.status)
-        try:
-            saved, _ = await self._save_files(task.project_id, destination)
-        except (KeyboardInterrupt, asyncio.CancelledError):
-            logging.warning(interrupted_save_hint(task.project_id, destination))
-            raise
+        # Saved, or said not to be, with nothing between for an interrupt to land on.
+        with interrupts_land_at_waits():
+            try:
+                saved, _ = await self._save_files(task.project_id, destination)
+            except (KeyboardInterrupt, asyncio.CancelledError):
+                if not nothing_to_save:
+                    logging.warning(interrupted_save_hint(task.project_id, destination))
+                raise
         return task_exit_code(task.status) if saved else EXIT_INFRASTRUCTURE_ERROR
 
     async def _show(self, task: AgentTask, num_events: int, args: argparse.Namespace, project: Project | None) -> None:

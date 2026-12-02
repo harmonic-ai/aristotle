@@ -805,12 +805,66 @@ def test_scope_passes_on_why_git_refuses_another_users_repository(
 
 
 @RESOLVERS
-def test_scope_rejects_a_repository_with_no_tracked_files(tmp_path: Path, resolve):
+def test_scope_rejects_a_repository_with_no_tracked_files_and_says_to_add_them(tmp_path: Path, resolve):
     git(tmp_path, "init", "-q")
     (tmp_path / "untracked.v").write_text("module untracked;\nendmodule\n")
 
-    with pytest.raises(scope.ScopeError, match="No tracked files found"):
+    with pytest.raises(scope.ScopeError) as e:
         resolve(tmp_path)
+
+    assert str(e.value) == (
+        f"No tracked files found in {tmp_path}: git tracks none of the files in it, and only tracked files are "
+        "uploaded. Add them with `git add`, then run again."
+    )
+
+
+@RESOLVERS
+def test_a_new_folder_of_a_repository_git_tracks_nothing_in_is_told_to_add_its_files(git_repo: Path, resolve):
+    new = git_repo / "hw" / "new"
+    new.mkdir(parents=True)
+    (new / "top.v").write_text("module top;\nendmodule\n")
+
+    with pytest.raises(scope.ScopeError, match=r"git tracks none of the files in it.*Add them with `git add`"):
+        resolve(new)
+
+
+def test_a_folder_git_cant_list_the_untracked_files_of_asks_whether_the_repository_was_checked_out(
+    git_repo: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The error names no git failure but the one that made it."""
+    new = git_repo / "new"
+    new.mkdir()
+    (new / "top.v").write_text("module top;\nendmodule\n")
+    listed = scope._ls_files
+
+    def ls_files(root: Path, *options: str) -> list[str]:
+        if "--others" in options:
+            raise scope.ScopeError("git timed out")
+        return listed(root, *options)
+
+    monkeypatch.setattr(scope, "_ls_files", ls_files)
+
+    with pytest.raises(scope.ScopeError) as e:
+        scope.resolve_checkout(new)
+
+    assert str(e.value) == f"No tracked files found in {new}. Has the repository been checked out?"
+
+
+@RESOLVERS
+@pytest.mark.parametrize("ignored", [False, True], ids=["empty", "only ignored files"])
+def test_a_folder_with_nothing_to_add_asks_whether_the_repository_was_checked_out(
+    git_repo: Path, resolve, ignored: bool
+):
+    empty = git_repo / "empty"
+    empty.mkdir()
+    if ignored:
+        (git_repo / ".gitignore").write_text("*.log\n")
+        (empty / "build.log").write_text("built\n")
+
+    with pytest.raises(scope.ScopeError) as e:
+        resolve(empty)
+
+    assert str(e.value) == f"No tracked files found in {empty}. Has the repository been checked out?"
 
 
 @pytest.mark.parametrize(
@@ -983,7 +1037,7 @@ def test_every_git_command_runs_from_the_checkouts_top_with_both_settings(
     with pytest.raises(scope.ScopeError, match="origin has no branch"):
         scope.resolve(hw, scope.Scope.CHANGED, base_ref="origin/no-such-branch")
     scope.warn_held_back(hw, scope.resolve_checkout(hw))
-    naming.default_name(hw, context.CIContext(context.CISystem.LOCAL, hw), "hw/", "ci")
+    naming.default_name(hw, context.CIContext(context.CISystem.LOCAL, hw), "hw/", naming.Run("ci"))
     local_file_utils.gitignored_files(hw, [Path("kept.log"), Path("top.v")])
     local_file_utils.left_out_rules(hw, [Path("kept.log")])
 
@@ -1001,7 +1055,7 @@ def test_outside_a_repository_no_git_command_runs(tmp_path: Path, monkeypatch: p
         scope.resolve(tmp_path, scope.Scope.ALL)
     assert (scope.top_level(tmp_path), scope.head_commit(tmp_path)) == (None, None)
     assert local_file_utils.gitignored_files(tmp_path, [Path("top.v")]) == set()
-    assert naming.default_name(tmp_path, context.CIContext(context.CISystem.LOCAL, tmp_path), "", "ci") == (
+    assert naming.default_name(tmp_path, context.CIContext(context.CISystem.LOCAL, tmp_path), "", naming.Run("ci")) == (
         f"{tmp_path.name}: ci"
     )
     assert calls == []
@@ -1074,60 +1128,6 @@ def test_a_git_folder_git_passes_over_leaves_the_prefix_as_git_sees_it(git_repo:
 )
 def test_is_source_file(filename: str, expected: bool):
     assert scope.is_source_file(Path(filename)) is expected
-
-
-@pytest.mark.parametrize(
-    ("files", "expected"),
-    [
-        ({"rtl/fifo.v": "module fifo;\nendmodule\n", "sw/main.c": ""}, ["C", "Verilog"]),
-        ({"src/lib.rs": "pub fn f() {}\n"}, []),
-        ({"rtl/top.sv": "module top; endmodule", "sim/harness.h": "", "sim/harness.cpp": ""}, ["Verilog"]),
-        ({"Theories/Nat.v": "Theorem t : True. Proof. trivial. Qed.\n", "MAIN.C": ""}, []),
-        ({"rtl/defs.svh": "`define W 8\n", "rtl/defs.vh": "endmodule"}, []),
-    ],
-    ids=[
-        "each language",
-        "every account verifies Rust",
-        "a header is not C",
-        "Coq and an upper-case .C",
-        "headers are not Verilog",
-    ],
-)
-def test_gated_languages_follows_aristotles_own_rules(tmp_path: Path, files: dict[str, str], expected: list[str]):
-    for name, content in files.items():
-        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / name).write_text(content)
-
-    assert scope.gated_languages(tmp_path, [Path(name) for name in files]) == expected
-
-
-def test_a_source_file_in_a_folder_that_holds_credentials_is_not_counted(tmp_path: Path):
-    # It isn't uploaded, so Aristotle won't find its language.
-    (tmp_path / ".env").mkdir()
-    (tmp_path / ".env" / "driver.c").write_text("int main(void) { return 0; }\n")
-
-    assert scope.gated_languages(tmp_path, [Path(".env/driver.c")]) == []
-
-
-def test_a_verilog_file_that_cannot_be_read_is_not_counted(tmp_path: Path):
-    assert scope.gated_languages(tmp_path, [Path("missing.v")]) == []
-
-
-@pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt", reason="POSIX symlinks")
-def test_a_symlink_counts_as_the_upload_takes_it_with_its_targets_content(tmp_path: Path):
-    (tmp_path / "module.template").write_text("module m; endmodule\n")
-    (tmp_path / "top.sv").symlink_to(tmp_path / "module.template")
-    (tmp_path / "dangling.c").symlink_to(tmp_path / "missing.c")
-
-    assert scope.gated_languages(tmp_path, [Path("top.sv"), Path("module.template")]) == ["Verilog"]
-    assert scope.gated_languages(tmp_path, [Path("top.sv")]) == []
-    assert scope.gated_languages(tmp_path, [Path("dangling.c")]) == []
-
-
-def test_endmodule_across_a_read_boundary_is_found(tmp_path: Path):
-    (tmp_path / "big.sv").write_bytes(b"x" * ((1 << 20) - 4) + b" endmodule\n")
-
-    assert scope.gated_languages(tmp_path, [Path("big.sv")]) == ["Verilog"]
 
 
 def test_a_root_aristotle_f_is_the_preferred_filelist():

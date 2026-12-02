@@ -28,10 +28,11 @@ from aristotlelib.api_request import (
     AristotleNotFoundError,
     AristotleNotProcessedError,
     AristotleOutcomeUnknownError,
+    ReadOnlyFileBudgetError,
 )
-from aristotlelib.ci import github, manifest, results, runner, scope
+from aristotlelib.ci import github, manifest, results, runner, scope, statements
 from aristotlelib.ci.record import RunRecord
-from aristotlelib.cli.api_action import APIAction
+from aristotlelib.cli.api_action import APIAction, ci_setup_hint
 from aristotlelib.cli.command.ci import (
     DEFAULT_JUNIT_PATH,
     DEFAULT_TIMEOUT_MINUTES,
@@ -42,6 +43,9 @@ from aristotlelib.cli.command.ci import (
     _holds,
     _identity,
     _likely_causes,
+    _no_verdict,
+    _not_registered_warning,
+    _statement_failure_errors,
     _system_folder,
     _temporary_folders,
     allowed_folders,
@@ -188,7 +192,7 @@ class Run(NamedTuple):
     submit: AsyncMock
     wait: AsyncMock
     fetch_summary: AsyncMock
-    language_access: AsyncMock
+    changed_files: AsyncMock
 
 
 async def _run(
@@ -198,14 +202,14 @@ async def _run(
     final_status: TaskStatus | None = TaskStatus.COMPLETE,
     stopped_summary: str | None = None,
     summary: str | Exception | None = None,
-    access: dict[str, bool | None] | None = None,
     budget_failure_reason: BudgetFailureReason | None = None,
+    changed_files: list[str] | Exception | None = None,
 ) -> Run:
     """Preflight then run, as run() does, with the network patched out; a final status of None is a timeout.
 
     ``summary`` is what fetching the run's summary returns, or raises, and ``budget_failure_reason`` why billing
-    stopped the run, which the same fetch returns. ``access`` is what the account's language check answers; by
-    default every language it asks about is enabled.
+    stopped the run, which the same fetch returns. ``changed_files`` is what comparing a lean run's read-only files
+    with the project's returns, or raises: none changed by default.
     """
     args = action.parser.parse_args(argv)
     fetch_summary = (
@@ -213,21 +217,23 @@ async def _run(
         if isinstance(summary, Exception)
         else AsyncMock(return_value=(summary, budget_failure_reason))
     )
-    language_access = AsyncMock(
-        side_effect=lambda languages: dict.fromkeys(languages, True) if access is None else access
-    )
     with (
         patch("aristotlelib.cli.command.ci.runner.submit", AsyncMock(return_value=_project())) as submit,
         patch("aristotlelib.cli.command.ci.runner.wait_for_completion", AsyncMock(return_value=final_status)) as wait,
         patch("aristotlelib.cli.command.ci.runner.fetch_stopped_summary", AsyncMock(return_value=stopped_summary)),
         patch("aristotlelib.cli.command.ci.runner.fetch_summary", fetch_summary),
-        patch("aristotlelib.cli.command.ci.runner.language_access", language_access),
+        patch(
+            "aristotlelib.cli.command.ci.runner.changed_files",
+            AsyncMock(side_effect=changed_files)
+            if isinstance(changed_files, Exception)
+            else AsyncMock(return_value=changed_files or []),
+        ) as compare,
         patch.object(Project, "get_declarations", AsyncMock(return_value=declarations or [])),
     ):
         code = action.preflight(args)
         if code is None:
             code = await action.run_action(args)
-    return Run(code, submit, wait, fetch_summary, language_access)
+    return Run(code, submit, wait, fetch_summary, compare)
 
 
 async def test_without_a_manifest_ci_exits_2_before_resolving_the_checkout(action: CIAction, tmp_path: Path, caplog):
@@ -280,6 +286,27 @@ async def test_a_manifest_flag_naming_a_missing_file_exits_2(action: CIAction, r
     assert run.code == EXIT_USAGE_ERROR
     assert caplog.messages[1:] == [f"Manifest {missing} not found."]
     run.submit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("named", ["fifo.v", "missing"], ids=["a file", "nothing"])
+async def test_a_directory_flag_naming_no_folder_says_so(action: CIAction, repo: Path, caplog, named: str):
+    """A file there reads as a folder that isn't, rather than as a manifest path that can't be read."""
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo / named)])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert caplog.messages[1:] == [f"{repo / named} is not a directory."]
+    run.submit.assert_not_awaited()
+
+
+async def test_a_manifest_flag_naming_a_path_through_a_file_is_not_found(action: CIAction, repo: Path, caplog):
+    through = repo / "fifo.v" / manifest.MANIFEST_NAME
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--manifest", str(through)])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert caplog.messages[1:] == [f"Manifest {through} not found."]
 
 
 @pytest.mark.parametrize("manifest_text", [None, "[requested_properties.x]\nkind = 'nl'\n"], ids=["missing", "invalid"])
@@ -381,7 +408,7 @@ async def test_a_file_that_is_no_manifest_suggests_manifest_unless_one_was_given
 async def test_an_invalid_manifest_exits_2_naming_each_bad_key(action: CIAction, repo: Path, caplog):
     (repo / manifest.MANIFEST_NAME).write_text(
         '[requested_properties.write_when_full]\nkind = "natural_language"\nproperty = "Dropped."\nseverity = 1\n\n'
-        '[requested_properties.read_when_empty]\nkind = "lean"\nproperty = "No data."\n'
+        '[requested_properties.read_when_empty]\nkind = "ltl"\nproperty = "No data."\n'
     )
 
     with (
@@ -394,7 +421,7 @@ async def test_an_invalid_manifest_exits_2_naming_each_bad_key(action: CIAction,
     [message] = caplog.messages
     assert message.startswith(f"{repo.resolve() / manifest.MANIFEST_NAME} is not valid:\n")
     assert "\n  requested_properties.write_when_full.severity: unknown key" in message
-    assert "\n  requested_properties.read_when_empty.kind: 'lean' is not one of" in message
+    assert "\n  requested_properties.read_when_empty.kind: 'ltl' is not one of" in message
     resolve.assert_not_called()
     run.submit.assert_not_awaited()
 
@@ -438,6 +465,23 @@ async def test_a_manifest_named_elsewhere_replaces_the_repositorys(
     assert run.code == EXIT_SUCCESS
     assert run.submit.await_args.kwargs["manifest"] == manifest.load(other)
     assert caplog.messages[1:3] == [f"Checking 1 property from {other}:", "  no_x  (sva)"]
+
+
+async def test_a_complete_ci_run_at_a_terminal_suggests_no_ci_setup(
+    action: CIAction, repo: Path, monkeypatch: pytest.MonkeyPatch, caplog, watched
+):
+    """Where a wait that saw a run complete would suggest `aristotle ci setup`, as no aristotle.toml is found, a CI run
+    doesn't."""
+    git(repo, "mv", manifest.MANIFEST_NAME, "checks.toml")
+    git(repo, "commit", "-qm", "rename")
+    monkeypatch.chdir(repo)
+    assert ci_setup_hint("test-123", Path()) is not None
+
+    with caplog.at_level(logging.INFO):
+        run = await _run(action, ["--manifest", "checks.toml"], [_declaration(i) for i in IDS])
+
+    assert run.code == EXIT_SUCCESS
+    assert "aristotle ci setup" not in caplog.text
 
 
 async def test_submit_checks_the_loaded_manifest_without_instructions(
@@ -579,14 +623,77 @@ async def test_a_manifest_id_the_run_registered_nothing_under_has_no_verdict(
         "Aristotle registered no property under the manifest id read_when_empty, or withdrew it, "
         "so it is reported without a verdict.",
         (
-            "1 of the manifest's 2 properties have no verdict: read_when_empty. The build still passes: "
+            "1 of the manifest's 2 properties has no verdict: read_when_empty. The build still passes: "
             "--fail-on failure doesn't fail it on a property without a verdict, and --fail-on no-verdict does."
             if fail_on == "failure"
             # The summary line counts it as in progress, but the error says why the build fails either way.
-            else "1 of the manifest's 2 properties have no verdict: read_when_empty. --fail-on no-verdict fails the "
+            else "1 of the manifest's 2 properties has no verdict: read_when_empty. --fail-on no-verdict fails the "
             "build on a property without one."
         ),
     ]
+
+
+@pytest.mark.parametrize(
+    ("statements", "message"),
+    [
+        (["It holds."], "1 of the manifest's 1 property has no verdict: p0."),
+        (["It holds.", "It holds too."], "2 of the manifest's 2 properties have no verdict: p0, p1."),
+    ],
+    ids=["one of one", "two of two"],
+)
+def test_the_count_of_properties_without_a_verdict_agrees_in_number(statements: list[str], message: str):
+    requested = [
+        manifest.RequestedProperty(f"p{i}", manifest.Kind.NATURAL_LANGUAGE, s) for i, s in enumerate(statements)
+    ]
+    run_results = results.RunResults.from_declarations([], duration_seconds=1.0, requested=requested)
+
+    assert _no_verdict(run_results) == message
+
+
+def _many(count: int) -> list[manifest.RequestedProperty]:
+    return [manifest.RequestedProperty(f"p{i:03}", manifest.Kind.NATURAL_LANGUAGE, "It holds.") for i in range(count)]
+
+
+def test_the_properties_without_a_verdict_are_named_up_to_a_hundred_then_counted():
+    run_results = results.RunResults.from_declarations([], duration_seconds=1.0, requested=_many(150))
+
+    named = ", ".join(f"p{i:03}" for i in range(100))
+    assert _no_verdict(run_results) == f"150 of the manifest's 150 properties have no verdict: {named}, and 50 more."
+
+
+def test_the_ids_a_cut_run_had_not_registered_are_named_up_to_a_hundred_then_counted():
+    registered = make_declaration("Spec.P000").model_copy(update={"declaration_id": "p000"})
+    run_results = results.RunResults.from_declarations(
+        [registered], duration_seconds=1.0, requested=_many(150), timed_out=True
+    )
+
+    named = ", ".join(f"p{i:03}" for i in range(1, 101))
+    assert _not_registered_warning(run_results) == (
+        f"The run had no property under the manifest ids {named}, and 49 more when the time budget ran out, so they are "
+        "reported without a verdict."
+    )
+
+
+def test_a_name_with_a_line_break_keeps_the_no_verdict_message_on_one_line():
+    run_results = results.RunResults.from_declarations(
+        [make_declaration("Spec.Slow\nERROR - forged", DeclarationStatus.IN_PROGRESS)], duration_seconds=1.0
+    )
+
+    assert _no_verdict(run_results) == "1 of the run's 1 property has no verdict: Spec.Slow\\nERROR - forged."
+
+
+def test_preflight_lists_a_hundred_of_the_manifests_properties_then_counts_the_rest(
+    action: CIAction, repo: Path, caplog
+):
+    lines = [f'[requested_properties.p{i:03}]\nkind = "natural_language"\nproperty = "It holds."\n' for i in range(150)]
+    _commit(repo, manifest.MANIFEST_NAME, "\n".join(lines))
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        assert action.preflight(action.parser.parse_args(["--directory", str(repo)])) is None
+
+    start = caplog.messages.index(f"Checking 150 properties from {repo.resolve() / manifest.MANIFEST_NAME}:")
+    listed = caplog.messages[start + 1 : start + 102]
+    assert listed == [*(f"  p{i:03}  (natural_language)" for i in range(100)), "  ... and 50 more"]
 
 
 @pytest.mark.parametrize(
@@ -628,45 +735,28 @@ async def test_a_manifest_id_a_stopped_run_has_nothing_under_is_reported_with_wh
 
 
 @pytest.mark.parametrize(
-    "declarations",
-    [[], [_declaration("write_when_full", DeclarationStatus.IN_PROGRESS), _declaration("elsewhere")]],
+    ("declarations", "causes"),
+    [
+        ([], "Likely cause: Aristotle registered nothing under the manifest's ids."),
+        (
+            [_declaration("write_when_full", DeclarationStatus.IN_PROGRESS), _declaration("elsewhere")],
+            "Likely causes: Aristotle registered nothing under some of the manifest's ids; or a property needs a "
+            "decision only you can make, which its description names.",
+        ),
+    ],
     ids=["nothing registered", "no verdict, a suggestion proved"],
 )
 async def test_a_run_that_verified_no_manifest_property_fails_and_names_the_likely_causes(
-    action: CIAction, repo: Path, tmp_path: Path, caplog, declarations: list[Declaration]
+    action: CIAction, repo: Path, tmp_path: Path, caplog, declarations: list[Declaration], causes: str
 ):
     with caplog.at_level(logging.INFO, logger="aristotle"):
         run = await _run(action, ["--directory", str(repo), "--junit", str(tmp_path / "out.xml")], declarations)
 
     assert run.code == EXIT_VERIFICATION_FAILED
     error = next(r.message for r in caplog.records if r.message.startswith("No property in the manifest was verified"))
-    assert "enabled" not in error
-    assert error.endswith(_project().web_url())
-    run.language_access.assert_awaited_once_with(["Verilog"])
-
-
-@pytest.mark.parametrize(
-    ("access", "causes"),
-    [
-        (
-            {"Verilog": False},
-            "Likely causes: Verilog is not enabled for this account, so Aristotle left it out; or Aristotle "
-            "registered nothing under the manifest's ids.",
-        ),
-        ({"Verilog": None}, "Likely cause: Aristotle registered nothing under the manifest's ids."),
-        ({"Verilog": True}, "Likely cause: Aristotle registered nothing under the manifest's ids."),
-    ],
-    ids=["off", "unknown", "on"],
-)
-async def test_a_language_is_a_cause_only_where_aristotle_says_it_is_off(
-    action: CIAction, repo: Path, caplog, access: dict[str, bool | None], causes: str
-):
-    with caplog.at_level(logging.ERROR, logger="aristotle"):
-        await _run(action, ["--directory", str(repo), "--no-junit"], [], access=access)
-
-    assert caplog.messages == [
+    assert error == (
         f"No property in the manifest was verified. {causes} See the run's summary at {_project().web_url()}"
-    ]
+    )
 
 
 DECISION = "a property needs a decision only you can make, which its description names"
@@ -711,27 +801,22 @@ def test_the_likely_causes_leave_out_what_the_results_rule_out(declarations, exp
     run_results = results.RunResults.from_declarations(declarations, duration_seconds=1.0, requested=requested)
 
     assert run_results.nothing_verified
-    assert _likely_causes(run_results, {}) == expected
+    assert _likely_causes(run_results) == expected
 
 
-def test_a_language_that_is_off_comes_first_and_one_aristotle_cannot_vouch_for_is_not_named():
-    requested = manifest.parse(manifest.tomllib.loads(MANIFEST), Path("aristotle.toml")).properties
-    run_results = results.RunResults.from_declarations(
-        [_declaration("write_when_full", DeclarationStatus.IN_PROGRESS)], duration_seconds=1.0, requested=requested
-    )
+@pytest.mark.parametrize(
+    "final_status",
+    [TaskStatus.COMPLETE, TaskStatus.OUT_OF_BUDGET, None],
+    ids=["finished", "out of budget", "out of time"],
+)
+async def test_a_run_that_verified_nothing_asks_aristotle_nothing_about_the_accounts_languages(
+    action: CIAction, repo: Path, api_server, final_status: TaskStatus | None
+):
+    requests = api_server()
 
-    assert _likely_causes(run_results, {"C": False, "Verilog": None}) == [
-        "C is not enabled for this account, so Aristotle left it out",
-        "Aristotle registered nothing under some of the manifest's ids",
-        DECISION,
-    ]
+    await _run(action, ["--directory", str(repo), "--no-junit"], [], final_status=final_status)
 
-
-async def test_a_run_that_verified_something_does_not_ask_about_the_accounts_languages(action: CIAction, repo: Path):
-    run = await _run(action, ["--directory", str(repo), "--no-junit"], [_declaration("write_when_full")])
-
-    assert run.code == EXIT_SUCCESS
-    run.language_access.assert_not_awaited()
+    assert requests == []
 
 
 async def test_fail_on_never_logs_a_run_that_verified_nothing_without_failing(action: CIAction, repo: Path, caplog):
@@ -948,87 +1033,29 @@ URL = _project().web_url()
 
 
 @pytest.mark.parametrize(
-    ("final_status", "access", "error"),
+    ("final_status", "error"),
     [
         (
             TaskStatus.OUT_OF_BUDGET,
-            {"Verilog": True},
             "The run ran out of budget with no property under any of the manifest's ids. See the run's summary at "
             f"{URL}",
         ),
         (
             None,
-            {"Verilog": True},
             "The time budget ran out with no property under any of the manifest's ids. See how far it got at "
             f"{URL}, and raise --timeout if it needs longer. Waiting for a free slot counts toward --timeout.",
-        ),
-        (
-            None,
-            {"Verilog": False},
-            "The time budget ran out with no property under any of the manifest's ids. Likely causes: Verilog is not "
-            "enabled for this account, so Aristotle left it out; or the run needs longer than the time budget, so "
-            f"raise --timeout. Waiting for a free slot counts toward --timeout. See how far it got at {URL}",
-        ),
-        (
-            None,
-            {"Verilog": None},
-            "The time budget ran out with no property under any of the manifest's ids. See how far it got at "
-            f"{URL}, and raise --timeout if it needs longer. Waiting for a free slot counts toward --timeout.",
-        ),
-        (
-            TaskStatus.OUT_OF_BUDGET,
-            {"Verilog": False},
-            "The run ran out of budget with no property under any of the manifest's ids. Likely cause: Verilog is not "
-            f"enabled for this account, so Aristotle left it out. See the run's summary at {URL}",
         ),
     ],
-    ids=["out of budget", "out of time", "out of time, language off", "out of time, unknown", "out of budget, off"],
+    ids=["out of budget", "out of time"],
 )
-async def test_a_cut_short_run_with_nothing_registered_says_so_and_names_a_language_only_where_aristotle_does(
-    action: CIAction,
-    repo: Path,
-    caplog,
-    final_status: TaskStatus | None,
-    access: dict[str, bool | None],
-    error: str,
+async def test_a_cut_short_run_with_nothing_registered_says_so(
+    action: CIAction, repo: Path, caplog, final_status: TaskStatus | None, error: str
 ):
     with caplog.at_level(logging.WARNING, logger="aristotle"):
-        run = await _run(action, ["--directory", str(repo), "--no-junit"], [], final_status=final_status, access=access)
+        run = await _run(action, ["--directory", str(repo), "--no-junit"], [], final_status=final_status)
 
     assert run.code == EXIT_INFRASTRUCTURE_ERROR
     assert caplog.messages == [error]
-    run.language_access.assert_awaited_once_with(["Verilog"])
-
-
-async def test_a_cut_short_run_that_reached_a_property_does_not_ask_about_the_accounts_languages(
-    action: CIAction, repo: Path
-):
-    run = await _run(
-        action, ["--directory", str(repo), "--no-junit"], [_declaration("write_when_full")], final_status=None
-    )
-
-    run.language_access.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    ("manifest_text", "asked"),
-    [
-        ('[requested_properties.no_x]\nkind = "sva"\nidentifier = "fifo.no_x"\n', ["Verilog"]),
-        ('[requested_properties.no_ub]\nkind = "c_function_no_ub"\nidentifier = "push"\n', ["C"]),
-        (MANIFEST, ["C", "Verilog"]),
-    ],
-    ids=["sva only", "c only", "natural language"],
-)
-async def test_the_languages_asked_about_are_those_in_the_checkout_that_the_manifest_is_about(
-    action: CIAction, repo: Path, manifest_text: str, asked: list[str]
-):
-    _commit(repo, "fifo.c", "int push(void) { return 0; }\n")
-    _commit(repo, "harness.h", "int harness(void);\n")
-    (repo / manifest.MANIFEST_NAME).write_text(manifest_text)
-
-    run = await _run(_action(), ["--directory", str(repo), "--no-junit"], [])
-
-    run.language_access.assert_awaited_once_with(asked)
 
 
 async def test_a_run_cut_short_in_time_names_the_ids_it_had_not_registered_yet(action: CIAction, repo: Path, caplog):
@@ -1076,6 +1103,29 @@ async def test_with_on_timeout_leave_a_run_the_budget_ran_out_on_says_it_goes_on
         f"> [!NOTE]\n> The run {state}, as --on-timeout leave is set. Report on it later by running the same command "
         "with --project test-123.\n"
     ) in summary.read_text()
+
+
+async def test_in_the_github_action_a_run_left_going_says_to_report_on_it_with_the_steps_env(
+    action: CIAction, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """The action has no input for --project, and passes the step's env on to the CLI."""
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_ACTION_REPOSITORY", "harmonic-ai/aristotle")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _run(action, ["--directory", str(repo), "--no-junit", "--on-timeout", "leave"], [], final_status=None)
+
+    hint = (
+        "Report on it later by setting `ARISTOTLE_PROJECT` to test-123 and re-running this job, if the step's `env` "
+        "reads it from a repository variable. Clear the variable once the run is reported."
+    )
+    assert caplog.messages[-1] == (
+        f"The run goes on, as --on-timeout leave is set.\n{hint}\n"
+        "Follow it with: aristotle show test-123\nCancel it with: aristotle cancel test-123"
+    )
+    assert f"> [!NOTE]\n> The run goes on, as --on-timeout leave is set. {hint}\n" in summary.read_text()
 
 
 def _record(root: Path, manifest_path: Path | None = None) -> RunRecord:
@@ -1207,6 +1257,14 @@ async def test_project_reports_from_a_conflicted_checkout_whose_files_are_the_ru
     started = _record(repo)
     merge = subprocess.run(["git", "-C", str(repo), "merge", "--no-ff", "theirs"], capture_output=True)
     assert merge.returncode == 1, merge.stdout + merge.stderr
+
+    (run, _) = await _follow(action, ["--directory", str(repo)], prompt=_prompt_ending(started))
+
+    run.wait.assert_awaited_once()
+
+
+async def test_project_reports_on_a_run_recorded_before_runs_recorded_their_expectations(action: CIAction, repo: Path):
+    started = dataclasses.replace(_record(repo), expectations=None)
 
     (run, _) = await _follow(action, ["--directory", str(repo)], prompt=_prompt_ending(started))
 
@@ -1438,6 +1496,24 @@ async def test_project_reports_a_run_whose_manifest_differs_only_in_order_commen
     assert run.code == EXIT_SUCCESS
 
 
+async def test_project_reports_a_run_whose_recorded_expectations_differ_from_the_manifests(
+    action: CIAction, repo: Path, tmp_path: Path
+):
+    started = _record(repo)
+    expected = tmp_path / "expected.toml"
+    write = 'property = "A write to a full FIFO is dropped."\n'
+    expected.write_text(MANIFEST.replace(write, f'{write}expect = "refuted"\n'))
+
+    (run, _) = await _follow(
+        action,
+        ["--directory", str(repo), "--no-junit", "--manifest", str(expected)],
+        prompt=_prompt_ending(started),
+        declarations=[_declaration(i) for i in IDS],
+    )
+
+    run.wait.assert_awaited_once()
+
+
 async def test_project_takes_the_runs_time_budget_and_on_timeout(action: CIAction, repo: Path):
     _commit(repo, manifest.MANIFEST_NAME, f"[check]\nmax_wall_time_seconds = 600\n\n{MANIFEST}")
 
@@ -1486,7 +1562,14 @@ async def test_project_refuses_a_dry_run(action: CIAction, repo: Path, capsys):
     )
 
 
-async def test_project_is_read_from_aristotle_project(repo: Path, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "environment",
+    [{}, {"GITHUB_ACTIONS": "true", "GITHUB_ACTION_REPOSITORY": "harmonic-ai/aristotle"}],
+    ids=["anywhere", "in the GitHub Action, as its hint says"],
+)
+async def test_project_is_read_from_aristotle_project(repo: Path, monkeypatch, caplog, environment: dict[str, str]):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
     monkeypatch.setenv("ARISTOTLE_PROJECT", "1a2b")
     action = _action()
 
@@ -1751,10 +1834,6 @@ async def test_waiting_for_a_slot_comes_out_of_the_runs_budget(
     with (
         patch("aristotlelib.cli.command.ci.runner.submit", side_effect=submit),
         patch("aristotlelib.cli.command.ci.runner.wait_for_completion", AsyncMock(return_value=None)) as wait,
-        patch(
-            "aristotlelib.cli.command.ci.runner.language_access",
-            AsyncMock(side_effect=lambda languages: dict.fromkeys(languages, True)),
-        ),
         patch.object(Project, "get_declarations", AsyncMock(return_value=[])),
         caplog.at_level(logging.INFO, logger="aristotle"),
     ):
@@ -2093,6 +2172,7 @@ async def test_from_a_mount_point_in_the_checkout_a_directory_reached_through_a_
         ("BUILDKITE", "BUILDKITE_BUILD_CHECKOUT_PATH"),
     ],
 )
+@pytest.mark.parametrize("value", ["true", "false"])
 async def test_in_ci_a_current_folder_outside_the_workspace_exits_2_naming_both(
     action: CIAction,
     repo: Path,
@@ -2101,12 +2181,14 @@ async def test_in_ci_a_current_folder_outside_the_workspace_exits_2_naming_both(
     caplog,
     system: str,
     workspace: str,
+    value: str,
 ):
-    """As where Jenkins's dir() enters a folder the checkout links to."""
+    """As where Jenkins's dir() enters a folder the checkout links to; a flag set to false turns off the CI system's
+    reports, not this guard, as the step still runs on its runner."""
     other = tmp_path / "other-job"
     other.mkdir()
     (other / manifest.MANIFEST_NAME).write_text(MANIFEST)
-    monkeypatch.setenv(system, "true")
+    monkeypatch.setenv(system, value)
     monkeypatch.setenv(workspace, str(repo))
     monkeypatch.chdir(other)
 
@@ -2689,9 +2771,14 @@ async def test_a_link_above_the_checkout_leads_to_its_manifest_which_is_then_jud
 @pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt", reason="POSIX symlinks")
 @pytest.mark.parametrize(
     ("system", "workspace", "followed"),
-    [("JENKINS_URL", "WORKSPACE", True), ("GITHUB_ACTIONS", "GITHUB_WORKSPACE", False)],
-    ids=["a workspace holding both", "a workspace that is the checkout"],
+    [
+        ("JENKINS_URL", "WORKSPACE", True),
+        ("GITHUB_ACTIONS", "GITHUB_WORKSPACE", True),
+        ("GITHUB_ACTIONS", "GITHUB_WORKSPACE", False),
+    ],
+    ids=["a Jenkins workspace holding both", "a GitHub workspace holding both", "a workspace that is the checkout"],
 )
+@pytest.mark.parametrize("value", ["true", "false"])
 async def test_in_ci_a_manifest_link_may_lead_anywhere_in_the_workspace(
     action: CIAction,
     repo: Path,
@@ -2701,11 +2788,13 @@ async def test_in_ci_a_manifest_link_may_lead_anywhere_in_the_workspace(
     system: str,
     workspace: str,
     followed: bool,
+    value: str,
 ):
+    """Whatever the system's flag says: set to false, it turns the system's reports off, not where the checkout is."""
     (tmp_path / "shared").mkdir()
     (tmp_path / "shared" / manifest.MANIFEST_NAME).write_text(MANIFEST)
     _commit_links(repo, {manifest.MANIFEST_NAME: "../shared/aristotle.toml"})
-    monkeypatch.setenv(system, "true")
+    monkeypatch.setenv(system, value)
     monkeypatch.setenv(workspace, str(tmp_path if followed else repo))
     monkeypatch.chdir(repo)
 
@@ -3260,6 +3349,26 @@ def test_a_blank_name_is_a_usage_error(monkeypatch: pytest.MonkeyPatch, capsys, 
     )
 
 
+@pytest.mark.parametrize("from_environment", [False, True], ids=["--name", "ARISTOTLE_NAME"])
+def test_a_name_over_200_characters_is_a_usage_error(monkeypatch: pytest.MonkeyPatch, capsys, from_environment: bool):
+    """Aristotle refuses one, as it counts characters: code points, without the whitespace around the name."""
+    argv = []
+    if from_environment:
+        monkeypatch.setenv("ARISTOTLE_NAME", " " + "é" * 201)
+    else:
+        argv = ["--name", " " + "é" * 201]
+
+    with pytest.raises(SystemExit) as exit_info:
+        _action().parser.parse_args(argv)
+
+    assert exit_info.value.code == EXIT_USAGE_ERROR
+    assert "Project name can have at most 200 characters; this one has 201" in capsys.readouterr().err
+
+
+def test_a_name_of_200_characters_is_taken_without_the_whitespace_around_it():
+    assert _action().parser.parse_args(["--name", f"  {'é' * 200}\t"]).name == "é" * 200
+
+
 @pytest.mark.parametrize("value", ["0", "-5", "99999", "nan", "inf", "five"])
 @pytest.mark.parametrize("from_environment", [False, True], ids=["--timeout", "ARISTOTLE_TIMEOUT"])
 def test_an_invalid_timeout_says_why(monkeypatch: pytest.MonkeyPatch, capsys, value: str, from_environment: bool):
@@ -3300,7 +3409,9 @@ def test_a_dry_run_counts_the_upload_and_needs_no_api_key(action: CIAction, repo
     )
     assert f'Dry run: would name the project "repo: ci @ {_revision(repo)}".' in caplog.messages
     record = _record(repo)
-    assert f"Dry run: would end the prompt with the run's record: {record.line}" in caplog.messages
+    lines = "\n  ".join(record.lines)
+    assert f"Dry run: would end the prompt with the run's record:\n  {lines}" in caplog.messages
+    assert record.lines[0].startswith("aristotle-ci-expect: sha256:")
     assert record.line.startswith(f"aristotle-ci-run: commit={_head(repo)} files=sha256:")
     assert not (tmp_path / DEFAULT_JUNIT_PATH).exists()
 
@@ -3561,7 +3672,6 @@ def _run_whole(action: CIAction, argv: list[str], declarations: list[Declaration
         patch("aristotlelib.cli.command.ci.runner.submit", AsyncMock(return_value=_project())),
         patch("aristotlelib.cli.command.ci.runner.wait_for_completion", AsyncMock(return_value=TaskStatus.COMPLETE)),
         patch("aristotlelib.cli.command.ci.runner.fetch_summary", AsyncMock(return_value=(None, None))),
-        patch("aristotlelib.cli.command.ci.runner.language_access", AsyncMock(return_value={})),
         patch.object(Project, "get_declarations", AsyncMock(return_value=declarations or [])),
     ):
         return action.run(args)
@@ -3621,7 +3731,9 @@ def test_on_github_an_unexpected_failure_is_an_annotation(action, monkeypatch: p
         (
             {"aristotlelib.cli.api_action.get_api_key": {"side_effect": ValueError("no key")}},
             EXIT_AUTH_ERROR,
-            "Aristotle API key not found.",
+            "Aristotle API key not found. Create a key at https://aristotle.harmonic.fun/keys and give it to the job as "
+            "ARISTOTLE_API_KEY, from a secret or a masked variable. Pull requests from forks get no secrets, so their "
+            "jobs have no key.",
         ),
         (
             {"aristotlelib.cli.command.ci.runner.submit": {"side_effect": AristotleAPIError("Unauthorized", 401)}},
@@ -3932,7 +4044,7 @@ async def test_a_finished_run_with_an_unresolved_property_prints_its_summary_and
     run.fetch_summary.assert_awaited_once()
     assert f"  Aristotle's summary of the run:\n\n    {UNCHECKED_SUMMARY}" in caplog.text
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
-        "1 of the manifest's 2 properties have no verdict: write_when_full. Aristotle's summary of the run, above, "
+        "1 of the manifest's 2 properties has no verdict: write_when_full. Aristotle's summary of the run, above, "
         "may say why. The build still passes: --fail-on failure doesn't fail it on a property without a verdict, and "
         "--fail-on no-verdict does."
     ]
@@ -3970,7 +4082,7 @@ async def test_a_build_fail_on_no_verdict_fails_says_which_properties_have_no_ve
     assert run.code == EXIT_VERIFICATION_FAILED
     assert "1 proved, 0 refuted, 0 in progress, 1 unresolved" in caplog.text
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == [
-        "1 of the manifest's 2 properties have no verdict: write_when_full. --fail-on no-verdict fails the build on a "
+        "1 of the manifest's 2 properties has no verdict: write_when_full. --fail-on no-verdict fails the build on a "
         "property without one."
     ]
 
@@ -4073,7 +4185,6 @@ async def test_a_run_billing_stopped_before_any_property_says_so_and_when_to_run
         f"run is at {_project().web_url()}"
     ]
     assert "out of budget" not in caplog.text
-    run.language_access.assert_not_awaited()
     run_error = _testcases(tmp_path / DEFAULT_JUNIT_PATH)["Aristotle run"].find("error")
     assert run_error is not None and run_error.get("type") == "billing"
 
@@ -4245,6 +4356,32 @@ async def test_an_upload_over_the_size_limit_is_a_usage_error_naming_the_reposit
     [message] = caplog.messages
     assert message.startswith(f"The upload of {repo.resolve()} is too large: 2 files (")
     assert "and Aristotle takes at most 0 MB (100 bytes)" in message
+    create.assert_not_awaited()
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+@pytest.mark.parametrize(("locked", "mode"), [("rtl/sub.v", 0), ("rtl", 0o600)], ids=["unreadable", "locked folder"])
+@pytest.mark.parametrize("dry_run", [["--dry-run"], []], ids=["dry run", "run"])
+async def test_a_tracked_file_ci_cant_read_is_a_usage_error_as_a_repository_it_cant_read_is(
+    action: CIAction, repo: Path, caplog, locked: str, mode: int, dry_run: list[str]
+):
+    """No retry helps: the checkout's permissions are the job's to fix."""
+    (repo / "rtl").mkdir()
+    _commit(repo, "rtl/sub.v", "module sub;\nendmodule\n")
+    args = action.parser.parse_args(["--directory", str(repo), "--no-junit", *dry_run])
+    (repo / locked).chmod(mode)
+    try:
+        with (
+            patch.object(Project, "create", AsyncMock()) as create,
+            caplog.at_level(logging.ERROR, logger="aristotle"),
+        ):
+            assert action.preflight(args) is None
+            code = await action.run_action(args)
+    finally:
+        (repo / locked).chmod(0o755)
+
+    assert code == EXIT_USAGE_ERROR
+    assert caplog.messages == [f"Could not archive {repo.resolve() / 'rtl' / 'sub.v'}: Permission denied."]
     create.assert_not_awaited()
 
 
@@ -4459,50 +4596,6 @@ async def test_project_reports_a_run_of_a_block_with_a_black_box(action: CIActio
     assert run.code == EXIT_SUCCESS
 
 
-async def test_a_block_whose_sources_an_ignore_rule_holds_back_counts_their_language(action: CIAction, repo: Path):
-    """So a run that verifies nothing still says when Verilog isn't enabled for the account."""
-    _commit(repo, ".gitignore", "*.v\n")
-    _commit(repo, "aristotle.f", "fifo.v\n")
-
-    run = await _run(action, ["--directory", str(repo), "--no-junit"], [])
-
-    run.language_access.assert_awaited_once_with(["Verilog"])
-
-
-@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
-async def test_a_block_file_linked_to_one_an_ignore_rule_holds_back_counts_its_language(action: CIAction, repo: Path):
-    """The block uploads what the link leads to, though the upload set would leave the link out."""
-    (repo / "fifo.v").unlink()
-    (repo / "gen").mkdir()
-    _commit(repo, "gen/impl.v", "module fifo;\nendmodule\n")
-    (repo / "fifo.v").symlink_to(Path("gen", "impl.v"))
-    git(repo, "add", "fifo.v")
-    git(repo, "commit", "-qm", "link")
-    _commit(repo, ".gitignore", "gen/\n")
-    _commit(repo, "aristotle.f", "fifo.v\n")
-
-    run = await _run(action, ["--directory", str(repo), "--no-junit"], [])
-
-    run.language_access.assert_awaited_once_with(["Verilog"])
-
-
-@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
-async def test_a_link_in_the_upload_to_a_held_back_block_file_counts_its_language(action: CIAction, repo: Path):
-    """The link goes up, since the block uploads what it leads to, so its name counts as it would for any file."""
-    (repo / "fifo.v").unlink()
-    (repo / "gen").mkdir()
-    _commit(repo, "gen/core.svh", "module fifo;\nendmodule\n")
-    (repo / "core.sv").symlink_to(Path("gen", "core.svh"))
-    git(repo, "add", "-A")
-    git(repo, "commit", "-qm", "link")
-    _commit(repo, ".gitignore", "gen/\n")
-    _commit(repo, "aristotle.f", "gen/core.svh\n")
-
-    run = await _run(action, ["--directory", str(repo), "--no-junit"], [])
-
-    run.language_access.assert_awaited_once_with(["Verilog"])
-
-
 def test_an_ignored_root_aristotle_f_is_not_warned_of_as_held_back(action: CIAction, repo: Path, caplog):
     """It goes up with the block."""
     _commit(repo, "aristotle.f", "fifo.v\n")
@@ -4613,6 +4706,23 @@ async def test_project_ends_with_its_reason_when_a_block_file_changes_as_it_is_c
     assert run.code == EXIT_INFRASTRUCTURE_ERROR
     run.wait.assert_not_awaited()
     assert caplog.messages[-1] == str(changed)
+
+
+async def test_project_ends_with_exit_2_when_a_block_file_cant_be_read_as_it_is_compared(
+    action: CIAction, repo: Path, tmp_path: Path, caplog
+):
+    """As a fresh run's upload would."""
+    _block_checkout(repo)
+    started = _started_block_run(action, repo, tmp_path)
+    # On Windows with ERROR_ACCESS_DENIED, 5, which tells it from a file another process holds; ignored elsewhere.
+    locked = PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(repo / "fifo.v"), 5)
+
+    with patch("aristotlelib.ci.runner.build_tarball", side_effect=locked):
+        (run, _) = await _follow(action, ["--directory", str(repo), "--no-junit"], prompt=started)
+
+    assert run.code == EXIT_USAGE_ERROR
+    run.wait.assert_not_awaited()
+    assert caplog.messages[-1] == f"Could not archive {repo / 'fifo.v'}: {os.strerror(errno.EACCES)}."
 
 
 def _ignoring(repo: Path, rule: str, source: str, filelist: bool = True) -> None:
@@ -5528,18 +5638,6 @@ def test_allow_untracked_without_a_root_filelist_says_it_changes_nothing(action:
     ) in caplog.messages
 
 
-async def test_a_block_from_outside_the_folder_counts_its_language(action: CIAction, repo: Path, tmp_path: Path):
-    """Read from where it is, as its place in the upload, under _ext, isn't in the checkout."""
-    (tmp_path / "shared").mkdir()
-    (tmp_path / "shared" / "top.v").write_text("module top;\nendmodule\n")
-    git(repo, "rm", "-q", "fifo.v")
-    _commit(repo, "aristotle.f", "../shared/top.v\n")
-
-    run = await _run(action, ["--directory", str(repo), "--no-junit", "--allow-untracked", "shared"], [])
-
-    run.language_access.assert_awaited_once_with(["Verilog"])
-
-
 async def test_project_reports_a_run_of_files_allow_untracked_let_through(
     action: CIAction, repo: Path, tmp_path: Path, caplog
 ):
@@ -5877,3 +5975,392 @@ def test_a_black_box_leaves_out_a_file_allow_untracked_would_let_through(
     assert not any(name.endswith("sram_1p.v") for name in names)
     assert scope_result.allowed == {"gen/regs.v", "_ext/shared/defs.vh"}
     assert not any("sram_1p.v" in m for m in caplog.messages if "--allow-untracked lets through" in m)
+
+
+LEAN_STATEMENT = "@[expose] public def fifo_no_overflow : Prop :=\n  ∀ T : Execution, NoOverflow T"
+LEAN_PROPERTY_FILE = (
+    f"module\n\npublic import AristotleHWOut.Public.Fifo\npublic import Spec.Setup\n\n{LEAN_STATEMENT}\n"
+)
+LEAN_MANIFEST = """\
+[requested_properties.fifo_no_overflow]
+kind = "lean"
+file = "Spec/Property.lean"
+identifier = "Fifo.fifo_no_overflow"
+"""
+
+
+@pytest.fixture
+def lean_repo(repo: Path) -> Path:
+    """``repo`` checking one lean property, whose file and the spec file it imports are committed."""
+    (repo / "Spec").mkdir()
+    (repo / "Spec" / "Property.lean").write_text(LEAN_PROPERTY_FILE, encoding="utf-8")
+    (repo / "Spec" / "Setup.lean").write_text("module\n\npublic import Mathlib\n")
+    (repo / manifest.MANIFEST_NAME).write_text(LEAN_MANIFEST)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "lean")
+    return repo
+
+
+def _stated(lean_code: str = LEAN_STATEMENT, **update) -> Declaration:
+    """What a run registered under the lean property's id: its statement as committed, unless ``lean_code`` says
+    otherwise."""
+    return make_declaration("Fifo.fifo_no_overflow", lean_code=lean_code).model_copy(
+        update={"declaration_id": "fifo_no_overflow", **update}
+    )
+
+
+async def test_a_lean_run_asks_the_run_to_leave_the_statements_files_and_their_imports_as_committed(
+    action: CIAction, lean_repo: Path
+):
+    run = await _run(action, ["--directory", str(lean_repo), "--no-junit"], declarations=[_stated()])
+
+    assert run.code == EXIT_SUCCESS
+    assert run.submit.await_args.kwargs["read_only_files"] == ["Spec/Property.lean", "Spec/Setup.lean"]
+
+
+async def test_a_run_without_a_lean_property_has_no_read_only_files(action: CIAction, repo: Path):
+    run = await _run(action, ["--directory", str(repo), "--no-junit"], declarations=[_declaration(i) for i in IDS])
+
+    assert run.code == EXIT_SUCCESS
+    assert run.submit.await_args.kwargs["read_only_files"] == []
+
+
+async def test_a_dry_run_names_the_files_the_run_would_be_asked_to_leave_as_committed(
+    action: CIAction, lean_repo: Path, caplog
+):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(lean_repo), "--dry-run"])
+
+    assert run.code == EXIT_SUCCESS
+    assert (
+        "Dry run: would ask the run to leave the Lean statements' files as committed: Spec/Property.lean, "
+        "Spec/Setup.lean" in caplog.messages
+    )
+    run.submit.assert_not_awaited()
+
+
+async def test_a_lean_propertys_file_git_does_not_track_stops_ci_before_anything_goes_up(
+    action: CIAction, lean_repo: Path, caplog
+):
+    git(lean_repo, "rm", "-q", "--cached", "Spec/Property.lean")
+    git(lean_repo, "commit", "-qm", "untrack")
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        run = await _run(action, ["--directory", str(lean_repo), "--dry-run"])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert caplog.messages == [
+        "Each lean property's file, and the files of its folder it imports, must go up as committed, and this one "
+        "can't:\n"
+        "  Spec/Property.lean, which requested_properties.fifo_no_overflow names, isn't tracked by git, so it doesn't "
+        "go up. Add it with `git add`, and if an ignore rule matches it, let it through the rule first."
+    ]
+    run.submit.assert_not_awaited()
+
+
+async def test_a_lean_propertys_file_an_ignore_rule_holds_back_stops_ci_naming_the_rule(
+    action: CIAction, lean_repo: Path, caplog
+):
+    _commit(lean_repo, ".gitignore", "*.lean\n")
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        run = await _run(action, ["--directory", str(lean_repo), "--no-junit"])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert "Spec/Property.lean, which requested_properties.fifo_no_overflow names, is tracked, but an ignore rule " in (
+        caplog.text
+    )
+    assert "(.gitignore:1: *.lean) holds it back from the upload." in caplog.text
+    run.submit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("follow", [False, True], ids=["run", "project"])
+async def test_a_lean_propertys_file_another_program_holds_open_exits_3_saying_to_try_again(
+    action: CIAction, lean_repo: Path, caplog, follow: bool
+):
+    """As the upload's archive would say it: on Windows such a file gives the error one the job may not read gives."""
+    held = PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(lean_repo / "Spec" / "Property.lean"))
+    held.winerror = 32  # ERROR_SHARING_VIOLATION; only Windows gives an OSError a winerror.
+    argv = ["--directory", str(lean_repo), "--no-junit"]
+
+    with (
+        patch("aristotlelib.ci.statements.committed", side_effect=held),
+        caplog.at_level(logging.ERROR, logger="aristotle"),
+    ):
+        run = (await _follow(action, argv))[0] if follow else await _run(action, argv)
+
+    assert run.code == EXIT_INFRASTRUCTURE_ERROR
+    assert caplog.messages == [
+        f"Could not archive {lean_repo / 'Spec' / 'Property.lean'}: {os.strerror(errno.EACCES)}. If another program "
+        "has the file open, try again once it closes it."
+    ]
+    run.submit.assert_not_awaited()
+
+
+async def test_a_lean_property_proved_with_another_statement_fails_the_build_saying_so(
+    action: CIAction, lean_repo: Path, tmp_path: Path, caplog
+):
+    restated = _stated(lean_code="@[expose] public def fifo_no_overflow : Prop := True")
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(lean_repo)], declarations=[restated])
+
+    assert run.code == EXIT_VERIFICATION_FAILED
+    assert (
+        "The run didn't keep to the committed statement of fifo_no_overflow, as its reason above says, so it fails: a "
+        "lean property passes only on the statement its file holds, unchanged. The run's summary may say why. Run the "
+        "step again, and if it happens again, state the property in plain language instead." in caplog.messages
+    )
+    failure = _testcases(tmp_path / DEFAULT_JUNIT_PATH)["fifo_no_overflow"].find("failure")
+    assert failure is not None and failure.get("type") == "not the committed statement"
+
+
+async def test_a_lean_property_whose_statement_no_longer_builds_fails_the_build_saying_what_to_do(
+    action: CIAction, lean_repo: Path, caplog
+):
+    unbuilt = _stated(status=DeclarationStatus.IN_PROGRESS, description="Doesn't build: unknown field `full`.")
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(lean_repo), "--no-junit"], declarations=[unbuilt])
+
+    assert run.code == EXIT_VERIFICATION_FAILED
+    assert (
+        "Aristotle reports that the committed statement of fifo_no_overflow no longer builds against the code, so it "
+        "fails. Make the code fit it again, or replace the property: in plain language, or with a statement a new run "
+        "publishes for the code as it is now, which `aristotle ci setup` saves." in caplog.messages
+    )
+
+
+def test_the_lean_properties_whose_statements_fail_are_named_up_to_a_hundred_then_counted():
+    unbuilt = statements.Failure(statements.STATEMENT_DOES_NOT_BUILD, "It doesn't build.")
+    run_results = results.RunResults(
+        [results.PropertyResult(f"p{i:03}", None, statement_failure=unbuilt) for i in range(150)], duration_seconds=1.0
+    )
+
+    [error] = _statement_failure_errors(run_results)
+
+    named = ", ".join(f"p{i:03}" for i in range(100))
+    assert error.startswith(f"Aristotle reports that the committed statements of {named}, and 50 more no longer build ")
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(422, runner.READ_ONLY_REFUSAL_CODE), (409, runner.READ_ONLY_REFUSAL_CODE)],
+    ids=["refused", "refused-with-another-status"],
+)
+async def test_aristotle_refusing_a_lean_propertys_file_exits_2_with_its_reason(
+    action: CIAction, lean_repo: Path, caplog, status: int, code: str
+):
+    refusal = AristotleAPIError("Aristotle didn't publish Spec/Property.lean.", status_code=status, error_code=code)
+    args = action.parser.parse_args(["--directory", str(lean_repo), "--no-junit"])
+
+    with (
+        patch("aristotlelib.cli.command.ci.runner.submit", AsyncMock(side_effect=refusal)),
+        caplog.at_level(logging.ERROR, logger="aristotle"),
+    ):
+        assert action.preflight(args) is None
+        code = await action.run_action(args)
+
+    assert code == EXIT_USAGE_ERROR
+    assert caplog.messages == [
+        "Aristotle refused the run: Aristotle didn't publish Spec/Property.lean. A lean property's statement goes up "
+        "in the file Aristotle published it in, committed unchanged: restore the Lean statements' files, or save them "
+        "again with "
+        "`aristotle ci setup --from <project>`."
+    ]
+
+
+async def test_a_used_up_budget_of_read_only_files_exits_6_saying_to_wait_or_list_fewer(
+    action: CIAction, lean_repo: Path, caplog
+):
+    used_up = (
+        "This request lists 3 read-only .lean files, and this account's hourly budget of 100 read-only .lean files to "
+        "check has 1 left, so Aristotle doesn't check them. The hour ends in 37 minutes."
+    )
+    refusal = ReadOnlyFileBudgetError(used_up, retry_after=2220)
+    args = action.parser.parse_args(["--directory", str(lean_repo), "--no-junit"])
+
+    with (
+        patch("aristotlelib.cli.command.ci.runner.submit", AsyncMock(side_effect=refusal)),
+        caplog.at_level(logging.ERROR, logger="aristotle"),
+    ):
+        assert action.preflight(args) is None
+        code = await action.run_action(args)
+
+    assert code == EXIT_RATE_LIMITED
+    assert caplog.messages == [
+        f"Aristotle refused the run: {used_up} Run the step again once the hour is out, or with fewer files listed: "
+        "the run lists each lean property's file, and the files of its folder it imports, as read-only."
+    ]
+
+
+async def test_a_run_listing_more_files_than_the_hourly_budget_exits_2_with_aristotles_message(
+    action: CIAction, lean_repo: Path, caplog
+):
+    too_many = (
+        "This request lists 101 read-only .lean files, more than the 100 an account can have checked in an hour, so "
+        "Aristotle doesn't check them. List fewer."
+    )
+    args = action.parser.parse_args(["--directory", str(lean_repo), "--no-junit"])
+
+    with (
+        patch(
+            "aristotlelib.cli.command.ci.runner.submit", AsyncMock(side_effect=ReadOnlyFileBudgetError(too_many, None))
+        ),
+        caplog.at_level(logging.ERROR, logger="aristotle"),
+    ):
+        assert action.preflight(args) is None
+        code = await action.run_action(args)
+
+    assert code == EXIT_USAGE_ERROR
+    assert caplog.messages == [
+        f"Aristotle refused the run: {too_many} The run lists each lean property's file, and the files of its folder "
+        "it imports, as read-only."
+    ]
+
+
+async def test_another_refusal_of_a_lean_run_is_raised_as_it_was(action: CIAction, lean_repo: Path):
+    refusal = AristotleAPIError("Something else.", status_code=409, error_code="other")
+    args = action.parser.parse_args(["--directory", str(lean_repo), "--no-junit"])
+
+    with patch("aristotlelib.cli.command.ci.runner.submit", AsyncMock(side_effect=refusal)):
+        assert action.preflight(args) is None
+        with pytest.raises(AristotleAPIError, match="Something else."):
+            await action.run_action(args)
+
+
+async def test_project_checks_a_lean_propertys_statement_against_the_checkout(action: CIAction, lean_repo: Path):
+    restated = _stated(lean_code="@[expose] public def fifo_no_overflow : Prop := True")
+
+    (run, _) = await _follow(action, ["--directory", str(lean_repo), "--no-junit"], declarations=[restated])
+
+    assert run.code == EXIT_VERIFICATION_FAILED
+    run.submit.assert_not_awaited()
+
+
+async def test_a_lean_property_whose_file_the_run_published_changed_fails_the_build(
+    action: CIAction, lean_repo: Path, caplog
+):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(
+            action,
+            ["--directory", str(lean_repo), "--no-junit"],
+            declarations=[_stated()],
+            changed_files=["Spec/Setup.lean"],
+        )
+
+    assert run.code == EXIT_VERIFICATION_FAILED
+    assert (
+        "      The run changed Spec/Setup.lean, which its statement relies on, from the committed version."
+        in caplog.text
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "verdict", "compared"),
+    [
+        (TaskStatus.COMPLETE, DeclarationStatus.PROVED, True),
+        (TaskStatus.COMPLETE_WITH_ERRORS, DeclarationStatus.PROVED, True),
+        (TaskStatus.FAILED, DeclarationStatus.PROVED, False),
+        (TaskStatus.CANCELED, DeclarationStatus.PROVED, False),
+        (TaskStatus.FAILED, DeclarationStatus.REFUTED, True),
+        (TaskStatus.CANCELED, DeclarationStatus.REFUTED, True),
+        (TaskStatus.OUT_OF_BUDGET, DeclarationStatus.REFUTED, False),
+        (None, DeclarationStatus.PROVED, False),
+    ],
+)
+async def test_the_read_only_files_are_compared_only_after_a_run_whose_lean_verdicts_are_judged(
+    action: CIAction, lean_repo: Path, status: TaskStatus | None, verdict: DeclarationStatus, compared: bool
+):
+    evidence = DeclarationEvidence.COUNTEREXAMPLE if verdict == DeclarationStatus.REFUTED else None
+    run = await _run(
+        action,
+        ["--directory", str(lean_repo), "--no-junit"],
+        declarations=[_stated(status=verdict, evidence=evidence)],
+        final_status=status,
+    )
+
+    assert run.changed_files.await_count == compared
+    if compared:
+        assert run.changed_files.await_args.args[1] == {
+            "Spec/Property.lean": LEAN_PROPERTY_FILE,
+            "Spec/Setup.lean": "module\n\npublic import Mathlib\n",
+        }
+
+
+async def test_a_run_without_a_lean_property_compares_no_file(action: CIAction, repo: Path):
+    run = await _run(action, ["--directory", str(repo), "--no-junit"], declarations=[_declaration(i) for i in IDS])
+
+    run.changed_files.assert_not_awaited()
+
+
+async def test_a_lean_run_whose_files_cannot_be_compared_exits_3(action: CIAction, lean_repo: Path, caplog):
+    unreachable = AristotleAPIError("Aristotle is unavailable.", status_code=503)
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        run = await _run(
+            action, ["--directory", str(lean_repo), "--no-junit"], declarations=[_stated()], changed_files=unreachable
+        )
+
+    assert run.code == EXIT_INFRASTRUCTURE_ERROR
+    assert caplog.messages == ["The run finished, but its results could not be fetched: Aristotle is unavailable."]
+
+
+async def test_a_lean_property_the_server_finds_does_not_build_fails_the_build_with_lean_s_error(
+    action: CIAction, lean_repo: Path, caplog
+):
+    unbuilt = _stated(
+        status=DeclarationStatus.FAILED,
+        failure_reason=DeclarationFailureReason.STATEMENT_CHECK_FAILED,
+        failure_message="unknown identifier 'count'",
+    )
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(lean_repo), "--no-junit"], declarations=[unbuilt])
+
+    assert run.code == EXIT_VERIFICATION_FAILED
+    assert "  FAIL  [statement doesn't build] fifo_no_overflow" in caplog.text
+    assert "no longer builds against the code: unknown identifier 'count'" in " ".join(caplog.text.split())
+
+
+@pytest.mark.parametrize("generated", ["AristotleHWOut/Public/fifo.lean", "VeriLeanOut/Public/fifo.lean", "Mir.lean"])
+async def test_a_lean_property_in_a_generated_interface_is_refused_before_anything_goes_up(
+    action: CIAction, lean_repo: Path, caplog, generated: str
+):
+    (lean_repo / manifest.MANIFEST_NAME).write_text(LEAN_MANIFEST.replace("Spec/Property.lean", generated))
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        run = await _run(action, ["--directory", str(lean_repo), "--no-junit"])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert "requested_properties.fifo_no_overflow.file: names a file Aristotle generates from the code" in caplog.text
+    run.submit.assert_not_awaited()
+
+
+async def test_a_lean_run_whose_files_cannot_be_saved_to_compare_exits_3(action: CIAction, lean_repo: Path, caplog):
+    unwritable = PermissionError(13, "Permission denied")
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        run = await _run(
+            action, ["--directory", str(lean_repo), "--no-junit"], declarations=[_stated()], changed_files=unwritable
+        )
+
+    assert run.code == EXIT_INFRASTRUCTURE_ERROR
+    assert caplog.messages == ["The run finished, but its results could not be fetched: Permission denied"]
+
+
+async def test_a_spec_file_a_lean_statement_imports_that_git_does_not_track_stops_ci_before_anything_goes_up(
+    action: CIAction, lean_repo: Path, caplog
+):
+    git(lean_repo, "rm", "-q", "--cached", "Spec/Setup.lean")
+    git(lean_repo, "commit", "-qm", "untrack the spec file")
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        run = await _run(action, ["--directory", str(lean_repo), "--no-junit"])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert caplog.messages[-1].endswith(
+        "  Spec/Setup.lean, which Spec/Property.lean imports, isn't tracked by git, so it doesn't go up. Add it with "
+        "`git add`, and if an ignore rule matches it, let it through the rule first."
+    )
+    run.submit.assert_not_awaited()

@@ -445,6 +445,156 @@ def test_a_file_in_a_folder_it_cant_enter_cant_be_read_rather_than_missing(tmp_p
         (tmp_path / "locked").chmod(0o700)
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [("-I locked/inc", "locked/inc"), ("+incdir+locked/inc", "locked/inc"), ("+incdir+locked/i*", "locked")],
+)
+def test_an_include_folder_in_a_folder_it_cant_enter_cant_be_read_rather_than_missing(
+    tmp_path: Path, line: str, named: str
+):
+    """Unlike a missing one, it can hold headers the design needs, which wouldn't go up."""
+    (tmp_path / "locked" / "inc").mkdir(parents=True)
+    f = _write(tmp_path / "list.f", f"{line}\n")
+    (tmp_path / "locked").chmod(0o600)
+    try:
+        with pytest.raises(FilelistError, match=rf"list.f:1: can't read .*/{named}: Permission denied$"):
+            filelist.read(f, environ={})
+    finally:
+        (tmp_path / "locked").chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+@pytest.mark.parametrize(
+    ("line", "mode"),
+    [
+        ("locked/*.v", 0o600),
+        ("locked/a?v", 0o600),
+        ("*/a.v", 0o600),
+        (".../a.v", 0o600),
+        (".../b.v", 0o600),
+        ("locked/*.v", 0o000),
+        (".../a.v", 0o000),
+        ("rtl/*.v", 0o600),
+        ("lib/*/b.v", 0o600),
+    ],
+    ids=[
+        "*",
+        "?",
+        "a folder pattern",
+        "...",
+        "... for a file that isn't there",
+        "* unlisted",
+        "... unlisted",
+        "* through a link",
+        "a folder pattern through a link",
+    ],
+)
+def test_a_pattern_that_matches_nothing_where_it_cant_look_names_the_folder(tmp_path: Path, line: str, mode: int):
+    """Rather than match no file, which may be there, or blame a file it found in that folder or a link to it."""
+    _write(tmp_path / "locked" / "a.v", "")
+    (tmp_path / "locked" / "sub").mkdir()
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl" / "a.v").symlink_to("../locked/a.v")
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "sub").symlink_to("../locked/sub")
+    f = _write(tmp_path / "list.f", f"{line}\n")
+    (tmp_path / "locked").chmod(mode)
+    try:
+        with pytest.raises(FilelistError, match=r"list.f:1: can't read .*/locked: Permission denied$"):
+            filelist.read(f, environ={})
+    finally:
+        (tmp_path / "locked").chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+@pytest.mark.parametrize("line", ["*/x.v", ".../x.v"])
+def test_a_pattern_names_the_first_folder_it_cant_search_in_name_order(tmp_path: Path, line: str):
+    """Whatever order the disk lists them in, or the search reaches them."""
+    for name in ["b_locked", "a_locked"]:
+        _write(tmp_path / name / "x.v", "")
+        (tmp_path / name).chmod(0o600)
+    f = _write(tmp_path / "list.f", f"{line}\n")
+    try:
+        with pytest.raises(FilelistError, match=r"list.f:1: can't read .*/a_locked: Permission denied$"):
+            filelist.read(f, environ={})
+    finally:
+        for name in ["b_locked", "a_locked"]:
+            (tmp_path / name).chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+def test_a_pattern_that_matches_no_name_in_a_folder_it_can_list_still_matches_nothing(tmp_path: Path):
+    """Listing it showed every name, though looking one up in it would be refused."""
+    (tmp_path / "locked" / "inc").mkdir(parents=True)
+    f = _write(tmp_path / "list.f", "+incdir+locked/x*\n")
+    g = _write(tmp_path / "sources.f", "locked/x*.v\n")
+    (tmp_path / "locked").chmod(0o600)
+    try:
+        result = filelist.read(f, environ={})
+        with pytest.raises(FilelistError) as caught:
+            filelist.read(g, environ={})
+    finally:
+        (tmp_path / "locked").chmod(0o700)
+
+    assert [(i.text, i.reason) for i in result.ignored] == [("+incdir+locked/x*", "no such folder")]
+    assert str(caught.value) == f"{g}:1: locked/x*.v matches no file"
+
+
+@pytest.mark.parametrize(
+    ("line", "named"),
+    [
+        ('"a\0b.v"', "file"),
+        ('-v "a\0b.v"', "file"),
+        ('-y "lib\0"', "folder"),
+        ('-I "inc\0"', "folder"),
+        ('-f "x\0.f"', "filelist"),
+    ],
+    ids=["a source", "-v", "-y", "-I", "-f"],
+)
+def test_a_path_with_a_nul_character_stops(tmp_path: Path, line: str, named: str):
+    """No path holds one: looking one up raises ValueError."""
+    f = _write(tmp_path / "list.f", f"{line}\n")
+    with pytest.raises(FilelistError) as caught:
+        filelist.read(f, environ={})
+    assert str(caught.value) == f"{f}:1: the {named} named holds a NUL character, which no path can"
+
+
+def _readable_link(path: str) -> bool:
+    try:
+        os.readlink(path)
+    except OSError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(
+    not os.path.isdir("/proc/1") or _readable_link("/proc/1/cwd"), reason="a /proc link this user can't read"
+)
+def test_a_path_through_a_link_it_cant_read_cant_be_read(tmp_path: Path):
+    """Python 3.10 to 3.12's os.path.realpath() raises on such a link."""
+    f = _write(tmp_path / "list.f", "/proc/1/cwd/top.v\n")
+    with pytest.raises(FilelistError) as caught:
+        filelist.read(f, environ={})
+    assert str(caught.value) == f"{f}:1: can't read /proc/1/cwd/top.v: Permission denied"
+
+
+@pytest.mark.skipif(
+    not os.path.isdir("/proc/1") or _readable_link("/proc/1/cwd"), reason="a /proc link this user can't read"
+)
+@pytest.mark.parametrize("line", [".../top.v", "*/top.v"], ids=["...", "a folder pattern"])
+def test_a_pattern_that_meets_a_link_it_cant_read_cant_be_read(tmp_path: Path, line: str):
+    """It names the link, or from Python 3.13, which resolves it that far, /proc/1/cwd."""
+    (tmp_path / "elsewhere").symlink_to("/proc/1/cwd")
+    f = _write(tmp_path / "list.f", f"{line}\n")
+    with pytest.raises(FilelistError) as caught:
+        filelist.read(f, environ={})
+    assert str(caught.value) in {
+        f"{f}:1: can't read {tmp_path / 'elsewhere'}: Permission denied",
+        f"{f}:1: can't read /proc/1/cwd: Permission denied",
+    }
+
+
 @pytest.mark.parametrize(
     ("state", "from_file", "from_command_line"),
     [

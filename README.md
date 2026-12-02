@@ -1,8 +1,11 @@
 # Aristotle
 
 Aristotle formally verifies your code. Point it at a project, state the property that must hold, and it returns a proof
-or a counterexample. It verifies Verilog, C, and Rust. Send your code as it is: Aristotle writes the Lean itself. It
-doesn't verify pure mathematics or Lean: a project with only Lean files runs and verifies nothing.
+or a counterexample. Send your code as it is: Aristotle writes the Lean itself, and says what it can't verify. It
+doesn't verify pure mathematics or Lean you write: a project with only Lean files runs and verifies nothing. The one
+exception is a Lean statement Aristotle wrote, which [`aristotle ci`](#run-it-in-ci) checks on every change once you
+commit it unchanged. Aristotle's documentation lists
+[the languages it verifies](https://aristotle.harmonic.fun/docs/faq#which-languages-can-aristotle-verify).
 
 This package is the `aristotle` command-line tool and the Python library for the Aristotle API. To sign up and read
 the full documentation, go to [aristotle.harmonic.fun](https://aristotle.harmonic.fun).
@@ -108,7 +111,7 @@ Wherever a command takes a project, you can give its id, the first 8 or more cha
 | `aristotle cancel <project>` | Cancels the run in progress. |
 | `aristotle rename <project> "<name>"` | Renames a project. |
 | `aristotle delete <project>` | Deletes a project for good, after asking. Its runs and results go with it, and its shared link stops working. |
-| `aristotle archive <project>` | Archives a project: `aristotle list` leaves it out, and `aristotle list --archived` lists it. Until it's unarchived, commands other than `unarchive` take it only by its full id. |
+| `aristotle archive <project>` | Archives a project: `aristotle list` leaves it out, and `aristotle list --archived` lists it. Until it's unarchived, commands other than `unarchive` take it only by its full id, which `aristotle list --archived` shows. Given a name or id prefix no other project has, they say how to bring it back. |
 | `aristotle unarchive <project>` | Brings an archived project back. |
 
 During a run, Aristotle may ask how you want your code verified, such as which reset polarity or input ranges to
@@ -263,9 +266,10 @@ shape and field, each exit code in full, and a script that answers questions.
 
 `aristotle ci` checks the properties listed in `aristotle.toml`, and reports each one the way your CI already reports
 tests: as a JUnit report, and on GitHub as annotations and a job summary. It detects GitHub Actions, GitLab CI,
-Jenkins, Buildkite, CircleCI, and Azure Pipelines on its own. It verifies Verilog, C, and Rust sources.
+Jenkins, Buildkite, CircleCI, and Azure Pipelines on its own.
 
-Each property has an id, and is either stated in plain language or names an assertion or a C function in your code:
+Each property has an id, and is stated in plain language, names an assertion or a C function in your code, or names a
+Lean statement Aristotle wrote:
 
 ```toml
 [requested_properties.fifo_no_overflow]
@@ -275,16 +279,28 @@ property = "The FIFO never accepts a write while it is full."
 [requested_properties.arbiter_one_grant]
 kind = "sva"
 identifier = "arbiter.a_one_grant"
+
+[requested_properties.fifo_no_underflow]
+kind = "lean"
+file = "Spec/Property.lean"
+identifier = "Fifo.fifo_no_underflow"
 ```
 
-`aristotle ci setup` has Aristotle propose a manifest for you to review and commit. Then add a step to your pipeline,
-as in this GitHub Actions workflow:
+`aristotle ci setup` has Aristotle propose a manifest for you to review and commit;
+`aristotle ci setup --from <project>` writes one from a finished project instead. Either way, for each statement the
+run published, it writes a `lean` property and saves the file that holds the statement, which you commit with the
+manifest. Every run is then asked to prove exactly that statement, and the property fails when the run registers or
+publishes a different one, or reports that the statement no longer builds against the code. Commit those files
+unchanged: Aristotle doesn't verify Lean you write, and an edited statement counts as yours.
+
+Then add a step to your pipeline, as in this GitHub Actions workflow:
 
 ```yaml
 on:
   pull_request:
     paths:              # every run proves every property, so run only when they could change
       - "rtl/**"
+      - "Spec/**"
       - "aristotle.toml"
 
 concurrency:            # a new push cancels the job, and its run, for the commit before it

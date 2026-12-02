@@ -5,14 +5,16 @@ import inspect
 import signal
 from collections.abc import Callable, Generator
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 
-from aristotlelib import api_request
-from aristotlelib.cli import login_flow
+from aristotlelib import api_request, progress_utils
+from aristotlelib.cli import api_action, login_flow
 from aristotlelib.project import Project, ProjectStatus
+from tests.ci.conftest import git
 
 real_resolve = Project._resolve
 
@@ -72,6 +74,42 @@ def resolve_project():
 def project_lookup(resolve_project):
     """Let Project.resolve_id look projects up for real, through the mocked request client."""
     resolve_project.side_effect = real_resolve
+
+
+@pytest.fixture(autouse=True)
+def stderr_off_a_terminal() -> Generator[Mock, None, None]:
+    """Keep stderr off a terminal, as pytest's capture does, even under -s at one: a wait's end then suggests CI only in
+    a test that asks with `watched`."""
+    with patch.object(api_action, "_stderr_is_terminal", return_value=False) as stderr:
+        yield stderr
+
+
+@pytest.fixture
+def watched() -> Generator[tuple[Mock, Mock], None, None]:
+    """Run as if someone watched the command at a terminal: stdout and stderr both terminals, until a test makes one
+    of the checks it yields, stdout's then stderr's, return False. Patched rather than monkeypatched, so it is undone
+    before, not after, a module fixture's own patch of the same check."""
+    with (
+        patch.object(progress_utils, "stdout_is_terminal", return_value=True) as stdout,
+        patch.object(api_action, "_stderr_is_terminal", return_value=True) as stderr,
+    ):
+        yield stdout, stderr
+
+
+@pytest.fixture
+def checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A git repository holding an empty folder rtl, made the working directory."""
+    git(tmp_path, "init", "-q")
+    (tmp_path / "rtl").mkdir()
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def ci_setup_line(project_id: str, directory: str | None = None) -> str:
+    """What a wait says, at its end, to write a manifest from the project for the folder ``directory`` names, else for
+    the working directory."""
+    command = f"aristotle ci setup --from {project_id}" + ("" if directory is None else f" --directory={directory}")
+    return f"Keep these properties checked on every pull request with:\n  {command}"
 
 
 class MockableProject(Project):

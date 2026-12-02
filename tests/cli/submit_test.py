@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
@@ -34,10 +35,12 @@ from aristotlelib.declaration import (
 )
 from aristotlelib.local_file_utils import LeanProjectError
 from aristotlelib.project import LEAN_FILES_WARNING, AgentQuestionsSetting, Project, ProjectStatus
+from aristotlelib.project import _write_whole as write_whole
 from aristotlelib.question import Question
 from aristotlelib.shell import shell_hint
 from aristotlelib.verilog import filelist
 from tests.ci.conftest import git
+from tests.cli.conftest import ci_setup_line
 from tests.conftest import (
     BILLING_PAGE,
     BILLING_UNAVAILABLE,
@@ -50,6 +53,7 @@ from tests.conftest import (
     UNREACHABLE_HOST,
     WILDCARD_FOLDERS,
     Terminal,
+    cancel_from_the_loop,
     fast_api_clock,
     logged_to,
     screen_of,
@@ -1727,6 +1731,65 @@ async def test_submit_wait_counts_the_properties_before_saying_where_it_saved_th
         ]
 
 
+async def _complete_wait(argv: list[str], properties) -> int:
+    """Run ``submit "Test prompt" --wait`` plus ``argv``, its run completing with one property proved."""
+    action = SubmitAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    properties.return_value = [_property("Spec.Holds", DeclarationStatus.PROVED)]
+
+    with (
+        patch("aristotlelib.cli.command.submit.Project.create", return_value=_project("Test prompt")),
+        patch("aristotlelib.cli.command.submit.Project.create_from_directory", return_value=_project("Test prompt")),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([_real_task(TaskStatus.COMPLETE)], None))),
+        patch.object(Project, "refresh", AsyncMock()),
+        patch.object(AgentTask, "wait_for_completion", AsyncMock(return_value=[])),
+    ):
+        return await action.run_action(action.parser.parse_args(["Test prompt", "--wait", *argv]))
+
+
+@pytest.mark.parametrize(
+    ("argv", "directory"),
+    [(["--project-dir", "."], None), (["--project-dir", "rtl"], "rtl"), (["--top", "core", "-F", "ip/ip.f"], None)],
+    ids=["the current folder", "another folder", "a block, read from the current folder"],
+)
+async def test_at_a_terminal_a_complete_submit_wait_ends_with_the_ci_setup_hint_for_its_folder(
+    checkout, watched, properties, caplog, argv, directory
+):
+    caplog.set_level(logging.INFO)
+    _ip(checkout)
+
+    assert await _complete_wait(argv, properties) == 0
+
+    assert caplog.messages[-3:] == [
+        WEB_LINK,
+        f"See each property with:\n  aristotle properties {PROJECT_ID}",
+        ci_setup_line(PROJECT_ID, directory),
+    ]
+
+
+async def test_a_prompt_only_submit_wait_suggests_no_ci_setup_as_no_folder_went_up(
+    checkout, watched, properties, caplog
+):
+    caplog.set_level(logging.INFO)
+
+    assert await _complete_wait([], properties) == 0
+
+    assert caplog.messages[-3:] == [
+        WEB_LINK,
+        f"See each property with:\n  aristotle properties {PROJECT_ID}",
+        PROMPT_ONLY_REMINDER,
+    ]
+
+
+async def test_a_complete_submit_wait_json_suggests_no_ci_setup(checkout, watched, properties, caplog, capsys):
+    caplog.set_level(logging.INFO)
+
+    assert await _complete_wait(["--json", "--project-dir", "."], properties) == 0
+
+    assert json.loads(capsys.readouterr().out)["property_counts"]["proved"] == 1
+    assert caplog.messages == [f"Project created: {PROJECT_ID}", WEB_LINK]
+
+
 async def test_submit_wait_without_json_keeps_the_interactive_display():
     parser = argparse.ArgumentParser()
     action = SubmitAction(parser.add_subparsers())
@@ -2348,6 +2411,109 @@ def test_a_submit_wait_interrupted_in_its_download_exits_130_and_says_how_to_sav
     assert requests[-1].url.path.endswith("/result")
     assert caplog.messages[-2:] == [f"{NOT_SAVED}\n{shell_hint('Get them with', _download())}", PROMPT_ONLY_REMINDER]
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("flags", [["--wait"], ["--wait", "--json"], ["--non-interactive"]], ids=" ".join)
+@pytest.mark.parametrize("destination", [SPACED, None], ids=["destination", "no destination"])
+async def test_a_submit_wait_interrupted_once_it_has_seen_the_run_end_says_the_files_were_not_saved(
+    destination, flags, caplog
+):
+    """Ctrl-C lands in the wait's last refresh, after an earlier one saw the run end."""
+    caplog.set_level(logging.INFO)
+    action = SubmitAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    task = _real_task(TaskStatus.IN_PROGRESS)
+    waiter = asyncio.current_task()
+    assert waiter is not None
+
+    async def interrupted_once_ended(**_: object) -> list:
+        task.status = TaskStatus.COMPLETE
+        cancel_from_the_loop(waiter)
+        await asyncio.Event().wait()
+        return []
+
+    with (
+        patch("aristotlelib.cli.command.submit.Project.create", return_value=_project("Test prompt")),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([task], None))),
+        patch.object(Project, "get_files", AsyncMock()) as get_files,
+        patch.object(AgentTask, "wait_for_completion", AsyncMock(side_effect=interrupted_once_ended)),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        argv = ["Test prompt", *flags, *([] if destination is None else ["--destination", destination])]
+        await action.run_action(action.parser.parse_args(argv))
+
+    get_files.assert_not_awaited()
+    hint = f"{NOT_SAVED}\n{shell_hint('Get them with', _download(destination))}"
+    # The reminder that only the prompt went up ends a wait without --json, however it ends.
+    reminder = [PROMPT_ONLY_REMINDER] if flags == ["--wait"] else []
+    assert caplog.messages[-1 - len(reminder) :] == [hint, *reminder]
+    assert caplog.records[-1 - len(reminder)].levelno == logging.WARNING
+
+
+@pytest.mark.parametrize("flags", [["--wait"], ["--wait", "--json"], ["--non-interactive"]], ids=" ".join)
+async def test_a_submit_wait_interrupted_with_a_status_this_version_doesnt_know_says_nothing_of_files(flags, caplog):
+    """The wait says such a task is still running, as it isn't known to have ended."""
+    caplog.set_level(logging.INFO)
+    action = SubmitAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    task = _real_task(TaskStatus.IN_PROGRESS)
+    waiter = asyncio.current_task()
+    assert waiter is not None
+
+    async def interrupted_unknown(**_: object) -> list:
+        task.status = TaskStatus.UNKNOWN
+        cancel_from_the_loop(waiter)
+        await asyncio.Event().wait()
+        return []
+
+    with (
+        patch("aristotlelib.cli.command.submit.Project.create", return_value=_project("Test prompt")),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([task], None))),
+        patch.object(AgentTask, "wait_for_completion", AsyncMock(side_effect=interrupted_unknown)),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await action.run_action(action.parser.parse_args(["Test prompt", *flags, "--destination", SPACED]))
+
+    assert [m for m in caplog.messages if m.startswith(NOT_SAVED)] == []
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("flags", [["--wait"], ["--wait", "--json"]], ids=" ".join)
+def test_an_interrupt_just_after_submit_wait_saves_the_files_says_they_were_saved(
+    flags, signum, interrupt_handlers, api_server, tmp_path, monkeypatch, capsys, caplog
+):
+    """SIGTERM, or Ctrl-C on Python 3.10, would raise it wherever the main thread is: here before the save is noted."""
+    caplog.set_level(logging.INFO)
+    monkeypatch.chdir(tmp_path)
+    project = _project("Prove it")
+    project.has_files = True
+    task = _real_task(TaskStatus.COMPLETE).model_dump(mode="json")
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/result"):
+            return httpx.Response(200, content=b"archive", headers={"content-type": "application/gzip"})
+        if request.url.path.endswith("/tasks"):
+            return httpx.Response(200, json={"agent_tasks": [task], "pagination_key": None})
+        return httpx.Response(200, json=project.model_dump(mode="json"))
+
+    def write_then_interrupt(path: Path, content: bytes) -> None:
+        write_whole(path, content)
+        signal.raise_signal(signum)
+
+    api_server(*[serve] * 10)
+    monkeypatch.setattr("aristotlelib.project._write_whole", write_then_interrupt)
+
+    with (
+        patch.object(AgentTask, "wait_for_completion", AsyncMock(return_value=[])),
+        patch("sys.argv", ["aristotle", "submit", "Prove it", *flags, "--destination", SPACED]),
+    ):
+        assert main() == 130
+
+    assert (tmp_path / SPACED).read_bytes() == b"archive"
+    assert f"Saved the project's files to {Path(SPACED)}" in caplog.messages
+    assert [m for m in caplog.messages if m.startswith(NOT_SAVED)] == []
+    if "--json" in flags:
+        assert json.loads(capsys.readouterr().out)["result_path"] == str(Path(SPACED))
 
 
 async def test_submit_wait_json_nulls_the_counts_and_exits_3_when_the_tasks_cannot_be_listed(
@@ -3079,6 +3245,27 @@ def test_a_folders_aristotle_f_of_black_boxes_alone_stops_before_any_request(
         f"{Path('block', 'aristotle.f')} names no source file, so Aristotle would elaborate an empty design. Name the "
         "design's sources in it."
     )
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+def test_a_folder_it_can_search_but_not_list_goes_unnamed_when_a_file_its_filelist_names_there_goes_up(
+    tmp_path, monkeypatch, caplog
+):
+    """The warning that nothing in it goes up would be false."""
+    block = tmp_path / "block"
+    _write(block / "top.v", "module top; sub u(); endmodule\n")
+    _write(block / "opaque" / "sub.v", "module sub; endmodule\n")
+    _write(block / "aristotle.f", "top.v\nopaque/sub.v\n")
+    (block / "opaque").chmod(0o311)
+    monkeypatch.chdir(tmp_path)
+    try:
+        code, uploaded, _ = _run_submit(["--project-dir", "block"], monkeypatch)
+    finally:
+        (block / "opaque").chmod(0o755)
+
+    assert code == 0
+    assert sorted(uploaded) == ["aristotle.f", "opaque/sub.v", "top.v"]
+    assert not [m for m in caplog.messages if "can't be read, or anything in them" in m]
 
 
 def test_a_filelist_kept_outside_a_folder_with_none_lets_a_black_box_leave_the_folders_model_out(tmp_path, monkeypatch):

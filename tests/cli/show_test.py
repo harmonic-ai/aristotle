@@ -4,8 +4,10 @@ import argparse
 import asyncio
 import json
 import logging
+import signal
 from contextlib import suppress
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import httpx
@@ -29,10 +31,11 @@ from aristotlelib.declaration import (
 from aristotlelib.event import Event, EventStatus, EventType
 from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR
 from aristotlelib.project import Project, ProjectStatus
+from aristotlelib.project import _write_whole as write_whole
 from aristotlelib.question import Question
 from aristotlelib.shell import shell_hint
-from tests.cli.conftest import MockableProject, mockable_project, unknown_evidence_page
-from tests.conftest import BILLING_PAGE, fast_api_clock
+from tests.cli.conftest import MockableProject, ci_setup_line, mockable_project, unknown_evidence_page
+from tests.conftest import BILLING_PAGE, cancel_from_the_loop, fast_api_clock, raise_keyboard_interrupt
 
 
 @pytest.fixture(autouse=True)
@@ -211,6 +214,26 @@ async def test_show_task_checks_the_task_against_the_project_a_name_resolves_to(
         task.show.assert_awaited_once()
     else:
         assert f"belongs to project {task_project}, but project {PROJECT_ID} provided" in caplog.text
+
+
+async def test_show_task_takes_an_id_prefix_and_shows_the_task_of_the_project_it_starts():
+    parser = argparse.ArgumentParser()
+    action = ShowAction(parser.add_subparsers())
+    action.add_action_arguments()
+    task = _completed_task(task_id="7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b", project_id=PROJECT_ID)
+    newer = _completed_task(task_id="0a1b2c3d-41f5-4e2a-8c6b-9d0e1f2a3b4c", project_id=PROJECT_ID)
+
+    with (
+        patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(newer, earlier=[task])),
+        patch.object(Project, "_find_tasks", AsyncMock(return_value=([task], True))) as find_tasks,
+        patch("aristotlelib.cli.command.show.AgentTask.from_id") as by_id,
+    ):
+        assert await action.run_action(action.parser.parse_args([PROJECT_ID, "--task", "7E8F9A0B"])) is None
+
+    find_tasks.assert_awaited_once_with(PROJECT_ID, "7E8F9A0B", "7e8f9a0b")
+    task.show.assert_awaited_once()
+    newer.show.assert_not_awaited()
+    by_id.assert_not_called()
 
 
 async def test_show_action_no_tasks_found():
@@ -748,6 +771,88 @@ async def test_show_counts_the_properties_once_it_has_followed_a_running_task_to
         WEB_LINK,
         *listed,
     ]
+
+
+async def _show_complete(argv: list[str], running: bool) -> int | None:
+    """Run ``show project-123`` plus ``argv`` on a project with no files whose task completes, or had."""
+    action = ShowAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    task = _running_task(TaskStatus.COMPLETE) if running else _real_task(TaskStatus.COMPLETE)
+
+    with (
+        patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(task, has_files=False)),
+        patch.object(AgentTask, "show", AsyncMock()),
+    ):
+        return await action.run_action(action.parser.parse_args(["project-123", *argv]))
+
+
+@pytest.mark.parametrize(
+    ("argv", "running"),
+    [(["--wait"], True), (["--wait"], False), ([], True)],
+    ids=["--wait followed to its end", "--wait on an ended run", "plain, followed to its end"],
+)
+async def test_at_a_terminal_a_complete_show_wait_ends_with_the_ci_setup_hint(
+    checkout, watched, properties, caplog, argv, running
+):
+    caplog.set_level(logging.INFO)
+    properties.return_value = [_property(DeclarationStatus.PROVED)]
+
+    assert await _show_complete(argv, running) == 0
+
+    assert caplog.messages[-3:] == [WEB_LINK, PROPERTIES_HINT, ci_setup_line("project-123")]
+
+
+@pytest.mark.parametrize(
+    ("latest_status", "shown", "hinted"),
+    [
+        (TaskStatus.IN_PROGRESS, "task-old", False),
+        (TaskStatus.COMPLETE_WITH_ERRORS, "task-old", False),
+        (TaskStatus.FAILED, "task-old", False),
+        (TaskStatus.COMPLETE, "task-new", True),
+    ],
+    ids=["a newer task running", "a newer task with a review suggested", "a newer task failed", "the latest task"],
+)
+async def test_show_task_wait_suggests_ci_setup_only_for_the_projects_latest_task(
+    checkout, watched, properties, caplog, latest_status, shown, hinted
+):
+    """`aristotle ci setup --from` copies the properties as the project's latest task left them, once it has ended."""
+    caplog.set_level(logging.INFO)
+    properties.return_value = [_property(DeclarationStatus.PROVED)]
+    older = _completed_task(task_id="task-old")
+    latest = _completed_task(task_id="task-new")
+    latest.status = latest_status
+    action = ShowAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+
+    with (
+        patch("aristotlelib.cli.command.show.AgentTask.from_id", return_value=older if shown == "task-old" else latest),
+        patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(latest, earlier=[older])),
+    ):
+        assert await action.run_action(action.parser.parse_args(["project-123", "--task", shown, "--wait"])) == 0
+
+    ending = [PROPERTIES_HINT, ci_setup_line("project-123")] if hinted else [WEB_LINK, PROPERTIES_HINT]
+    assert caplog.messages[-2:] == ending
+
+
+async def test_a_complete_show_wait_piped_suggests_no_ci_setup(checkout, watched, properties, caplog):
+    caplog.set_level(logging.INFO)
+    properties.return_value = [_property(DeclarationStatus.PROVED)]
+    stdout, _ = watched
+    stdout.return_value = False
+
+    assert await _show_complete(["--wait"], running=True) == 0
+
+    assert caplog.messages[-2:] == [WEB_LINK, PROPERTIES_HINT]
+
+
+async def test_a_complete_show_wait_json_suggests_no_ci_setup(checkout, watched, properties, caplog, capsys):
+    caplog.set_level(logging.INFO)
+    properties.return_value = [_property(DeclarationStatus.PROVED)]
+
+    await _show_json(["--wait"], _real_task(TaskStatus.COMPLETE))
+
+    assert json.loads(capsys.readouterr().out)["property_counts"]["proved"] == 1
+    assert caplog.messages == [DOWNLOAD_HINT]
 
 
 @pytest.mark.parametrize(
@@ -1549,6 +1654,232 @@ def test_show_interrupted_in_its_download_exits_130_and_says_how_to_save_the_fil
     result = json.loads(capsys.readouterr().out)
     assert (result["task"]["status"], result["result_path"], result["property_counts"]) == ("COMPLETE", None, None)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("shown", ["counts", "events"])
+async def test_show_wait_of_a_finished_task_interrupted_while_it_shows_the_task_says_the_files_were_not_saved(
+    shown, properties, caplog
+):
+    caplog.set_level(logging.INFO)
+    project = _project_with(_real_task(TaskStatus.COMPLETE))
+    project.get_files = AsyncMock()
+    waiter = asyncio.current_task()
+    assert waiter is not None
+
+    async def interrupted(*args: object, **kwargs: object) -> None:
+        cancel_from_the_loop(waiter)
+        await asyncio.Event().wait()
+
+    if shown == "counts":
+        properties.side_effect = interrupted
+    action = ShowAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    with (
+        patch("aristotlelib.cli.command.show.Project.from_id", return_value=project),
+        patch.object(AgentTask, "get_events", AsyncMock(side_effect=interrupted)),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        limit = ["--limit", "2"] if shown == "events" else []
+        await action.run_action(action.parser.parse_args(["project-123", "--wait", "--destination", SPACED, *limit]))
+
+    project.get_files.assert_not_awaited()
+    assert caplog.records[-1].levelno == logging.WARNING
+    assert caplog.messages[-1] == f"{NOT_SAVED}\n{_get_them()}"
+
+
+def test_show_wait_of_a_finished_task_interrupted_in_the_loop_while_it_shows_the_task_exits_130_and_says_so(
+    api_server, properties, tmp_path, monkeypatch, caplog
+):
+    """As SIGTERM, or Ctrl-C on Python 3.10, raises it while the loop waits: in the loop, not in the task."""
+    monkeypatch.chdir(tmp_path)
+    task = _real_task(TaskStatus.COMPLETE).model_dump(mode="json")
+    project = mockable_project(has_files=True).model_dump(mode="json")
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/tasks"):
+            return httpx.Response(200, json={"agent_tasks": [task], "pagination_key": None})
+        return httpx.Response(200, json=project)
+
+    async def interrupted(*args: object, **kwargs: object) -> None:
+        asyncio.get_running_loop().call_soon(raise_keyboard_interrupt)
+        await asyncio.Event().wait()
+
+    requests = api_server(*[serve] * 10)
+    properties.side_effect = interrupted
+
+    with patch("sys.argv", ["aristotle", "show", "project-123", "--wait", "--destination", SPACED]):
+        assert main() == 130
+
+    assert not any(request.url.path.endswith("/result") for request in requests)
+    assert caplog.messages[-1] == f"{NOT_SAVED}\n{_get_them()}"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("flags", [("--wait",), ("--wait", "--json"), ("--non-interactive",)], ids=" ".join)
+async def test_a_wait_interrupted_once_it_has_seen_the_run_end_says_the_files_were_not_saved(flags, capsys, caplog):
+    """Ctrl-C lands in the wait's last refresh, after an earlier one saw the run end."""
+    caplog.set_level(logging.INFO)
+    task = _real_task(TaskStatus.IN_PROGRESS)
+    project = _project_with(task)
+    project.get_files = AsyncMock()
+    waiter = asyncio.current_task()
+    assert waiter is not None
+
+    async def interrupted_once_ended(**_: object) -> list:
+        task.status = TaskStatus.COMPLETE
+        cancel_from_the_loop(waiter)
+        await asyncio.Event().wait()
+        return []
+
+    action = ShowAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    with (
+        patch("aristotlelib.cli.command.show.Project.from_id", return_value=project),
+        patch.object(AgentTask, "wait_for_completion", AsyncMock(side_effect=interrupted_once_ended)),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await action.run_action(action.parser.parse_args(["project-123", *flags, "--destination", SPACED]))
+
+    project.get_files.assert_not_awaited()
+    assert caplog.messages[-1] == f"{NOT_SAVED}\n{_get_them()}"
+    if flags != ("--wait",):
+        result = json.loads(capsys.readouterr().out)
+        assert (result["task"]["status"], result["result_path"]) == ("COMPLETE", None)
+
+
+@pytest.mark.parametrize(
+    ("argv", "status", "latest_run", "says"),
+    [
+        ([], TaskStatus.CANCELED, TaskStatus.CANCELED, False),
+        ([], TaskStatus.CANCELED, TaskStatus.IN_PROGRESS, True),
+        (["--task", "task-456"], TaskStatus.CANCELED, TaskStatus.CANCELED, True),
+        ([], TaskStatus.UNKNOWN, TaskStatus.UNKNOWN, True),
+    ],
+    ids=["project fetched once it ended", "project fetched as it ran", "--task", "a status this version doesn't know"],
+)
+async def test_show_wait_of_a_finished_task_with_no_files_interrupted_while_it_shows_the_task_says_so_only_if_unsure(
+    argv, status, latest_run, says, properties, caplog
+):
+    """A project fetched once the run had ended and known to have no files has none due, as the save would find; one
+    fetched as it ran may be out of date, --task fetches none, and a status this version doesn't know isn't an end."""
+    caplog.set_level(logging.INFO)
+    task = _real_task(status)
+    project = _project_with(task, has_files=False)
+    project.latest_run_status = latest_run
+    project.get_files = AsyncMock()
+    waiter = asyncio.current_task()
+    assert waiter is not None
+
+    async def interrupted(*args: object, **kwargs: object) -> None:
+        cancel_from_the_loop(waiter)
+        await asyncio.Event().wait()
+
+    properties.side_effect = interrupted
+    action = ShowAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    with (
+        patch("aristotlelib.cli.command.show.Project.from_id", return_value=project),
+        patch("aristotlelib.cli.command.show.AgentTask.from_id", return_value=task),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await action.run_action(action.parser.parse_args(["project-123", *argv, "--wait", "--destination", SPACED]))
+
+    project.get_files.assert_not_awaited()
+    assert [m for m in caplog.messages if m.startswith(NOT_SAVED)] == ([f"{NOT_SAVED}\n{_get_them()}"] if says else [])
+
+
+@pytest.mark.parametrize("flags", [("--wait",), ("--wait", "--json"), ("--non-interactive",)], ids=" ".join)
+async def test_show_wait_of_a_finished_task_with_no_files_interrupted_in_its_save_says_nothing_of_files(flags, caplog):
+    """The save fetches the project again before it finds there is nothing to download."""
+    caplog.set_level(logging.INFO)
+    project = _project_with(_real_task(TaskStatus.CANCELED), has_files=False)
+    project.latest_run_status = TaskStatus.CANCELED
+    project.get_files = AsyncMock()
+    waiter = asyncio.current_task()
+    assert waiter is not None
+    fetches = 0
+
+    async def fetch(project_id: str) -> Project:
+        nonlocal fetches
+        fetches += 1
+        if fetches > 1:
+            cancel_from_the_loop(waiter)
+            await asyncio.Event().wait()
+        return project
+
+    action = ShowAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    with (
+        patch("aristotlelib.cli.command.show.Project.from_id", AsyncMock(side_effect=fetch)),
+        patch.object(AgentTask, "show", AsyncMock()),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await action.run_action(action.parser.parse_args(["project-123", *flags, "--destination", SPACED]))
+
+    assert fetches == 2
+    project.get_files.assert_not_awaited()
+    assert [m for m in caplog.messages if m.startswith(NOT_SAVED)] == []
+
+
+@pytest.mark.parametrize("flags", [("--wait",), ("--wait", "--json"), ("--non-interactive",)], ids=" ".join)
+async def test_a_wait_interrupted_with_a_status_this_version_doesnt_know_says_nothing_of_files(flags, caplog):
+    """The wait says such a task is still running, as it isn't known to have ended."""
+    caplog.set_level(logging.INFO)
+    task = _real_task(TaskStatus.IN_PROGRESS)
+    waiter = asyncio.current_task()
+    assert waiter is not None
+
+    async def interrupted_unknown(**_: object) -> list:
+        task.status = TaskStatus.UNKNOWN
+        cancel_from_the_loop(waiter)
+        await asyncio.Event().wait()
+        return []
+
+    action = ShowAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    with (
+        patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(task)),
+        patch.object(AgentTask, "wait_for_completion", AsyncMock(side_effect=interrupted_unknown)),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await action.run_action(action.parser.parse_args(["project-123", *flags, "--destination", SPACED]))
+
+    assert [m for m in caplog.messages if m.startswith(NOT_SAVED)] == []
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("flags", [("--wait",), ("--non-interactive",)], ids=" ".join)
+def test_an_interrupt_just_after_show_saves_the_files_says_they_were_saved(
+    flags, signum, interrupt_handlers, api_server, tmp_path, monkeypatch, capsys, caplog
+):
+    """SIGTERM, or Ctrl-C on Python 3.10, would raise it wherever the main thread is: here before the save is noted."""
+    caplog.set_level(logging.INFO)
+    monkeypatch.chdir(tmp_path)
+    task = _real_task(TaskStatus.COMPLETE).model_dump(mode="json")
+    project = mockable_project(has_files=True).model_dump(mode="json")
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/result"):
+            return httpx.Response(200, content=b"archive", headers={"content-type": "application/gzip"})
+        if request.url.path.endswith("/tasks"):
+            return httpx.Response(200, json={"agent_tasks": [task], "pagination_key": None})
+        return httpx.Response(200, json=project)
+
+    def write_then_interrupt(path: Path, content: bytes) -> None:
+        write_whole(path, content)
+        signal.raise_signal(signum)
+
+    api_server(*[serve] * 10)
+    monkeypatch.setattr("aristotlelib.project._write_whole", write_then_interrupt)
+
+    with patch("sys.argv", ["aristotle", "show", "project-123", *flags, "--destination", SPACED]):
+        assert main() == 130
+
+    assert (tmp_path / SPACED).read_bytes() == b"archive"
+    assert f"Saved the project's files to {Path(SPACED)}" in caplog.messages
+    assert [m for m in caplog.messages if m.startswith(NOT_SAVED)] == []
+    if flags == ("--non-interactive",):
+        assert json.loads(capsys.readouterr().out)["result_path"] == str(Path(SPACED))
 
 
 async def test_wait_with_non_interactive_waits_as_non_interactive_does(capsys):
@@ -2553,7 +2884,7 @@ async def test_show_wait_of_a_task_that_ended_badly_resumes_it_saving_where_it_w
     action.add_action_arguments()
     task = _completed_task()
     task.status = TaskStatus.CANCELED
-    project = Mock(spec=Project, description=None, has_files=False)
+    project = Mock(spec=Project, description=None, has_files=False, latest_run_status=TaskStatus.CANCELED)
     project.project_id = "project-123"
     project.get_tasks = AsyncMock(return_value=([task], None))
 

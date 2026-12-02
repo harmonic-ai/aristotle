@@ -84,17 +84,20 @@ id of the user and group that own it. The archive leaves out:
 | Files named like credentials | Yes | The names `aristotle ci` drops, in any case, such as `.env`, `*.pem` or `.aws/credentials`, and anything in a hidden folder so named, such as `.env/`, or in a folder that holds credentials, such as `.ssh/`. The CI guide's [Security and data handling](aristotle-in-ci.md#security-and-data-handling) lists them all. Names only: a secret inside any other file goes up. |
 | Result archives an earlier run saved | Yes | Files named as the CLI saves one, such as the `<project-id>-aristotle.tar.gz` that `submit --wait` and `download` save in the current folder, so a second submit doesn't upload the first one's result. Rename one to upload it. |
 | Files whose names aren't UTF-8 | Yes | Aristotle can't take them. Rename one to upload it. |
+| Folders it can't list, and what they hold | Yes, but not one that holds credentials, from which nothing goes up anyway | Such as one another user owns at mode `0700`. A file a filelist names in one it can still search, as at mode `0711`, goes up, and that folder isn't named. When nothing else would go up, `submit` stops with exit 2 and names them instead. A file in a folder it can list but not enter stops it with exit 3. |
 
 | Where | Ignore rules |
 |---|---|
 | In a git repository | Every `.gitignore` that applies, the repository's own included when you submit a subfolder, plus `.git/info/exclude` and your global excludes. Only the repository's `.gitignore` files hold back a tracked file, since the other two are this machine's alone. |
-| Elsewhere, in a folder git ignores, or, with a warning, where git isn't installed or refuses the repository, as for a checkout owned by another user | The folder's top-level `.gitignore`. |
+| Elsewhere, in a folder git ignores, or, with a warning, where git isn't installed or refuses the repository, as for a checkout owned by another user | The folder's top-level `.gitignore`. If it can't be read, as when it links into a folder that can't be entered, `submit` stops with exit 2 before anything is sent. |
 
 Lean's build files (`lakefile.lean`, `lakefile.toml`, `lake-manifest.json`, `lean-toolchain`) and `.lake` go up even
 when an ignore rule matches them. Some of Lean's build output never does: `.olean` and similar files, `.lake/build/ir`,
 `.lake/build/bin`, and mathlib and its packages under `.lake/packages`. Other build output in `.lake`, such as `.a` or
 `.dylib` files, goes up. In any folder, no `*.o`, `*.so`, `*.ir` or `*.trace` file goes up. Aristotle doesn't verify
-Lean: `submit` warns when a `.lean` file other than Lean's build files goes up.
+Lean you write: `submit` warns when a `.lean` file other than Lean's build files goes up. A statement Aristotle
+published is the exception, which `aristotle ci` checks as a
+[`lean` property](aristotle-in-ci.md#lean-statements).
 
 **Verilog sources.** Without a filelist (an `aristotle.f` in the folder, `-f` or `-F`; see
 [Verilog build configuration](verilog.md)), if ignore rules leave out every `.v` and `.sv` file, as with Verilog
@@ -138,22 +141,41 @@ or as UTF-16 with a byte-order mark, as Windows PowerShell 5.1 writes it, withou
 
 Wherever a command takes a `<project-id>`, it also takes the project's name or the first 8 or more characters of its
 id, as in `aristotle show "FIFO overflow"` or `aristotle download 2fa30605 --destination result.tar.gz`. A full id, or
-a name shaped like one, is used as an id, with no extra request. Anything else is looked up among your 2,000 most
-recent projects, as an id prefix (case and dashes don't matter) or an exact name, then as the name in another case. If
-several match, the command lists them with their ids and exits 2, doing nothing; if none does, it exits 4. Task ids
-(`--task`, or a task given to `cancel`) are always given in full. The lookup leaves out
-[archived projects](#archiving-a-project), but for `unarchive`, which looks among them alone.
+a name shaped like one, is used as an id, with no extra request. Anything else is looked up among your projects, as an
+id prefix (case and dashes don't matter) or an exact name, then as the name in another case. If several match, the
+command lists them with their ids and exits 2, doing nothing; if none does, it exits 4. Against an older server, which
+can't filter projects by name, and for a name over 2,048 bytes, the lookup searches only your 2,000 most recent
+projects. The lookup leaves out [archived projects](#archiving-a-project), but for `unarchive`, which looks among them
+alone. When no other project matches, the command says which archived project does and how to unarchive it, or lists the
+archived projects that do, and exits 4 either way. If the archived projects can't be listed within 10 seconds, the
+message leaves them out.
+
+`show --task` and `questions --task` take a task's id or the first 8 or more characters of it (case and dashes don't
+matter), which they look up among the project's 2,000 most recent tasks, as in
+`aristotle show "FIFO overflow" --task 0a1b2c3d`. If several match, the command lists them with their ids and exits 2;
+if none does, it exits 4. A task given to `cancel` is always given in full.
 
 `submit` names a project after its `--project-dir` folder, else after the top module of a block given with `-f` or
 `-F` (`block` when the filelists name none), else after its prompt; `--name` gives it another.
+
+A name `aristotle list` cut with `...` to fit the terminal can't be given as shown. Piped, as in
+`aristotle list | less`, it prints every name in full, though with its whitespace collapsed to single spaces and any
+control character escaped; `--json` gives each name exactly.
+
+At a terminal, `aristotle list` and `aristotle tasks` show the first 8 characters of each id. Where two ids in a table
+start with the same 8, they show as many more of each as tell them apart. Piped, they print every id in full, as
+`aristotle list` prints names, and so does `aristotle list --archived`, since other commands take an archived project
+only by its full id. `--full-ids` shows every id in full at a terminal too, as `--json` does. Against an older server,
+a project older than your 2,000 most recent is found only by its full id.
 
 ## Archiving a project
 
 `aristotle archive <project-id>` takes a project out of `aristotle list` and out of name and id prefix lookups, and
 `aristotle list --archived` lists your archived projects. `aristotle unarchive <project-id>` brings one back, as
-sending it a prompt with `continue` does. Other commands take an archived project only by its full id, and its shared
-link keeps working. A project whose run is still going can't be archived: `archive` says so and exits 4, and once the
-run ends, or you stop it with `aristotle cancel`, it can be.
+sending it a prompt with `continue` does. Other commands take an archived project only by its full id, which
+`aristotle list --archived` shows, and its shared link keeps working. Given a name or id prefix no other project has,
+they say which archived project matches and how to unarchive it. A project whose run is still going can't be archived:
+`archive` says so and exits 4, and once the run ends, or you stop it with `aristotle cancel`, it can be.
 
 ## Following and waiting
 
@@ -166,14 +188,21 @@ before, and leaves its last frame on screen. Piped, in a CI log or under `TERM=d
 new event and each change of status or property counts as it comes, and the status again after five minutes with
 nothing new. The wait ends with how the task ended and, if the project has properties, a count such as
 `Properties: 25 proved · 5 refuted · 0 in progress`.
-Once it has seen the task end, it then prints the project's link in the web app and, if the task completed and the
-project has properties, the `aristotle properties` command that lists them. If it breaks off or is interrupted, or the
-task fails, is cancelled or runs out of budget, it prints on stderr the command that carries on the same way:
+Once it has seen the task end, unless it is interrupted, it then prints the project's link in the web app and, if the
+task completed and the project has properties, the `aristotle properties` command that lists them. At a terminal, when
+the task completed in full, not `REVIEW SUGGESTED`, and is the project's latest, it ends with the
+`aristotle ci setup --from <project-id>` command, which writes those properties to `aristotle.toml` for `aristotle ci`
+to check on every pull request, with `--directory` for a `submit` or `continue` `--project-dir` other than the current
+folder. It leaves that out when stdout or stderr isn't a terminal, when Aristotle withdrew every property, after a
+`submit` of only a prompt, outside a git repository, and once `aristotle ci` run from that folder finds an
+`aristotle.toml`, there or above it up to the repository's top level. If it breaks off or is interrupted before it sees
+the task end, or the task fails, is cancelled or runs out of budget, it prints on stderr the command that carries on
+the same way:
 
 | The wait | Ended | The command it prints |
 |---|---|---|
-| `--non-interactive` | Broke off or was interrupted | `aristotle show <project-id> --task <task-id> --non-interactive` |
-| `submit --wait` or `continue --wait` | Broke off or was interrupted | `aristotle show <project-id> --task <task-id> --wait` |
+| `--non-interactive` | Broke off, or was interrupted before it saw the task end | `aristotle show <project-id> --task <task-id> --non-interactive` |
+| `submit --wait` or `continue --wait` | Broke off, or was interrupted before it saw the task end | `aristotle show <project-id> --task <task-id> --wait` |
 | Any | Task failed, cancelled or out of budget | `aristotle continue <project-id> Continue`, with the wait's `--wait`, `--wait --json` or `--non-interactive` |
 | Any, with a `--destination` | Task failed, cancelled or out of budget | `aristotle continue <project-id> Continue`, which takes no `--destination`, then `aristotle show <project-id>` with it |
 
@@ -333,10 +362,13 @@ contract, inferring missing evidence without creating a message. A kind of evide
 - `--created-by you` lists only the properties you asked for, and `--created-by aristotle` those Aristotle proposed.
   `--kind definition` lists the definitions Aristotle wrote as supporting context instead of properties: they're never
   proved or refuted, so it takes no `--status`.
-- `aristotle property` takes a name or a declaration id, and looks among properties and definitions both. A name
-  `aristotle properties` shortened with `...` can be given as shown, and case and any leading namespace can be left out
-  when that's unambiguous. A name that matches several lists them, with their kinds and ids, and exits 2: give the full
-  name or the id, or, when a property and a definition share the name, `--kind property` or `--kind definition`.
+- `aristotle property` takes a name or a declaration id, and looks among properties and definitions both. A name can
+  be given as `aristotle properties` shows it: shortened with `...`, or with its escapes, such as `\t` for a tab or
+  `\x20` for a space at its end, since the table escapes every character of a name that Python doesn't count
+  printable, such as a tab or a zero-width space, and a space at either end. Case and any leading namespace can be
+  left out when that's unambiguous. A name that matches several lists them, with their kinds and ids, and exits 2:
+  give the full name or the id, or, when a property and a definition share the name, `--kind property` or
+  `--kind definition`.
 
 ## Proxies and private networks
 
@@ -364,7 +396,7 @@ refuses a change, such as a `continue` to someone else's project.
 page's title. Trusting the corporate CA lets HTTPS connect, but doesn't override the proxy's access policy. A proxy
 can return JSON too, so the format is a clue to the source, not proof.
 
-Each request's `User-Agent` header names the client, as in `aristotlelib/3.4.0 (cli; python/3.12; linux)`: the SDK's
+Each request's `User-Agent` header names the client, as in `aristotlelib/3.5.0 (cli; python/3.12; linux)`: the SDK's
 version; `cli` for a command, `ci` for `aristotle ci` and `aristotle review`, `action` when the GitHub Action runs
 them, or `library` for a Python program; then the Python version and operating system. Nothing else: no arguments,
 paths, host or user names, or anything about your projects.
@@ -453,7 +485,7 @@ know is `0`, named `UNKNOWN`. An unknown task status is `UNKNOWN`.
 | Task | `agent_task_id`, `project_id`, `status` (`QUEUED`, `IN_PROGRESS`, `COMPLETE`, `COMPLETE_WITH_ERRORS`, `OUT_OF_BUDGET`, `FAILED`, `CANCELED` or `UNKNOWN`), `budget_failure_reason` (why billing stopped an `OUT_OF_BUDGET` run: 1 your organization ran out of credits, 2 Aristotle couldn't read its credits, 3 free credits allow one active project per organization; `null` when billing didn't stop it, and for someone else's shared project) and `budget_failure_reason_name`, `percent_complete` (deprecated: `null` from current servers; each property's `outcome` in `properties` says how the run stands), `description`, `output_summary`, `file_name`, `created_at`, `started_at` (when the run's job started, shortly before the run reports `IN_PROGRESS`; `null` while it is queued, for a run cancelled before it started, and from a server that doesn't send it, though a run that failed before it started may carry one), `last_updated_at`, `read_only` (someone else's shared project). |
 | Event | `event_id`, `agent_task_id`, `event_type` (a number; see `aristotlelib.EventType`) and `event_type_name`, `content`, `explanation`, `file_path`, `suggestions`, `status` (1 complete, 2 sent: a message Aristotle hasn't received yet, or, from an older server, a question awaiting an answer) and `status_name`, `created_at`, `duration_seconds`, `declaration_id`, `declaration_status`. A question Aristotle asks has an `AGENT_QUESTION` (`17`) event, complete from the start, whose `content` only says that it asked one: `aristotle questions --json` has the question and its `state`. `EventType.AGENT_FOLLOW_UP` (`18`) carries a post-run message in `content`, such as a bug-fix offer or an invitation to continue after reaching the time limit. It's informational, and doesn't open the question-answer flow: act on it with a new prompt, through `Project.ask()` or `aristotle continue`. `PROPERTY_ADDED` (`19`), `PROPERTY_MODIFIED` (`20`), `PROPERTY_STATUS_CHANGED` (`21`), `PROPERTY_REMOVED` (`22`), `DEFINITION_ADDED` (`23`), `DEFINITION_MODIFIED` (`24`) and `DEFINITION_REMOVED` (`25`) record a change Aristotle made to a property or definition. Their `content` names it and says what changed, such as `` `Spec.noOverflow`: In progress → Proved ``, and `declaration_id` is the one `properties` and `Declaration` list; it's `null` on every other event. A `PROPERTY_STATUS_CHANGED` event's `declaration_status` is the status it moved to, as a declaration's `status` numbers it; it's `null` on every other event. |
 | Question | `question_id`, `event_id`, `project_id`, `agent_task_id` (the task), `content`, `suggestions`, `response`, `state` (`PENDING` while it awaits an answer, `ANSWERED`, `IGNORED` when it closed without one, or, in `questions`, `UNANSWERED` when its run ended first, as the table shows it), `created_at`, `updated_at`, `blocking_since`, `ever_awaited`, `answered_at`, `ignored_at`. |
-| Declaration | `declaration_id`, `project_id`, `declaration_type` (1 property, 2 definition) and `declaration_type_name`, `name`, `status` (0 unknown, 1 in progress, 2 refuted, 3 proved, 4 removed, 6 failed) and `status_name`, `failure_reason` (1 out of budget, 2 system error, 3 the proof no longer checks, 4 the run finished without a verdict on it, 5 the run was cancelled) and `failure_reason_name`, `evidence` (0 unknown, 1 `COUNTEREXAMPLE`, 2 `NEGATION_PROVED`, 3 `BOTH`; required for `REFUTED`, otherwise nullable), `evidence_message` (the agent's explanation, preserved as received; it may contain inline Markdown), `source` (1 Aristotle, 2 you) and `source_name`, `filename`, `source_file`, `source_line`, `source_anchor`, `lean_code`, `description`, `artifact_paths` (the paths in the project of the files Aristotle linked to it, such as a counterexample's trace, as `download --artifact` takes them; empty when there are none), `created_at`, `last_updated`. |
+| Declaration | `declaration_id`, `project_id`, `declaration_type` (1 property, 2 definition) and `declaration_type_name`, `name`, `status` (0 unknown, 1 in progress, 2 refuted, 3 proved, 4 removed, 6 failed) and `status_name`, `failure_reason` (1 out of budget, 2 system error, 3 the proof no longer checks, 4 the run finished without a verdict on it, 5 the run was cancelled, 7 its Lean statement doesn't build) and `failure_reason_name`, `failure_message` (the error that comes with the failure reason, such as Lean's for a statement that doesn't build; null when there is none), `evidence` (0 unknown, 1 `COUNTEREXAMPLE`, 2 `NEGATION_PROVED`, 3 `BOTH`; required for `REFUTED`, otherwise nullable), `evidence_message` (the agent's explanation, preserved as received; it may contain inline Markdown), `source` (1 Aristotle, 2 you) and `source_name`, `filename`, `source_file`, `source_line`, `source_anchor`, `lean_code`, `description`, `artifact_paths` (the paths in the project of the files Aristotle linked to it, such as a counterexample's trace, as `download --artifact` takes them; empty when there are none), `created_at`, `last_updated`. |
 
 The shapes are the SDK's pydantic models: a program can validate against them, or take their JSON Schema, as with
 `aristotlelib.results.TaskSnapshot.model_json_schema(mode="serialization")`, which names every key the output carries,
@@ -467,14 +499,14 @@ Every command exits with one of these codes, so a script can tell a failed run f
 |------|---------|
 | 0 | Success. |
 | 1 | The task a wait followed (`submit --wait`, `continue --wait`, `show --wait`, a `--non-interactive` run, or a plain `show` at a terminal) finished without completing the request: `OUT_OF_BUDGET`, or `COMPLETE_WITH_ERRORS`, which `--json` gives by name and text output shows as `REVIEW SUGGESTED`, as the web app does. Or the verdicts failed the build: `aristotle ci`'s on its manifest's properties, or `aristotle review`'s when `--fail-on` is `failure` or `no-verdict` ([What your team sees](aristotle-in-ci.md#what-your-team-sees)), a run Aristotle stopped for decisions only you can make included. Or `aristotle ci setup` found no proposed properties to write. |
-| 2 | Usage error: a missing or invalid argument, input Aristotle can't take, a project name or id prefix that matches more than one project, or an `aristotle ci --project` run that isn't of this checkout. |
+| 2 | Usage error: a missing or invalid argument, input Aristotle can't take, a project name or id prefix that matches more than one project, a task id prefix that matches more than one of the project's tasks, an `aristotle ci --project` run that isn't of this checkout, or a tracked file that `aristotle ci`, `aristotle review` or `aristotle ci setup` can't read, but not on Windows, where a file another program holds open gives the same error, so it exits 3. |
 | 3 | The command couldn't complete: a server or network error outlasted the retries; a task you waited on failed or was cancelled; a wait ended with the task still running; an `aristotle ci` or `aristotle review` run's time budget cut it, whatever `--fail-on` is; an `aristotle ci` run, or an `aristotle review` run when `--fail-on` is `failure` or `no-verdict`, ran out of budget, or billing stopped it, before Aristotle checked its results; a `continue --send-folder` prompt started a task without the folder, on a server that doesn't take one with a follow-up, which `continue` names with the command that cancels it; `aristotle login` checked a key but couldn't store it, or `aristotle logout` couldn't remove the stored one; a key a browser login handed out can't be sent; or an unexpected error. |
-| 4 | The project, task, property or question doesn't exist or your key can't see it, no project has that name or id prefix, or Aristotle refused the action: cancelling a finished task (one already cancelled counts as cancelled), or `questions --answer` for a closed question, an ended run or someone else's project, or `delete` or `archive` of a project whose run is still going. Also `download` of a project with no files yet, or of an `--artifact` it has no file at. |
+| 4 | The project, task, property or question doesn't exist or your key can't see it, no project has that name or id prefix or only archived projects do, no task of the project has that id prefix, or Aristotle refused the action: cancelling a finished task (one already cancelled counts as cancelled), or `questions --answer` for a closed question, an ended run or someone else's project, or `delete` or `archive` of a project whose run is still going. Also `download` of a project with no files yet, or of an `--artifact` it has no file at. |
 | 5 | No API key was found, Aristotle rejected it, it can't be sent (whitespace around a key is ignored, and what's left is empty or holds a space, a control character or a non-ASCII character), or `aristotle login` was denied in the browser or its code expired. |
 | 6 | Aristotle is rate limiting your account: too many runs in progress or waiting to start, or too many requests at once, even after the retries. The message says which, with Aristotle's limits when it gives them. Retry later; for runs, wait for one of yours to finish, or cancel one. Or an organization doesn't have the credits to start a run: the message names the page to buy them on and, when Aristotle says which, the organization that needs them. Once they're bought, run it again. Also an `aristotle ci` or `aristotle review` run still queued when its time budget ran out. |
 | 7 | The request may have gone through: its response was lost after Aristotle may have acted on it, so it wasn't sent again, or an earlier copy was still in progress when the retries ran out. Check before sending it again ([Retries and lost requests](#retries-and-lost-requests)). |
 | 10 | A `--non-interactive` wait stopped because Aristotle is waiting for answers; stdout holds the questions. |
-| 130 | Interrupted with Ctrl-C, or ended by SIGTERM. A task you were following keeps running, and the log says how to follow or cancel it; `aristotle ci` and `aristotle review` cancel their run unless `--on-timeout leave` is set, and `aristotle ci --project` leaves it going unless `--on-timeout cancel` is. A `submit` interrupted after sending its create says the project may exist, which can take a few minutes to show, and how to find and cancel it; one interrupted before says nothing was sent. A `submit --wait`, or a `show` with `--destination`, interrupted after its wait has seen the task finish and before the result archive is saved, or during the download, says the archive wasn't saved, and names the `aristotle download` command that saves it where the wait would have. `aristotle ci`, `aristotle review` and `aristotle ci setup` interrupted once their create was sent look for the project by the name it was uploaded under for up to 10 seconds, and cancel its run once it starts unless `--on-timeout leave` is set; if they can't find the project, or its run hasn't started, they say how to find and cancel it. |
+| 130 | Interrupted with Ctrl-C, or ended by SIGTERM. A task you were following keeps running, and the log says how to follow or cancel it, or says how it ended if the wait had seen it end before the interrupt; `aristotle ci` and `aristotle review` cancel their run unless `--on-timeout leave` is set, and `aristotle ci --project` leaves it going unless `--on-timeout cancel` is. A `submit` interrupted after sending its create says the project may exist, which can take a few minutes to show, and how to find and cancel it; one interrupted before says nothing was sent. A `submit --wait`, or a `show` with `--destination`, interrupted once it has seen the task finish and before the result archive is saved, or during the download, says the archive wasn't saved, and names the `aristotle download` command that saves it where the wait would have. `aristotle ci`, `aristotle review` and `aristotle ci setup` interrupted once their create was sent look for the project by the name it was uploaded under for up to 10 seconds, and cancel its run once it starts unless `--on-timeout leave` is set; if they can't find the project, or its run hasn't started, they say how to find and cancel it. |
 | 141 | On Linux and macOS: stdout or stderr was closed before everything was written, as by `\| head`. |
 
 `aristotle show` reports a task without judging it: an ended task's status, or that of a running one it prints piped
@@ -487,9 +519,10 @@ terminal.
 
 | Case | What the CLI does |
 |---|---|
-| Too many requests at once (any 429 but the one for too many runs in progress), a server error, a proxy's 5xx or SOCKS failure, a dropped connection, a timeout, which includes a connection that isn't open within 25 seconds, as through a proxy that stops answering its handshake or tunnel request, or an answer that isn't Aristotle's, such as a captive portal's or a proxy's page: text, or no content type, that isn't JSON, any other content that isn't JSON where Aristotle answers with JSON, or JSON in a shape this version can't read | Retries, waiting at least as long as `Retry-After` asks, and starts no retry more than 90 seconds after the first attempt, so a request gives up within about two minutes. |
+| Too many requests at once (any 429 but the ones for too many runs in progress and for the hourly budget of read-only Lean files), a server error, a proxy's 5xx or SOCKS failure, a dropped connection, a timeout, which includes a connection that isn't open within 25 seconds, as through a proxy that stops answering its handshake or tunnel request, or an answer that isn't Aristotle's, such as a captive portal's or a proxy's page: text, or no content type, that isn't JSON, any other content that isn't JSON where Aristotle answers with JSON, or JSON in a shape this version can't read | Retries, waiting at least as long as `Retry-After` asks, and starts no retry more than 90 seconds after the first attempt, so a request gives up within about two minutes. |
 | The reply to an upload | Waits 30 seconds plus the upload's size at 16 KB/s, up to 10 minutes, since its last bytes can still be on their way to Aristotle once written. |
 | A server certificate this machine doesn't trust | Doesn't retry. |
+| The account's hourly budget of read-only Lean files used up (429, `read_only_file_budget`) | Doesn't retry: `aristotle ci` exits 6 with Aristotle's message, or 2 for a run that lists more files than an hour's budget admits, which the 429 tells by having no Retry-After, and `Project.create()` raises `AristotleAPIError`. |
 | An outage while a wait (`--wait`, `--non-interactive`, `show`) follows a live run | Rides it out for up to 10 minutes, reconnecting every 30 seconds at most, then stops, saying why, while the run goes on. It says once that the connection failed and once that it's back. |
 
 Each process starts at most five requests a second, which keeps a script polling through the SDK under Aristotle's

@@ -1,5 +1,5 @@
 name: "Aristotle formal verification"
-description: "Prove the properties in aristotle.toml about your Verilog, C, and Rust, or review a change, and report each as a test."
+description: "Prove the properties in aristotle.toml about your code, or review a change, and report each as a test."
 author: "Harmonic"
 
 branding:
@@ -49,7 +49,7 @@ inputs:
     description: "Directory to verify, if not the workspace: the repository root or a subproject within it."
     required: false
   project-name:
-    description: "Name for the Aristotle project the run creates. Empty means the repository and the directory in it, what the run checks, and the branch and commit, as rtl/hw: ci @ main 1a2b3c4."
+    description: "Name for the Aristotle project the run creates, of at most 200 characters, not counting the whitespace around it; a longer one fails the step. Empty means the repository and the directory in it, what the run checks, and the branch and commit, as rtl/hw: ci @ main 1a2b3c4, cut to fit."
     required: false
 
 outputs:
@@ -60,7 +60,7 @@ outputs:
 runs:
   # This release's image, which the release pushes before it moves the `v3` tag.
   using: "docker"
-  image: "docker://ghcr.io/harmonic-ai/aristotle:3.4.0"
+  image: "docker://ghcr.io/harmonic-ai/aristotle:3.5.0"
   # The image has no entrypoint (GitLab and Jenkins start it with their own shell), so it is named here.
   entrypoint: "aristotle"
   args:

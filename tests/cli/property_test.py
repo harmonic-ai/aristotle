@@ -11,7 +11,7 @@ import pytest
 from aristotlelib.agent_task import TaskStatus
 from aristotlelib.api_request import AristotleAPIError
 from aristotlelib.cli.api_action import fetch_tasks
-from aristotlelib.cli.command.properties import shown_names
+from aristotlelib.cli.command.properties import name_text, shown_names
 from aristotlelib.cli.command.property import PropertyAction, find_by_name
 from aristotlelib.cli.controller import main
 from aristotlelib.declaration import (
@@ -171,21 +171,84 @@ NEAR_TWINS = [
     "Spec.Foo_with_a_name_long_enough_to_be_cut_somewhere_in_the_middle",
     "Spec.foo_with_a_name_long_enough_to_be_cut_somewhere_in_the_middle",
 ]
+APART_IN_WHITESPACE = [
+    "Spec.Arbiter.no_starvation_under_any_request pattern_of_any_length",
+    "Spec.Arbiter.no_starvation_under_any_request\tpattern_of_any_length",
+    "Spec.Arbiter.no_starvation_under_any_request  pattern_of_any_length",
+    "Spec.Arbiter.no_starvation_under_any_request\npattern_of_any_length",
+    "Spec.Arbiter.no_starvation_under_any_request\x1bpattern_of_any_length",
+    "Spec.a b",
+    "Spec.a\tb",
+    "Spec.a b ",
+    "Spec.a\xa0b",
+    "Spec.a\nb",
+    "Spec.a\r\nb",
+    "Spec.a\u200bb",
+    "Spec.ab",
+]
 
 
 @pytest.mark.parametrize(
     "names",
-    [GOLDBACH, SEVERAL_NAMESPACES, NEAR_TWINS],
-    ids=["one namespace", "several namespaces", "near twins"],
+    [GOLDBACH, SEVERAL_NAMESPACES, NEAR_TWINS, APART_IN_WHITESPACE],
+    ids=["one namespace", "several namespaces", "near twins", "apart in whitespace"],
 )
 def test_every_name_as_properties_shows_it_finds_that_property(names: list[str]):
     everything = [_declaration(name, declaration_id=f"id-{i}") for i, name in enumerate(names)]
 
     for width in range(40, 90):
-        shown = shown_names(names, width)
+        shown = shown_names(list(map(name_text, names)), width)
         assert len(set(shown)) == len(names), width
         for declaration, text in zip(everything, shown):
             assert find_by_name(everything, text) == [declaration], text
+
+
+def test_a_name_with_a_tab_shows_it_escaped_and_is_found_as_shown_or_as_it_is():
+    tab, space = _declaration("Spec.a\tb", declaration_id="tab"), _declaration("Spec.a b", declaration_id="space")
+
+    assert name_text(tab.name) == "Spec.a\\tb"
+    assert find_by_name([tab, space], "Spec.a b") == [space]
+    assert find_by_name([tab, space], "Spec.a\\tb") == [tab]
+    assert find_by_name([tab, space], "Spec.a\tb") == [tab]
+    assert find_by_name([tab], "Spec.a\\tb") == [tab]
+    assert find_by_name([tab], "Spec.a b") == []
+
+
+def test_a_name_with_a_tab_can_leave_out_its_case_and_namespace_as_shown_too():
+    tab, space = _declaration("Spec.a\tb", declaration_id="tab"), _declaration("Spec.a b", declaration_id="space")
+
+    assert find_by_name([tab, space], "a\\tb") == [tab]
+    assert find_by_name([tab, space], "SPEC.A\\tb") == [tab]
+    assert find_by_name([tab, space], "a\tb") == [tab]
+    assert find_by_name([tab, space], "a b") == [space]
+
+
+def test_a_space_at_either_end_of_a_name_or_a_character_python_does_not_count_printable_is_found_as_shown():
+    plain = _declaration("Spec.a b", declaration_id="plain")
+    trailing = _declaration("Spec.a b ", declaration_id="trailing")
+    leading = _declaration(" Spec.a b", declaration_id="leading")
+    no_break = _declaration("Spec.a\xa0b", declaration_id="no-break")
+    zero_width = _declaration("Spec.a\u200bb", declaration_id="zero-width")
+    joined = _declaration("Spec.ab", declaration_id="joined")
+    everything = [plain, trailing, leading, no_break, zero_width, joined]
+
+    assert find_by_name(everything, "Spec.a b") == [plain]
+    assert find_by_name(everything, "Spec.a b\\x20") == [trailing]
+    assert find_by_name(everything, "\\x20Spec.a b") == [leading]
+    assert find_by_name(everything, "Spec.a\\xa0b") == [no_break]
+    assert find_by_name(everything, "Spec.a\\u200bb") == [zero_width]
+    assert find_by_name(everything, "Spec.ab") == [joined]
+
+
+async def test_a_name_one_declaration_has_and_another_shows_is_listed_instead_of_guessed(capsys, caplog):
+    caplog.set_level(logging.ERROR)
+    everything = [_declaration("Spec.a\tb", declaration_id="tab"), _declaration("Spec.a\\tb", declaration_id="text")]
+
+    assert (await _run(["project-123", "Spec.a\\tb"], everything)).exit_code == 2
+
+    assert capsys.readouterr().out == ""
+    assert "'Spec.a\\tb' matches 2 declarations" in caplog.text
+    assert "id tab)" in caplog.text and "id text)" in caplog.text
 
 
 def test_a_leading_ellipsis_stands_for_a_whole_namespace():

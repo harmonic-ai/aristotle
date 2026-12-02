@@ -4,6 +4,250 @@ All notable changes to `aristotlelib`, the Aristotle Python SDK and `aristotle` 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.0] - 2026-12-02
+
+### Added
+
+- `show --task` and `questions --task` take the first 8 or more characters of a task's id, as `aristotle tasks` now
+  shows it, and look it up among the project's 2,000 most recent tasks. If several tasks match, they list them with
+  their ids and exit 2; if none does, they exit 4. `cancel` still takes a task only by its full id. (#403)
+- `aristotle list --full-ids` and `aristotle tasks --full-ids` show every id in full at a terminal. (#403)
+- At a terminal, a wait that saw a run complete on a project with properties, in `submit --wait`, `show --wait`,
+  `continue --wait` or a `show` that followed the run to its end, ends by suggesting CI for them:
+  `Keep these properties checked on every pull request with:` and `aristotle ci setup --from <project-id>`, which
+  writes them to `aristotle.toml` without a new run. It adds `--directory` when the run's code came from a
+  `--project-dir` other than the current folder. It shows until `aristotle ci` run from that folder finds an
+  `aristotle.toml`, and only in a git repository. A run that ended `REVIEW SUGGESTED`, failed, was cancelled or ran out
+  of time or credits doesn't get it, and neither does a project whose every property Aristotle withdrew, a `submit` of
+  only a prompt, a `show --task` of a task older than the project's latest, `aristotle ci` or `aristotle review`. Piped
+  or redirected output, and `--json`, are unchanged. (#407)
+- `aristotle.toml` takes a `lean` property, which names a Lean statement Aristotle published: its Lean name under
+  `identifier`, and under `file` the file that holds it, by its path from the folder `aristotle ci` checks, as in
+  `kind = "lean"`, `file = "Spec/Property.lean"`, `identifier = "Fifo.fifo_no_overflow"`. Every run is asked to prove
+  exactly that statement, where a property of another kind is formalized afresh each run. Aristotle doesn't verify Lean
+  you write, and the README, the CI guide, the CLI reference, the agent setup guide and the skill now say that a
+  statement it published, committed unchanged, is the exception. Before the upload, `aristotle ci` exits 2 when a `lean`
+  property's file, or a file of its folder that it imports, isn't in the checkout, isn't tracked by git, is held back by
+  an ignore rule, is a link or in a folder that is one, or isn't UTF-8, naming it and what names or imports it. The run
+  is asked to register each statement under its id with that name, file and text, to prove or refute it as written, to
+  leave its file and the committed files of its folder it imports as they are, but not an interface Aristotle generates
+  from the code, and to start the description of one that no longer builds against the code with `Doesn't build:`. It is
+  sent those files as read-only, which `--dry-run` lists. Whatever its verdict, a `lean` property fails the build, with
+  exit 1, as `not the committed statement` when the run registered another name or file under its id, or text that isn't
+  the whole of its declaration as the committed file holds it, or published that file, or one it imports, changed; and
+  as `statement doesn't build` when Aristotle reports that, with Lean's error where it gives one: by the failure reason
+  `STATEMENT_CHECK_FAILED`, or, from a server without it, by a description that starts `Doesn't build:`. The log, the
+  JUnit report and GitHub's annotations and job summary say why, and the log says what to do. A run that finished but
+  whose files couldn't be compared exits 3. A run Aristotle refuses with the code `read_only_file_not_published` exits 2
+  with Aristotle's reason, and one it refuses with `read_only_file_budget`, once the account has used up its hourly
+  budget of read-only Lean files, exits 6 with Aristotle's message, without waiting to try again, saying to run again
+  after the hour or with fewer files listed; one that lists more files than an hour's budget admits, which that 429
+  refuses with no Retry-After, exits 2 with Aristotle's message. A `lean` property takes no `assumptions`, and a
+  property of another kind no `file`. (#410)
+- In the SDK, `Project.create()` takes `read_only_files`, paths in the upload that the run is to leave as they are,
+  which Aristotle records with the run. It raises `ValueError` for a path that couldn't be one in the upload, such as
+  one with `..`, and `TypeError` for one string in place of a list. When Aristotle refuses those files over the
+  account's hourly budget of them, it raises `aristotlelib.api_request.ReadOnlyFileBudgetError` at once, without
+  retrying: an `AristotleAPIError` with status 429 and the `error_code` `read_only_file_budget`, whose `retry_after` is
+  the seconds its Retry-After asks to wait, or `None` where no hour can admit the request, as for one that lists more
+  files than the whole budget. A `Declaration` has `failure_message`, the error that comes with its failure reason,
+  also in `--json`, and `DeclarationFailureReason` has `STATEMENT_CHECK_FAILED` (`7`), for a property whose Lean
+  statement doesn't build. A property unresolved for that reason is labelled
+  `unresolved (its statement doesn't build)`, with Lean's error under it in the log, the JUnit report and GitHub's job
+  summary. (#410)
+
+### Changed
+
+- `aristotle ci setup`, with or without `--from`, writes a `lean` property for each property whose statement its run
+  published, in a file the project holds that has its whole declaration exactly once, where it wrote the property in
+  plain language or as an `sva` property. It saves that file under the folder it sets up, with each file in its folder
+  that it imports, directly or not, such as `Spec/Setup.lean`, but no library and no interface Aristotle generates from
+  the code, which each run installs or builds again; it lists them, and its `git add` line names them. It won't replace
+  a file there that differs from the published one, or a symbolic link, which `aristotle ci` refuses, unless you pass
+  `--force`, and without it writes nothing; a file that matches, line endings aside, it leaves as it is. What Aristotle
+  says a `lean` property assumes goes in its comment. A property whose statement Aristotle reports doesn't build, or
+  whose statement's file imports a file of its folder that the project doesn't hold, is written as before, with a
+  comment that says so. A file that can't be downloaded, or a folder on a file's path that is a symbolic link, beyond
+  which git tracks no file, stops it before anything is written, even with `--force`. (#410)
+- `aristotle ci` and `aristotle review` no longer ask Aristotle whether the account can verify Verilog and C when a run
+  ends without results, and no longer give `Verilog is not enabled for this account, so Aristotle left it out`, or the
+  same for C, as a likely cause. Every account now verifies every language. The other likely causes are unchanged.
+  (#400)
+- The README, the GitHub Action's description, the opening of the CI guide, the help for `submit --project-dir` and the
+  messages for the removed `aristotle formalize` and a folder that holds `.lean` files no longer list the languages
+  Aristotle verifies. They named Verilog, C, and Rust. The README and the CI guide link to
+  [the languages it verifies](https://aristotle.harmonic.fun/docs/faq#which-languages-can-aristotle-verify) instead, a
+  list the documentation keeps current, and in the CI guide the link replaces a table of what Aristotle proves in each
+  language, which left Rust out. (#401)
+- `aristotle ci`, `aristotle review` and `aristotle ci setup` keep the project names they make within 200 characters,
+  the most Aristotle takes. A longer name lists fewer of a review's `--path` globs, then cuts its longest parts, the
+  commit last, each cut ending in `…`. A `--name`, `ARISTOTLE_NAME` or the GitHub Action's `project-name` input over
+  200 characters, not counting the whitespace around it, now makes all three exit 2 before anything is uploaded. (#402)
+- At a terminal, `aristotle list` and `aristotle tasks` show the first 8 characters of each id, so their tables fit 80
+  columns: the full id took 36 of them, which cut names and prompts to as little as 16 characters or wrapped the rows.
+  Commands take the shorter project id in place of the full one, and `show --task` and `questions --task` take the
+  shorter task id. Where two ids in a table start with the same 8 characters, it shows as many more of each as tell them
+  apart. Piped, both still print every id in full, as `list` prints names, so a script that reads the table needs no
+  change, and `aristotle list --archived` still shows full ids, which commands other than `unarchive` need for an
+  archived project. `--full-ids` shows every id in full at a terminal too, as a project older than your 2,000 most
+  recent needs on a server that can't filter projects by id prefix. `--json` is unchanged. (#403)
+- A lookup by project name or id prefix, as in `aristotle show "FIFO overflow"`, takes one request against a server
+  that filters the project list by them, instead of reading up to 20 pages, which took about 3 s on an account with
+  about 1,650 projects. A name more than 100 projects share takes one request for each 100. It searches every
+  project, not just the 2,000 most recent, so a name an older project shares is ambiguous: the command lists them and
+  exits 2. An exact name still wins over the same name in another case, now however old its project is. Against an
+  older server, and for a name over 2,048 bytes, it reads pages as before. `Project.resolve_id` does the same. (#383)
+- When a project name or id prefix matches only archived projects, which lookups leave out, commands other than
+  `unarchive` say so, with the `aristotle unarchive` command that brings the project back, or, when several match, a
+  list of them. They said only that no project matched. In the SDK, the `AristotleNotFoundError` that
+  `Project.resolve_id()` raises without `archived` says so too, after a second lookup, among archived projects. (#396)
+- In a CI system the CLI recognises, GitHub Actions, GitLab, Jenkins, Buildkite, CircleCI or Azure Pipelines,
+  `Aristotle API key not found.` says how to give the job a key: create one and give it to the job as
+  `ARISTOTLE_API_KEY` from a secret or a masked variable, or, for the `ci` or `review` the GitHub Action runs, store it
+  as a repository secret and pass it to the action's `api-key` input. It adds that pull requests from forks get no
+  secrets. It advised `aristotle login`, `export` and `--api-key`, which a CI job can't use, and the GitHub
+  annotation repeated them. Elsewhere it is unchanged. (#409)
+- `aristotle ci`, `aristotle review` and `aristotle ci setup` exit 2 for a tracked file they can't read, with or
+  without `--dry-run`, as for a repository they can't read: no retry helps, so it isn't the exit 3 of a command that
+  couldn't complete. A file that changes or goes away while it is uploaded still exits 3 and says to try again. On
+  Windows, a file another program holds open gives the same error as one they can't read, so there such an error
+  still exits 3, and the message, in `submit` and `continue --send-folder` too, now says to try again if another
+  program has the file open. It names a file another program has locked, where it said the upload. (#409)
+- On a GitHub `pull_request` event, `aristotle ci`, `aristotle review` and `aristotle ci setup` name the project after
+  the pull request's head commit, as `rtl: ci @ feature/fifo 9f8e7d6`, which the pull request shows. They named it
+  after GitHub's merge of the pull request into its base, which `actions/checkout` checks out and no one pushed. The
+  log's first line names that merge as such, with the head it merges. A pull request's `closed` event, which runs
+  on its base branch, is named as before. (#409)
+- `aristotle ci` and `aristotle review` name at most 100 properties in the log, and count the rest, of the
+  manifest's before the run, of those without a verdict after it, and of the ids a warning names. So a manifest of
+  thousands no longer prints a line for each property before the run, nor a `SKIP` line for each after a run cut
+  short, nor a warning naming every id. The JUnit report still lists every property. (#409)
+- The record `aristotle ci` ends each run's prompt with also gives a digest of which of the manifest's properties
+  are expected to be refuted, on a line before the one earlier versions read, which they leave alone, so that
+  `ci setup --from` can tell a manifest's `expect` is the run's. `--dry-run` shows both lines. (#388)
+
+### Fixed
+
+- `aristotle ci setup --from` drops the lead-in, such as `Suggestion (not requested):`, from a property Aristotle
+  suggested on its own, as an `aristotle ci` run suggests one beside the manifest's properties, and the comment
+  above it says Aristotle suggested it. A suggestion written as a `lean` or `sva` property keeps that entry. One
+  written in natural language, as when its run published no usable Lean statement for it, is stated by the first
+  sentence after its lead-in, with any sentences after it that start "Then", "Otherwise" or "Else". Its comment
+  keeps the rest of what Aristotle wrote, and a warning names each property so shortened, to check before you
+  commit. It keeps all its text when its first sentence holds a quote, a backtick or a bracket, since that sentence
+  could end inside one, or when no sentence break is found in it, as when its second sentence opens with a
+  lowercase name. A second warning names each such suggestion that may go on past its first sentence, to remove
+  any remarks it ends with. Before, `--from` copied the lead-in, and remarks after the statement such as why the
+  code keeps a bound, into the `property` that every later `aristotle ci` run checks. Every other property keeps
+  all its sentences.
+  `aristotle ci setup` now also drops a `Suggestion:` lead-in, and a `Suggestion` or `Suggested` one with
+  `(not requested)`, `(unrequested)` or `(optional)` before its colon, as it drops `Suggested:` and `Claim that`.
+  (#408)
+- `aristotle list` and `aristotle tasks` keep each row on one line: a name or prompt of several lines, such as a prompt
+  that opens with `Here is the final version:`, left its first line on the row and pushed the rest of the row onto the
+  next. At a terminal, they, `aristotle questions` and `aristotle properties` size their tables to it: each column is as
+  wide as what it holds, and names, prompts, questions, answers and locations are cut with `...` until a row stops short
+  of the terminal's last column, keeping at least 16 characters with it. A table that can't fit even so, such as
+  `list --full-ids` at 80 columns, keeps at least 30, as wide as `list` and `tasks` cut names before, and its rows wrap.
+  A `properties` name cut at its namespace can come out shorter, and a location is cut at its start, so it keeps its
+  line. A `properties` name shows every character that isn't printable escaped, such as a tab as `\t` or a zero-width
+  space as `\u200b`, and a space at either end as `\x20`, so its row stays on one line and names apart only in such
+  characters show apart, and `aristotle property` takes the name as shown. Piped, names, questions and answers print in
+  full, as `properties` already printed names, and one longer than 80 characters pushes the rest of its row along rather
+  than pad every row. `tasks` shows up to 80 characters of a prompt, at a terminal or piped, and `--json` has it whole.
+  They cut names and prompts to 27 characters and `...`, and questions to 47 and `...`, at any width, so the projects of
+  one repository's CI runs looked alike in `list`, and a name shown there couldn't be pasted back, and at 80 columns
+  every row of `questions` and `properties` wrapped. `--json` output is unchanged. (#398)
+- `show --wait --destination` of a task that had already finished, interrupted while it shows the task, says the
+  project's files weren't saved and names the `aristotle download` command that saves them there. It exited 130
+  without a word. (#382)
+- A wait interrupted once a check of the task's status has seen the run end, as in the wait's last one, or after a run
+  cancelled elsewhere that the wait had yet to report, says how the run ended, as the wait would have, with what to do
+  next. It said the task was still running. `submit --wait`, and a `show` with `--destination`, then say the files
+  weren't saved and how to save them, as they do for an interrupt after the wait. (#382)
+- `submit --wait`, or a `show` with `--destination`, stopped by SIGTERM, or by Ctrl-C on Python 3.10, just after it
+  saved the result archive no longer says the archive wasn't saved. During the save, such an interrupt waits until the
+  archive is saved and noted, or lands before anything is written, as Ctrl-C does from Python 3.11. (#382)
+- After Ctrl-C, a command's messages start on a new line, below the `^C` the terminal echoes, and no empty line follows
+  them. (#382)
+- `submit` and `continue --send-folder`, outside a git repository or in a folder git ignores, stop with exit 2 before
+  anything is sent when the folder's `.gitignore` can't be read, with or without `--include-ignored`: `Can't read
+  proj/.gitignore, which holds the folder's ignore rules: Permission denied.` Its rules weren't applied, so the files
+  they leave out went up, on every version for a `.gitignore` that links to a file that can't be read, and on Python
+  3.14 for one that links into a folder that can't be entered, where 3.10 to 3.13 exited 3 with `Could not archive
+  proj/.gitignore`. A broken link or a link loop still counts as no `.gitignore`. In the SDK,
+  `Project.create_from_directory()` and `Project.ask(send_folder=True)` raise `LeanProjectError` for such a
+  `.gitignore`, where they raised `ArchiveError` or uploaded the files its rules leave out. (#381)
+- `submit`, `submit --dry-run` and `continue --send-folder` name the folders they can't list, and so leave out, when
+  anything else goes up: `WARNING: Not uploading 2 folder(s) that can't be read, or anything in them: opaque, sub`.
+  A folder that holds credentials, such as `.ssh`, isn't named, since nothing in one goes up, and neither is one
+  holding a file a filelist names, which goes up. They were left out without a word, and a dry run listed the rest as
+  if it were everything. In the SDK, `Project.create_from_directory()` and `Project.ask(send_folder=True)` name them
+  too. (#381)
+- `aristotle ci`, `aristotle review` and `aristotle ci setup` stop with `Could not archive <file>: Permission
+  denied.` for a tracked file in a folder that can't be entered, as for a tracked file that can't be read.
+  They called it a submodule or a file missing from the checkout and ran without it, and `ci setup` ended in a
+  traceback for a tracked file it couldn't read. A tracked root `aristotle.f` that links into such a folder gets
+  `Can't read aristotle.f: Permission denied`, not that the checkout has no file there. (#381)
+- `continue --files` says a file in a folder that can't be entered can't be read, rather than that it isn't a file.
+  (#381)
+- A filelist's `-I` or `+incdir+` folder in a folder that can't be entered stops the command with exit 2 and `can't
+  read <folder>: Permission denied`, as a `-y` folder or a source there does. It was ignored as missing, so the headers
+  in it didn't go up. A wildcard that matches nothing because it couldn't look in a folder names that folder, rather
+  than saying that it matches no file, and an `-I` or `+incdir+` one, which was ignored, stops the same way. A path
+  through a link that can't be read, such as another user's `/proc/<pid>/cwd`, gets `can't read` too, where Python
+  3.10 to 3.12 ended in a traceback, and a path holding a NUL character stops at its line, rather than in a traceback.
+  (#381)
+- `GITHUB_ACTIONS=false`, or `0`, no longer turns on GitHub mode: annotations, the job summary and the `junit`
+  output. `GITLAB_CI`, `BUILDKITE`, `CIRCLECI` and `TF_BUILD` set so no longer name their CI systems either. The log
+  still escapes workflow commands wherever `GITHUB_ACTIONS` is set, `false` included. Wherever a CI system's variable
+  is set, the step still stops when the current folder resolves outside its workspace, and `--allow-untracked` still
+  refuses the folders where the system keeps a job's credentials, as its runner reads the log and keeps those files
+  whatever the step's environment says. (#409)
+- In the GitHub Action, a run left going says to report on it later by setting `ARISTOTLE_PROJECT` to its id and
+  re-running the job, if the step's `env` reads it from a repository variable, and then to clear the variable, in the
+  log and the job summary. It said to run the same command with `--project <id>`, which the action has no input for.
+  The CI guide says why the step must read the variable from before the run: a commit that adds it changes the files
+  the run is compared with. (#409)
+- `aristotle ci` says `1 of the manifest's 2 properties has no verdict`, not `have`. (#409)
+- `aristotle ci --directory` naming a file says it is not a directory, as for a folder that doesn't exist, rather than
+  `Cannot read <file>/aristotle.toml: Not a directory`, and a `--manifest` path through a file isn't found. (#409)
+- An invalid manifest's error quotes an unknown key that isn't a bare key, as it quotes such an id, so one holding a
+  line break no longer splits the error. A `kind` in other than lower case, as `"SVA"`, adds that kinds are lower case.
+  A manifest that isn't UTF-8 names the first byte that isn't, with its offset and line, and a UTF-16 one, as Windows
+  Notepad saves "Unicode", is called that. (#409)
+- `aristotle ci --timeout 5 --dry-run setup` names `--timeout, --dry-run` as options `ci setup` doesn't take, in the
+  order given. (#409)
+- `aristotle ci`, `aristotle review` and `aristotle ci setup` in a folder none of whose files git tracks say to add
+  them with `git add`, rather than asking whether the repository has been checked out, which they still ask of a
+  folder with no file to add. (#409)
+- The JUnit report keeps the line breaks in its `message` attributes on Python 3.10 to 3.12, the image's included, as
+  it did on 3.13 and later: a parser read them as spaces. A test case no longer gives a path from Aristotle that is
+  absolute or climbs out with `..` as its `file`, nor a review's as its `classname`, which their annotations already
+  left out. (#409)
+- A property's or suggestion's name, or a source or artifact path, with a line break keeps to its row in the log, the
+  break shown as `\n`, as other control characters are, and an artifact path keeps to its line so in the JUnit
+  report's failure text and the GitHub annotation too. (#409)
+- `aristotle ci setup` no longer predicts that `aristotle ci` fails on a property Aristotle only expects to be
+  refuted, since the first run can leave it unresolved and pass. It says the run didn't settle it, and that
+  `aristotle ci` fails on it if Aristotle refutes it there, or, with `--fail-on no-verdict`, if it gets no verdict.
+  (#388)
+- `aristotle ci setup --from` copies a project `aristotle ci` ran with the manifest that run checked, read from the
+  project's files and found by the digests the run recorded of its properties and of their expectations: each property's
+  kind, statement, `assumptions` and `expect` as committed. A run recorded before `aristotle ci` recorded expectations
+  vouches only for the properties, so `--from` warns that each `expect` it copies may not be that run's, and writes from
+  the descriptions where the files hold that manifest with differing `expect`. It writes one the project has no property
+  for as the manifest had it, with a warning, since the run may never have got to it or a run removed it, and warns of
+  one a later run changed, which may have restated it, and of one marked `expect = "refuted"` that the run proved, or a
+  `lean` one whose committed statement the run reports no longer builds, either of which `aristotle ci` fails on. It
+  wrote them from Aristotle's descriptions, so `sva` properties came back as `natural_language`, with their
+  `assumptions` folded into the statements, as it still does, with a warning, when the files don't hold that manifest.
+  (#388)
+- `aristotle ci setup --from` warns of a property written from Aristotle's description, other than a `lean` one, whose
+  file, as Aristotle recorded it, the repository doesn't have, as one copied from a project uploaded with other
+  folders can be, and whose statement may name that file. The CI guide and the skill say what `--from` writes from
+  each kind of project, where the skill said it wrote `expect` for any project. (#388)
+
 ## [3.4.0] - 2026-11-18
 
 ### Added

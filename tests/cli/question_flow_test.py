@@ -10,7 +10,7 @@ import pydantic
 import pytest
 
 from aristotlelib.api_request import AristotleAPIError
-from aristotlelib.cli.question_flow import can_prompt, one_line, pending_footer, read_stdin_line, run_question_flow
+from aristotlelib.cli.question_flow import can_prompt, pending_footer, read_stdin_line, run_question_flow
 from aristotlelib.question import Question, QuestionClosed
 
 LONG_QUESTION = (
@@ -288,12 +288,6 @@ async def test_the_review_keeps_part_of_each_question_in_a_narrow_terminal(monke
 
     review = recorder.lines.index("Review your answers")
     assert recorder.lines[review + 1] == "  1. I've drafted thre..."
-
-
-def test_one_line_collapses_whitespace_and_cuts_to_the_width():
-    assert one_line(" Which\n\n  reset?\t", 20) == "Which reset?"
-    assert one_line("x" * 10, 10) == "x" * 10
-    assert one_line("x" * 11, 10) == "x" * 7 + "..."
 
 
 async def test_deadline_expiry_submits_what_was_chosen():

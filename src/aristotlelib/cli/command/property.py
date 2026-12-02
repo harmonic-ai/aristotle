@@ -14,6 +14,7 @@ from aristotlelib.cli.command.properties import (
     created_by_label,
     evidence_label,
     location_label,
+    name_text,
     project_not_found,
     shortened_name_pattern,
     status_label,
@@ -28,20 +29,27 @@ from aristotlelib.results import DeclarationRecord
 LABEL_WIDTH = 14
 
 
+def _ends_with(declaration: Declaration, wanted: str) -> bool:
+    """Whether the casefolded ``wanted`` is the declaration's name or a dotted suffix of it, as it is or as shown."""
+    names = (declaration.name.casefold(), name_text(declaration.name).casefold())
+    return any(name == wanted or name.endswith(f".{wanted}") for name in names)
+
+
 def find_by_name(declarations: list[Declaration], name: str) -> list[Declaration]:
-    """Match by id, then by exact name, then a name containing "..." as `properties` shortens names and any other
-    name case-insensitively or as a dotted-name suffix; the first tier with a match wins."""
+    """Match by id, then by name, exactly or as `properties` shows it, then a name containing "..." as `properties`
+    shortens names and any other name case-insensitively or as a dotted-name suffix; the first tier with a match wins.
+    A name that one declaration has and another shows matches both, as the table can't tell which was meant."""
     by_id = [d for d in declarations if d.declaration_id == name]
     if by_id:
         return by_id
-    exact = [d for d in declarations if d.name == name]
+    exact = [d for d in declarations if name in (d.name, name_text(d.name))]
     if exact:
         return exact
     if ELLIPSIS in name:
         shortened = shortened_name_pattern(name)
-        return [d for d in declarations if shortened.fullmatch(d.name.casefold())]
+        return [d for d in declarations if shortened.fullmatch(name_text(d.name).casefold())]
     wanted = name.casefold()
-    return [d for d in declarations if d.name.casefold() == wanted or d.name.casefold().endswith(f".{wanted}")]
+    return [d for d in declarations if _ends_with(d, wanted)]
 
 
 def kind_label(declaration: Declaration) -> str:

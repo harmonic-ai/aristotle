@@ -13,9 +13,10 @@ import signal
 import stat
 import sys
 import tarfile
+import tempfile
 import threading
 import time
-from collections.abc import Awaitable, Callable, Collection, Generator, Iterable
+from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,8 @@ from aristotlelib.api_request import (
     AristotleAPIError,
     AristotleOutcomeUnknownError,
     AristotleProjectLimitError,
-    AristotleRequestClient,
 )
+from aristotlelib.ci import statements
 from aristotlelib.ci.manifest import Kind, Manifest, RequestedProperty
 from aristotlelib.ci.record import RunRecord
 from aristotlelib.ci.scope import ScopeResult
@@ -75,16 +76,6 @@ LOST_CREATE_LOOKUPS = 3
 STARTED_STATUSES = [status for status in TaskStatus if status is not TaskStatus.UNKNOWN]
 """A run's statuses once Aristotle has queued it; the run of a create that failed on the server is never queued."""
 
-LANGUAGE_ACCESS_ENDPOINTS = {
-    "Verilog": "/user/has-hardware-verification-access",
-    "C": "/user/has-software-verification-access",
-}
-"""Where Aristotle says whether this account may verify a gated language; it says nothing of Rust, which every account
-may verify."""
-
-LANGUAGE_CHECK_SECONDS = 10
-"""Longest language_access may take, after which every language it was asked about counts as unknown."""
-
 MAX_FOCUS_FILES_IN_PROMPT = 100
 
 FOCUS_MANIFEST = ".aristotle-focus.txt"
@@ -100,7 +91,8 @@ class SlotTimeoutError(RunnerError):
 
 
 class UnusableUploadError(RunnerError):
-    """Raised when the checkout gives no upload Aristotle can take: nothing to verify in it, or too large an archive."""
+    """Raised when the checkout gives no upload Aristotle can take: nothing to verify in it, a file in it that can't be
+    read, or too large an archive."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -130,6 +122,7 @@ def build_tarball(
     Raises:
         verilog_bundle.BundleError: a file of ``block`` changed after it was read.
         local_file_utils.FileChangedError: a file was replaced while it was being archived.
+        OSError: a file couldn't be looked up or read, as one in a folder that can't be entered.
     """
     excluded: list[Path] = []
     uploaded: list[Path] = []
@@ -162,6 +155,9 @@ def build_tarball(
             absolute = root / rel_path
             try:
                 file_stat = os.lstat(absolute)
+            except PermissionError:
+                # A file in a folder it can't enter is there, but can't be read.
+                raise
             except OSError:
                 not_files.append(rel_path)
                 continue
@@ -299,26 +295,49 @@ def build_prompt(scope_result: ScopeResult, extra_instructions: str | None = Non
     return prompt
 
 
-#: How the prompt states each kind of manifest property.
+#: How the prompt states each kind of manifest property, from its statement and its file.
 _REQUESTED_STATEMENTS = {
-    Kind.NATURAL_LANGUAGE: "{}",
-    Kind.SVA: "The SystemVerilog assertion {} holds.",
-    Kind.C_FUNCTION_NO_UB: "The C function {} has no undefined behavior.",
+    Kind.NATURAL_LANGUAGE: "{0}",
+    Kind.SVA: "The SystemVerilog assertion {0} holds.",
+    Kind.C_FUNCTION_NO_UB: "The C function {0} has no undefined behavior.",
+    Kind.LEAN: "The Lean statement {0} in {1}, exactly as that file states it.",
 }
+
+LEAN_STATEMENTS_INSTRUCTION = (
+    "Each Lean statement above is in a file Aristotle published in an earlier run, committed unchanged. Register it "
+    "with that name as the fully_qualified_name, that file as the filename, and its declaration, copied exactly from "
+    "the file, as the lean_code. Then prove or refute that statement as written. Leave {files} as {they_are}, don't "
+    "reword a statement or copy it into another file, and don't add hypotheses to it. State any other property, "
+    "those you suggest included, and any definition it needs, in a new file of your own. If a Lean statement no "
+    "longer builds against the code, leave the files as they are, register it all the same with a description that "
+    f'starts "{statements.DOES_NOT_BUILD}" and gives the build error, and say why in your summary. A refuted '
+    "statement keeps that name, file and lean_code, with its counterexample in artifact_paths."
+)
+"""Follows the instructions for registering a manifest's properties when any of them is a ``lean`` one, with the files
+the run is to leave as they are."""
 
 
 def _requested_property(requested: RequestedProperty) -> str:
-    statement = _REQUESTED_STATEMENTS[requested.kind].format(requested.statement)
+    statement = _REQUESTED_STATEMENTS[requested.kind].format(requested.statement, requested.file)
     listed = f"- id: {requested.id}\n  Property: " + statement.replace("\n", "\n    ")
     if requested.assumptions:
         listed += "\n  Assumptions: " + requested.assumptions.replace("\n", "\n    ")
     return listed
 
 
-def build_manifest_prompt(manifest: Manifest, scope_result: ScopeResult, root: Path | None = None) -> str:
+def build_manifest_prompt(
+    manifest: Manifest, scope_result: ScopeResult, root: Path | None = None, read_only_files: Sequence[str] = ()
+) -> str:
     """Compose the instruction for a CI run that checks the manifest's properties, each under its own id, naming the
-    manifest by its path under ``root`` when it is there, else by its file name."""
+    manifest by its path under ``root`` when it is there, else by its file name, and, for ``lean`` ones, the
+    ``read_only_files`` the run is to leave as they are, else each statement's file."""
     listed = "\n".join(_requested_property(p) for p in manifest.properties)
+    lean = statements.lean_properties(manifest)
+    files = list(read_only_files) or list(dict.fromkeys(p.file for p in lean if p.file is not None))
+    named_files = ", ".join(files[:-1]) + f" and {files[-1]}" if len(files) > 1 else "".join(files)
+    they_are = "they are" if len(files) > 1 else "it is"
+    lean_instruction = f"{LEAN_STATEMENTS_INSTRUCTION.format(files=named_files, they_are=they_are)}\n\n" if lean else ""
+    lean_answers = ", and for a Lean statement in the code alone" if lean else ""
     try:
         named = manifest.path.resolve().relative_to(root.resolve()).as_posix() if root else manifest.path.name
     except ValueError:
@@ -333,11 +352,12 @@ def build_manifest_prompt(manifest: Manifest, scope_result: ScopeResult, root: P
         "split these properties, and do not weaken one to make it provable: if a property does not hold, record a "
         "counterexample. Give each a description in the terms of the original source language, so that an "
         "engineer who does not read formal proofs can tell what was checked.\n\n"
+        f"{lean_instruction}"
         'You may also register other properties that you find should hold, with source "agent" and ids not listed '
         "above. They are reported as suggestions and do not affect the result.\n\n"
         "Nobody can reply to this run, so don't ask for a reply. If a property needs a decision only the user can "
         f"make, state the question in your summary and say that the answer goes in {named}, in the property's "
-        "statement or its assumptions, or in the code it concerns, before the next run.\n\n"
+        f"statement or its assumptions, or in the code it concerns{lean_answers}, before the next run.\n\n"
         "The rest of the repository is provided for context. Do not modify its source files."
         f"{_filelist_instruction(scope_result)}"
     )
@@ -358,7 +378,9 @@ def archive(root: Path, scope_result: ScopeResult, tarball_path: Path, focus_fil
     """build_tarball() of ``scope_result``'s upload and block.
 
     Raises:
-        RunnerError: a file couldn't be archived, as when one of the block's changed or went away after it was read.
+        UnusableUploadError: a file can't be read as its permissions stand, as local_file_utils.is_unreadable() tells.
+        RunnerError: a file couldn't be archived otherwise, as when one of the block's changed or went away after it
+            was read.
     """
     try:
         return build_tarball(
@@ -367,6 +389,8 @@ def archive(root: Path, scope_result: ScopeResult, tarball_path: Path, focus_fil
     except verilog_bundle.BundleError as e:
         raise RunnerError(str(e)) from e
     except OSError as e:
+        if local_file_utils.is_unreadable(e):
+            raise UnusableUploadError(local_file_utils.archive_error(e)) from e
         raise RunnerError(local_file_utils.archive_error(e)) from e
 
 
@@ -376,12 +400,14 @@ def package(
     tarball_path: Path,
     manifest: Manifest | None = None,
     extra_instructions: str | None = None,
+    read_only_files: Sequence[str] = (),
 ) -> Package:
     """Archive the upload to ``tarball_path`` and compose the run's instructions, as submit does; with ``manifest``,
-    they end with the run's record.
+    they name the ``read_only_files`` its ``lean`` properties rely on and end with the run's record.
 
-    Raise UnusableUploadError if nothing to verify could be archived, or the archive is too large; RunnerError if a
-    file couldn't be archived, as when one of the block's changed or went away after it was read.
+    Raise UnusableUploadError if nothing to verify could be archived, a file can't be read, or the archive is too large;
+    RunnerError if a file couldn't be archived otherwise, as when one of the block's changed or went away after it was
+    read.
     """
     upload = archive(root, scope_result, tarball_path, None if manifest is not None else scope_result.focus_files)
     in_upload = set(upload.uploaded)
@@ -400,7 +426,7 @@ def package(
         # From the archive, as a file changed since it was archived would make a record of the checkout describe code
         # the run never checks.
         record = RunRecord.of_upload(root, tarball_path, upload.uploaded, manifest)
-        prompt = f"{build_manifest_prompt(manifest, scope_result, root)}\n\n{record.prompt_ending}"
+        prompt = f"{build_manifest_prompt(manifest, scope_result, root, read_only_files)}\n\n{record.prompt_ending}"
     else:
         focus = [p for p in scope_result.focus_files if p in in_upload]
         if not focus:
@@ -424,6 +450,39 @@ def check_size(root: Path, file_count: int, size: int) -> None:
         )
 
 
+READ_ONLY_REFUSAL_CODE = "read_only_file_not_published"
+"""The code of Aristotle's refusal to create a run whose read-only files include a Lean file it didn't publish."""
+
+
+def refuses_read_only_files(error: AristotleAPIError) -> bool:
+    """Whether ``error`` is Aristotle's refusal of a run whose read-only files include a Lean file it didn't publish, by
+    READ_ONLY_REFUSAL_CODE."""
+    return error.error_code == READ_ONLY_REFUSAL_CODE
+
+
+async def changed_files(project: Project, committed: Mapping[str, str]) -> list[str]:
+    """The files of ``committed``, which maps each to its committed text, that ``project`` holds with other text, as
+    statements.normalized() reads it, or not as UTF-8: those a run published changed. A file the project doesn't hold
+    isn't one.
+
+    Raises:
+        AristotleAPIError: a file couldn't be downloaded.
+        OSError: a file couldn't be saved to read.
+    """
+    changed = []
+    with tempfile.TemporaryDirectory() as folder:
+        async for path, saved in project.save_files(sorted(committed), folder):
+            if saved is None:
+                continue
+            try:
+                text = statements.normalized(saved.read_bytes())
+            except UnicodeDecodeError:
+                text = None
+            if text != committed[path]:
+                changed.append(path)
+    return changed
+
+
 async def submit(
     root: Path,
     scope_result: ScopeResult,
@@ -433,17 +492,19 @@ async def submit(
     manifest: Manifest | None = None,
     name: str | None = None,
     cancel_on_interrupt: bool = True,
+    read_only_files: Sequence[str] = (),
 ) -> Project:
     """Package the repository and create a project, waiting for a run slot until ``resubmit_by`` (monotonic).
 
     With ``manifest`` the run checks its properties and no FOCUS_MANIFEST is uploaded; otherwise it verifies the
-    scope's focus files. With ``name``, the project is then renamed, as name_project does; an interrupt meanwhile
+    scope's focus files. The run is to leave ``read_only_files``, paths in the upload, as they are, as Project.create
+    takes them. With ``name``, the project is then renamed, as name_project does; an interrupt meanwhile
     cancels the run unless ``cancel_on_interrupt`` is false, as one during the wait does, and so does one during the
     create, as interrupted_create says. A project whose create response was lost is looked up by the name the server
     gives it, after its upload. Raise what package raises, SlotTimeoutError if no slot freed up in time, and
     AristotleOutcomeUnknownError if a lost create's project is not found, or several are.
     """
-    packaged = package(root, scope_result, tarball_path, manifest, extra_instructions)
+    packaged = package(root, scope_result, tarball_path, manifest, extra_instructions, read_only_files)
     logger.info(f"Uploading {packaged.summary}")
     prompt = packaged.prompt
 
@@ -456,6 +517,7 @@ async def submit(
             public_file_path=f"{upload_name}.tar.gz",
             # A CI run has nobody to answer questions.
             agent_questions_setting=AgentQuestionsSetting.DISABLED,
+            read_only_files=read_only_files,
         )
 
     try:
@@ -979,30 +1041,6 @@ async def fetch_prompt(task: AgentTask) -> str | None:
     """The prompt ``task`` was started with, its first message, recorded with the task; None when it has none."""
     events, _ = await task.get_events(limit=5, newest_first=False)
     return next((event.content for event in events if event.event_type == EventType.MESSAGE), None)
-
-
-async def language_access(languages: Iterable[str]) -> dict[str, bool | None]:
-    """Whether this account may verify each of ``languages``: None where Aristotle can't say, or doesn't in time."""
-
-    async def check(language: str) -> bool | None:
-        endpoint = LANGUAGE_ACCESS_ENDPOINTS.get(language)
-        if endpoint is None:
-            return None
-        try:
-            async with AristotleRequestClient() as client:
-                has_access = (await client.get(endpoint)).json()["has_access"]
-        except Exception:
-            # Only a log message depends on the answer, so no failure here may stop the command.
-            logger.debug(f"Could not check whether {language} is enabled", exc_info=True)
-            return None
-        return has_access if isinstance(has_access, bool) else None
-
-    asked = list(languages)
-    try:
-        answers = await asyncio.wait_for(asyncio.gather(*map(check, asked)), LANGUAGE_CHECK_SECONDS)
-    except asyncio.TimeoutError:
-        return dict.fromkeys(asked)
-    return dict(zip(asked, answers))
 
 
 async def fetch_declarations(project: Project) -> list[Declaration]:

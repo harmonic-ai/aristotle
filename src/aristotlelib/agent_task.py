@@ -503,6 +503,8 @@ class AgentTask(AristotleObject):
         judged_by: list[AgentTask] | None = None
         # The count under way, which runs beside the loop: no frame or event waits for it.
         counting: asyncio.Future | None = None
+        # Whether the wait has begun the last line of how the task ended.
+        ending_logged = False
 
         def remember(entries: list[str], *, collapse: bool = False) -> None:
             """Keep ``entries`` for the display, the newest num_events; with ``collapse``, not one that repeats the
@@ -576,6 +578,29 @@ class AgentTask(AristotleObject):
 
         def questions_to_hand_back() -> list[Question]:
             return list(watcher.pending) if stop_on_questions and not self.read_only else []
+
+        def log_ending(incomplete_ending: bool) -> None:
+            """Log how the task, in a status of TERMINAL_STATUSES, ended and what to do next; COMPLETE_WITH_ERRORS only
+            with ``incomplete_ending``."""
+            nonlocal ending_logged
+            level = logging.INFO
+            if self.status in ENDED_BADLY:
+                if self.budget_failure_reason is not None and self.output_summary:
+                    # Billing's message to the owner, which the summary carries.
+                    logger.info(self.output_summary)
+                ending = ending_notice(
+                    self.status, self.project_id, self.read_only or not resumable, resume, self.budget_failure_reason
+                )
+                level = logging.ERROR if self.status == TaskStatus.FAILED else logging.INFO
+            elif self.status == TaskStatus.COMPLETE:
+                ending = "Task complete!"
+            elif incomplete_ending:
+                ending = INCOMPLETE_ENDING
+            else:
+                return
+            # Its last line, with what to do next, which an interrupt once it has begun doesn't say again.
+            ending_logged = True
+            logger.log(level, ending)
 
         # Show initial status before events start streaming
         show_progress()
@@ -670,19 +695,8 @@ class AgentTask(AristotleObject):
             show_progress()
             close_display()
 
-            if self.status in ENDED_BADLY:
-                if self.budget_failure_reason is not None and self.output_summary:
-                    # Billing's message to the owner, which the summary carries.
-                    logger.info(self.output_summary)
-                notice = ending_notice(
-                    self.status, self.project_id, self.read_only or not resumable, resume, self.budget_failure_reason
-                )
-                (logger.error if self.status == TaskStatus.FAILED else logger.info)(notice)
-            elif self.status == TaskStatus.COMPLETE:
-                logger.info("Task complete!")
-            elif self.status == TaskStatus.COMPLETE_WITH_ERRORS:
-                if _incomplete_ending:
-                    logger.info(INCOMPLETE_ENDING)
+            if self.status in TERMINAL_STATUSES:
+                log_ending(_incomplete_ending)
             elif self.status == TaskStatus.QUEUED:
                 logger.error(
                     "The event stream ended before the run started.\n"
@@ -714,16 +728,16 @@ class AgentTask(AristotleObject):
             logger.error(f"The task could not be followed: {str(e).rstrip('.')}.{next_step('try again')}")
         except (KeyboardInterrupt, asyncio.CancelledError):
             close_display()
-            # Ctrl-C arrives as a cancellation on Python 3.11+; either way the run carries on server-side.
-            if self.status != TaskStatus.QUEUED:
-                logger.info(
-                    f"Task {self.agent_task_id} is still running.\n{follow_hint(self.project_id, self.read_only, carry_on)}"
-                )
-            elif not await self._refreshed_within(INTERRUPT_REFRESH_SECONDS):
+            # Ctrl-C arrives as a cancellation on Python 3.11+; either way a live run carries on server-side.
+            if self.status == TaskStatus.QUEUED and not await self._refreshed_within(INTERRUPT_REFRESH_SECONDS):
                 logger.info(
                     f"Task {self.agent_task_id} has not finished; its current status could not be checked.\n"
                     f"{follow_hint(self.project_id, self.read_only, carry_on)}"
                 )
+            elif self.status in TERMINAL_STATUSES:
+                # A refresh saw it end before the wait could say so.
+                if not ending_logged:
+                    log_ending(_incomplete_ending)
             elif self.status == TaskStatus.QUEUED:
                 logger.info(
                     f"Task {self.agent_task_id} is still queued.\n{queued_notice(self.project_id, self.read_only, carry_on)}"

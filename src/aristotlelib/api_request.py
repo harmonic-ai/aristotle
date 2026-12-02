@@ -73,6 +73,13 @@ KEY_BUSY_DETAIL = "A request with this Idempotency-Key is still in progress"
 BILLING_UNAVAILABLE = "BILLING_UNAVAILABLE"
 # The detail code of the 409 for a run of an organization still setting up, before Aristotle acts on it.
 SIGNUP_GRANT_PENDING = "SIGNUP_GRANT_PENDING"
+# The detail code of the 429 for a run that lists more read-only Lean files than are left of the account's hourly
+# budget, which a retry within the hour meets again.
+READ_ONLY_FILE_BUDGET = "read_only_file_budget"
+# Says what that 429 means when it carries no message of its own: with a Retry-After, for the hour; without one, for
+# a request listing more files than any hour admits.
+READ_ONLY_FILE_BUDGET_FALLBACK = "The account has used up its hourly budget of read-only Lean files."
+READ_ONLY_FILE_BUDGET_EXCEEDED_FALLBACK = "The request lists more read-only Lean files than an hour's budget admits."
 # Prefix of the project-limit 429 detail from servers that refuse runs over the limit; PROJECT_LIMIT_FALLBACK replaces it.
 LEGACY_PROJECT_LIMIT_DETAIL = "Too many inflight requests"
 # How the 429 details for the limit on runs in progress or queued begin; any other 429 is a limit on requests.
@@ -485,6 +492,16 @@ class AristotleNotFoundError(AristotleAPIError):
     def __reduce__(self) -> tuple[type["AristotleNotFoundError"], tuple[str, str, int | None, str]]:
         """Rebuilds from the constructor's arguments; args holds only the message."""
         return type(self), (self.kind, self.object_id, self.status_code, str(self))
+
+
+class ReadOnlyFileBudgetError(AristotleAPIError):
+    """A 429 refusing a request's read-only Lean files over the account's hourly budget of them: ``retry_after`` is the
+    seconds its Retry-After asks to wait for an hour that admits the request, or None where no hour can, as for a
+    request listing more files than the whole budget."""
+
+    def __init__(self, message: str, retry_after: float | None = None):
+        super().__init__(message, status_code=429, error_code=READ_ONLY_FILE_BUDGET)
+        self.retry_after = retry_after
 
 
 class AristotleProjectLimitError(AristotleAPIError):
@@ -1034,6 +1051,10 @@ def _server_status_error(error: httpx.HTTPStatusError, redact: Callable[[str], s
     if not error_message:
         error_message = error.response.reason_phrase or "no detail"
 
+    if error.response.status_code == 429 and error_code == READ_ONLY_FILE_BUDGET:
+        wait = _retry_after(error.response)
+        fallback = READ_ONLY_FILE_BUDGET_FALLBACK if wait is not None else READ_ONLY_FILE_BUDGET_EXCEEDED_FALLBACK
+        return ReadOnlyFileBudgetError(worded or fallback, wait)
     if error.response.status_code == 429:
         detail = _json_detail(error.response)
         # Only a request that starts a run can meet the limit on runs, and only a POST starts one.
@@ -1203,7 +1224,11 @@ class _Failure:
             # progress, any request with the per-second limit's 429 while authenticating it, before any handler runs,
             # and a run with BILLING_UNAVAILABLE's 503 before creating anything.
             self.key_busy = status == 409 and keyed and (detail or "").startswith(KEY_BUSY_DETAIL)
-            self.rate_limited = status == 429 and not isinstance(self.status_error, AristotleProjectLimitError)
+            self.rate_limited = (
+                status == 429
+                and not isinstance(self.status_error, AristotleProjectLimitError)
+                and code != READ_ONLY_FILE_BUDGET
+            )
             billing_unavailable = status == 503 and code == BILLING_UNAVAILABLE
             self.refused = status == 402 or (status == 409 and code == SIGNUP_GRANT_PENDING)
             self.unsent = self.key_busy or self.rate_limited or billing_unavailable

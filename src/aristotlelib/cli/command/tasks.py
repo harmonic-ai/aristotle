@@ -5,14 +5,18 @@ from aristotlelib.agent_task import AgentTask, task_status_label
 from aristotlelib.api_request import AristotleAPIError
 from aristotlelib.cli.api_action import (
     PROJECT_REFERENCE_HELP,
+    TASK_ID_PREFIX_MIN_LENGTH,
     APIAction,
     print_json,
     project_from_reference,
     raise_for_pagination_key,
 )
+from aristotlelib.cli.table import cell_text, one_line, print_table, shown_ids
 from aristotlelib.date_utils import format_relative_time
-from aristotlelib.printable import print_line
 from aristotlelib.results import TaskPage
+
+PROMPT_WIDTH = 80
+"""The most of a prompt the table shows, at a terminal or piped; `--json` has it whole."""
 
 
 class TasksAction(APIAction):
@@ -50,6 +54,11 @@ class TasksAction(APIAction):
             action="store_true",
             help="Print the tasks as JSON instead of a table.",
         )
+        self.parser.add_argument(
+            "--full-ids",
+            action="store_true",
+            help="Show each id in full.",
+        )
 
     def preflight(self, args: argparse.Namespace) -> int | None:
         if not 1 <= args.limit <= 100:
@@ -72,22 +81,22 @@ class TasksAction(APIAction):
             logging.info("No tasks found.")
             return
         else:
-            self._print_table(tasks)
+            self._print_table(tasks, args.full_ids)
 
         if pagination_key:
             logging.info(f"\nPagination key for next page: {pagination_key}")
 
     @staticmethod
-    def _print_table(tasks: list[AgentTask]) -> None:
-        print(f"{'ID':<36} {'CREATED':<20} {'NAME':<30} {'STATUS':<15}")
-        print("-" * 105)
-
-        for task in tasks:
-            task_id = task.agent_task_id
-            created = format_relative_time(task.created_at)
-            name = task.description or "-"
-            if len(name) > 30:
-                name = name[:27] + "..."
-            status = task_status_label(task.status)
-
-            print_line(f"{task_id:<36} {created:<20} {name:<30} {status:<15}")
+    def _print_table(tasks: list[AgentTask], full_ids: bool) -> None:
+        ids = [task.agent_task_id for task in tasks]
+        shown = shown_ids(ids, TASK_ID_PREFIX_MIN_LENGTH, full_ids)
+        rows = [
+            (
+                shown_id,
+                format_relative_time(task.created_at),
+                one_line(cell_text(task.description or "-"), PROMPT_WIDTH),
+                task_status_label(task.status),
+            )
+            for shown_id, task in zip(shown, tasks)
+        ]
+        print_table(("ID", "CREATED", "NAME", "STATUS"), rows, cuttable={2})

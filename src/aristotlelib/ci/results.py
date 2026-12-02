@@ -1,10 +1,12 @@
 """Classification of a run's declarations into a build verdict."""
 
 import dataclasses
+from collections.abc import Collection, Mapping
 from enum import Enum
 
 from aristotlelib.agent_task import BudgetFailureReason
-from aristotlelib.ci.manifest import RequestedProperty
+from aristotlelib.ci import statements
+from aristotlelib.ci.manifest import Kind, RequestedProperty
 from aristotlelib.declaration import Declaration, DeclarationFailureReason, DeclarationStatus, DeclarationType
 from aristotlelib.exit_codes import (
     EXIT_INFRASTRUCTURE_ERROR,
@@ -12,6 +14,7 @@ from aristotlelib.exit_codes import (
     EXIT_SUCCESS,
     EXIT_VERIFICATION_FAILED,
 )
+from aristotlelib.printable import on_one_line
 from aristotlelib.project import download_artifacts_hint
 
 
@@ -56,6 +59,7 @@ FAILURE_REASON_LABELS = {
     DeclarationFailureReason.PROOF_CHECK_FAILED: "the proof no longer checks; re-run to re-prove",
     DeclarationFailureReason.INCOMPLETE: "incomplete",
     DeclarationFailureReason.CANCELED: "cancelled",
+    DeclarationFailureReason.STATEMENT_CHECK_FAILED: "its statement doesn't build",
 }
 
 
@@ -138,6 +142,9 @@ PROOF_CHECK_FAILED_REASON = (
 )
 """Why a property whose proof no longer checks has no verdict."""
 
+STATEMENT_CHECK_FAILED_REASON = "At the end of the run, Aristotle found that its statement doesn't build."
+"""Why a property whose Lean statement didn't build when its run ended has no verdict."""
+
 TIME_BUDGET_REASON = "The time budget ran out before Aristotle checked the run's results."
 """Why the property results of a run that hit this job's time budget after it started are unchecked."""
 
@@ -184,15 +191,21 @@ class PropertyResult:
     """The manifest's ``assumptions`` for the property, under which its verdict holds; None when it states none."""
     expect_refuted: bool = False
     """The manifest expects a counterexample: a refutation passes and a proof fails."""
+    statement_failure: statements.Failure | None = None
+    """Why a ``lean`` property fails whatever its verdict, in a run whose results were checked: its committed statement
+    no longer builds, or what the run registered isn't that statement; None for any other property, or result."""
 
     @property
     def passed(self) -> bool:
-        """A checked verdict the manifest wants: a proof, or a refutation it expects."""
-        return self.refuted if self.expect_refuted else self.proved
+        """A checked verdict the manifest wants, on the statement it names: a proof, or a refutation it expects."""
+        return self.statement_failure is None and (self.refuted if self.expect_refuted else self.proved)
 
     @property
     def failed(self) -> bool:
-        """A checked verdict the manifest doesn't want: a refutation, or a proof of a property it expects refuted."""
+        """A checked verdict the manifest doesn't want: a refutation, or a proof of a property it expects refuted; or a
+        ``lean`` property's statement_failure, whatever its verdict."""
+        if self.statement_failure is not None:
+            return True
         return self.proved if self.expect_refuted else self.refuted
 
     @property
@@ -214,12 +227,16 @@ class PropertyResult:
     def label(self) -> str:
         if self.declaration is None:
             return self._unregistered_label
+        if self.statement_failure is not None:
+            return self.statement_failure.label
         return self._expectation_label or status_label(self.declaration.status)
 
     @property
     def result_label(self) -> str:
         if self.declaration is None:
             return self._unregistered_label
+        if self.statement_failure is not None:
+            return self.statement_failure.label
         if expectation := self._expectation_label:
             return expectation
         label = result_label(self.declaration)
@@ -247,6 +264,16 @@ class PropertyResult:
         return None if self.declaration is None else failure_reason_label(self.declaration)
 
     @property
+    def build_errors(self) -> list[str]:
+        """Lean's errors, a line each, for a statement Aristotle found doesn't build, by its failure reason, where no
+        statement_failure already gives them."""
+        if self.declaration is None or self.statement_failure is not None:
+            return []
+        if self.declaration.failure_reason != DeclarationFailureReason.STATEMENT_CHECK_FAILED:
+            return []
+        return [line.strip() for line in (self.declaration.failure_message or "").splitlines() if line.strip()]
+
+    @property
     def description(self) -> str | None:
         """What the run said of the property, else what the manifest asked for."""
         if self.declaration is not None and self.declaration.description:
@@ -256,19 +283,19 @@ class PropertyResult:
     @property
     def artifact_paths(self) -> list[str]:
         """The files Aristotle linked to a property that fails as refuted, such as its counterexample's trace; none
-        for any other."""
-        if self.declaration is None or not (self.failed and self.refuted):
+        for any other, such as a ``lean`` one with a statement_failure."""
+        if self.declaration is None or self.statement_failure is not None or not (self.failed and self.refuted):
             return []
         return self.declaration.artifact_paths
 
 
 def artifact_lines(result: PropertyResult) -> list[str]:
-    """``result``'s artifact_paths under "Artifacts:", one a line, then the command that downloads them, as
-    download_artifacts_hint() gives it; none without."""
+    """``result``'s artifact_paths under "Artifacts:", one a line, each kept to it by on_one_line(), then the command
+    that downloads them, as download_artifacts_hint() gives it; none without."""
     if result.declaration is None or not result.artifact_paths:
         return []
     hint = download_artifacts_hint(result.declaration.project_id, result.artifact_paths) or ""
-    return ["Artifacts:", *(f"  {path}" for path in result.artifact_paths), *hint.splitlines()]
+    return ["Artifacts:", *(f"  {on_one_line(path)}" for path in result.artifact_paths), *hint.splitlines()]
 
 
 def _reported_properties(declarations: list[Declaration]) -> list[Declaration]:
@@ -329,13 +356,17 @@ class RunResults:
         never_started: bool = False,
         out_of_budget: bool = False,
         stopped_summary: str | None = None,
+        committed: Mapping[str, str] | None = None,
+        changed_files: Collection[str] = (),
     ) -> "RunResults":
         """Build results from a run's declarations.
 
         With ``requested``, the verdict is each requested property, matched by declaration id among the registered,
         unwithdrawn properties, in that order, and every other such property is a suggestion. Without it, the verdict
         is every registered, unwithdrawn property. Every property of a run that ran out of budget or time is unchecked,
-        and every proof of one that failed or was cancelled.
+        and every proof of one that failed or was cancelled. A ``lean`` property fails, whatever its checked verdict,
+        as statements.failure() says, by ``committed``, which maps the run's read-only files to their committed text,
+        and ``changed_files``, those of them the run published changed.
         """
         reported = _reported_properties(declarations)
 
@@ -343,6 +374,18 @@ class RunResults:
             # A failed or cancelled run never checked its proofs; a refutation it reported still counts.
             stopped = task_failed or canceled
             return out_of_budget or timed_out or (stopped and declaration is not None and proved(declaration))
+
+        def statement_failure(p: RequestedProperty, declaration: Declaration | None) -> statements.Failure | None:
+            if p.kind is not Kind.LEAN or declaration is None or unchecked(declaration):
+                return None
+            # A run that failed or was cancelled may have stopped before it registered the statement as it meant to.
+            if (task_failed or canceled) and not refuted(declaration):
+                return None
+            assert p.file is not None
+            texts = committed or {}
+            relied_on = statements.with_imports({p.file: texts[p.file]}, texts.get) if p.file in texts else {}
+            changed = [file for file in relied_on if file in changed_files]
+            return statements.failure(p, declaration, texts.get(p.file), changed)
 
         if requested is None:
             properties = [PropertyResult(d.name, d, unchecked=unchecked(d)) for d in reported]
@@ -354,12 +397,13 @@ class RunResults:
                 PropertyResult(
                     p.id,
                     registered.get(p.id),
-                    p.statement,
+                    f"{p.statement} in {p.file}" if p.kind is Kind.LEAN else p.statement,
                     never_started=never_started,
                     cut=out_of_budget or task_failed or canceled or (timed_out and not never_started),
                     unchecked=unchecked(registered.get(p.id)),
                     assumptions=p.assumptions,
                     expect_refuted=p.expect_refuted,
+                    statement_failure=statement_failure(p, registered.get(p.id)),
                 )
                 for p in requested
             ]
@@ -480,7 +524,7 @@ class RunResults:
             return (
                 "A CI run takes no reply, whatever its summary says: answer them in the manifest, in a property's "
                 "statement or its `assumptions`, the place for an `sva` property's answers, or in the code they "
-                "concern, and run again."
+                "concern, the only place for a `lean` property's, and run again."
             )
         return "Put the answers in --instructions (ARISTOTLE_INSTRUCTIONS) and run again."
 
@@ -502,12 +546,13 @@ class RunResults:
         return len(self.properties)
 
     def summary_line(self) -> str:
-        """The counts in the words `show` uses, deliberate counterexamples and unexpected proofs apart: proved,
-        refuted, in progress, unresolved, not registered, unknown, and unchecked, with how many of those are
-        refutations and proofs. In progress counts only IN_PROGRESS, so a property missing from the results doesn't read
-        as work still going."""
+        """The counts in the words `show` uses, deliberate counterexamples, unexpected proofs and each kind of ``lean``
+        statement_failure apart: proved, refuted, in progress, unresolved, not registered, unknown, and unchecked, with
+        how many of those are refutations and proofs. In progress counts only IN_PROGRESS, so a property missing from
+        the results doesn't read as work still going."""
         expected = sum(p.expect_refuted for p in self.passed)
-        unexpected = sum(p.expect_refuted for p in self.failed)
+        statement_failures = [p.statement_failure.label for p in self.failed if p.statement_failure is not None]
+        unexpected = sum(p.expect_refuted and p.statement_failure is None for p in self.failed)
         unchecked = [p.declaration for p in self.properties if p.unchecked_verdict and p.declaration]
         settled = [p for p in self.without_verdict if not (p.unchecked_verdict and p.declaration)]
         in_progress = sum(
@@ -521,9 +566,12 @@ class RunResults:
         line = f"{len(self.passed) - expected} proved, "
         if expected:
             line += f"{expected} refuted as expected, "
-        line += f"{len(self.failed) - unexpected} refuted, "
+        line += f"{len(self.failed) - unexpected - len(statement_failures)} refuted, "
         if unexpected:
             line += f"{unexpected} unexpectedly proved, "
+        for label in (statements.STATEMENT_DOES_NOT_BUILD, statements.NOT_THE_COMMITTED_STATEMENT):
+            if count := statement_failures.count(label):
+                line += f"{count} {label}, "
         line += f"{in_progress} in progress"
         for count, word in ((unresolved, "unresolved"), (not_registered, "not registered"), (unknown, "unknown")):
             if count:

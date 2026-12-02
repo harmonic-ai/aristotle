@@ -1,6 +1,7 @@
 """Tests for aristotlelib.cli.controller module."""
 
 import argparse
+import asyncio
 import contextlib
 import io
 import logging
@@ -15,7 +16,7 @@ import httpx
 import pytest
 
 from aristotlelib import api_request, progress_utils
-from aristotlelib.cli import controller
+from aristotlelib.cli import api_action, controller
 from aristotlelib.cli.api_action import APIAction
 from aristotlelib.cli.ci_setup import SetupAction
 from aristotlelib.cli.command import ci as ci_command
@@ -856,6 +857,46 @@ def test_a_message_is_logged_even_when_stdout_cannot_be_flushed(monkeypatch):
     handler.emit(logging.LogRecord("aristotle", logging.INFO, __file__, 1, "Pagination key", None, None))
 
     assert stderr.getvalue() == "Pagination key\n"
+
+
+def _record(message: str) -> logging.LogRecord:
+    return logging.LogRecord("aristotle", logging.INFO, __file__, 1, message, None, None)
+
+
+def test_the_first_message_logged_while_an_interrupt_is_handled_starts_below_the_echoed_ctrl_c():
+    stderr = io.StringIO()
+    handler = _AfterStdoutHandler(stderr)
+
+    handler.handle(_record("Saved the project's files to out.tar.gz"))
+    try:
+        raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        handler.handle(_record("Task t-1 is still running."))
+        handler.handle(_record("Cancel it with: aristotle cancel p-1"))
+
+    assert stderr.getvalue() == (
+        "Saved the project's files to out.tar.gz\n\nTask t-1 is still running.\nCancel it with: aristotle cancel p-1\n"
+    )
+    # The line is ended: the command adds no newline as it exits.
+    assert api_action.interrupt_newline() == ""
+
+
+def test_a_message_logged_while_a_cancellation_is_handled_after_a_wait_starts_below_the_echoed_ctrl_c():
+    """As Ctrl-C reaches a wait from Python 3.11, whose message follows a refresh."""
+    stderr = io.StringIO()
+    handler = _AfterStdoutHandler(stderr)
+
+    async def interrupted() -> None:
+        try:
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError
+        except asyncio.CancelledError:
+            await asyncio.sleep(0)
+            handler.handle(_record("Task t-1 is still queued."))
+
+    asyncio.run(interrupted())
+
+    assert stderr.getvalue() == "\nTask t-1 is still queued.\n"
 
 
 class _ClosedPipe(io.StringIO):

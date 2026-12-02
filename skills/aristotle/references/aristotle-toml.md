@@ -22,15 +22,21 @@ assumptions = "rst_n is held low for at least 64 cycles after power-up."
 [requested_properties.fifo_push_no_ub]
 kind = "c_function_no_ub"
 identifier = "fifo_push"                 # a C function that must have no undefined behavior
+
+[requested_properties.fifo_no_underflow]
+kind = "lean"
+file = "Spec/Property.lean"              # the file Aristotle published the statement in, committed unchanged
+identifier = "Fifo.fifo_no_underflow"    # the statement's Lean name
 ```
 
 | Key | Meaning |
 |---|---|
 | `[requested_properties.<id>]` | One property; at least one is required. The id uses letters, digits, `_` and `-`, names the test that reports the property, and should stay the same from run to run. |
-| `kind` | Required: `natural_language`, `sva` or `c_function_no_ub`. |
+| `kind` | Required: `natural_language`, `sva`, `c_function_no_ub` or `lean`. |
 | `property` | The statement in plain language. Only for `natural_language`. |
-| `identifier` | One name without spaces. For `sva`, the labelled concurrent assertion that must hold (`<label>: assert property (...)`), named by its label, optionally after its module; state an immediate assertion (`assert #0`, `assert final`) or an unlabelled one as `natural_language`. For `c_function_no_ub`, the C function that must have no undefined behavior. |
-| `assumptions` | Optional: what the property is checked under, in plain language, such as an answer to one of Aristotle's questions; the only place for one on an `sva` property. The log shows it with the verdict. |
+| `identifier` | One name without spaces. For `sva`, the labelled concurrent assertion that must hold (`<label>: assert property (...)`), named by its label, optionally after its module; state an immediate assertion (`assert #0`, `assert final`) or an unlabelled one as `natural_language`. For `c_function_no_ub`, the C function that must have no undefined behavior. For `lean`, the name of a Lean statement Aristotle published, as `aristotle property` shows it. |
+| `file` | Only for `lean`, and required: the file Aristotle published the statement in, by its path from the folder the run checks, with `/` between folders. See [Lean statements](#lean-statements). |
+| `assumptions` | Optional: what the property is checked under, in plain language, such as an answer to one of Aristotle's questions; the only place for one on an `sva` property, and not allowed on a `lean` one, whose statement states its own. The log shows it with the verdict. |
 | `check.max_wall_time_seconds` | The time budget in whole seconds, from 1 to 604800. `--timeout` (in minutes) overrides it. The default is 60 minutes. |
 | `expect` | Optional, and only `"refuted"`: a deliberate counterexample. A refutation passes (`refuted, as expected`), and a proof fails (`unexpectedly proved: update the manifest`), usually because the bug was fixed. |
 | `repo_id`, `check.max_cost_dollars`, `check.enable_proof_repair`, `property_result_id` | Accepted but not yet enforced. |
@@ -45,7 +51,10 @@ Each manifest property gets one result under its id:
 
 - `PASS`: proved, or, with `expect = "refuted"`, refuted.
 - `FAIL`: refuted, or, with `expect = "refuted"`, proved. The log gives the source line,
-  the property and the run's summary, which usually describes the counterexample.
+  the property and the run's summary, which usually describes the counterexample. A `lean` property also fails,
+  whatever its verdict, as `not the committed statement` when the run registered another name or file under its id,
+  or less than the whole declaration, or published its file or a file it imports changed, and as
+  `statement doesn't build` when Aristotle reports that the statement no longer builds against the code.
 - `SKIP`, with no verdict, and why: in progress (the run finished without checking it, or the time budget ran out
   with the run left going); unresolved (the run ended short of it, by failing, running out of budget, being cancelled
   (as `aristotle ci` does when its time budget runs out) or finishing without completing the request (as when
@@ -61,7 +70,8 @@ on every run, add it to the manifest.
 `--fail-on` decides what fails the build:
 
 - `failure`, the default: a `FAIL`, no property in the manifest proved or refuted, or a run Aristotle stopped for
-  decisions only the user can make. When the build passes with properties that have no verdict, the log names them.
+  decisions only the user can make. When the build passes with properties that have no verdict, the log names them,
+  up to 100, and counts the rest.
 - `no-verdict`: also any property with no verdict: in progress, unresolved or unchecked. `unresolved` is its old name,
   still accepted.
 - `never`: exits 0 once a run finishes.
@@ -71,12 +81,16 @@ The exit codes:
 - 0: the build passes.
 - 1: the verdicts failed the build, or Aristotle stopped the run for decisions only the user can make, which the
   run's summary in the log lists.
-- 2: no manifest, an invalid one, or an unusable upload (over 100 MB, or nothing to verify in it).
+- 2: no manifest, an invalid one, an unusable upload (over 100 MB, or nothing to verify in it), a tracked file the
+  step can't read (3 on Windows, where a file another program holds open gives the same error), a `lean` property's
+  file that can't go up as committed, a run Aristotle refuses over one, or a run that lists more read-only Lean files
+  than an hour's budget admits.
 - 3: the run failed, was cancelled elsewhere, or ran out of budget or time, or Aristotle couldn't be reached.
 - 5: no API key, a rejected one, or one that can't be sent: blank, or holding a space, a control or a non-ASCII
   character.
-- 6: no run slot freed up in time, or the organization doesn't have the credits to start a run: once they're bought
-  on the billing page the message names, run it again.
+- 6: no run slot freed up in time, the account has used up its hourly budget of read-only Lean files, which a run
+  after the hour gets past, or the organization doesn't have the credits to start a run: once they're bought on the
+  billing page the message names, run it again.
 - 7: the response to creating the run was lost and the run couldn't be found: check `aristotle list` before running
   again.
 
@@ -138,15 +152,46 @@ level for `aristotle review`. Aristotle uses it as the build configuration, and 
   user wrote it. The dry run then says `Using the Verilog filelist committed at aristotle.f` and lists what goes up.
   Changes to a tracked one go up as they are on disk, without staging.
 
+## Lean statements
+
+Aristotle doesn't verify Lean you write, but a statement it published is the exception: a `lean` property asks
+every run to prove exactly that statement, while the other kinds are formalized afresh each time.
+
+- `aristotle ci setup` writes a `lean` property for each statement its run published, and saves the file that holds
+  it under the folder the run checks, with the files in its folder that it imports, such as `Spec/Setup.lean`. It names
+  them in its `git add` line: commit those with the manifest, unchanged, and not the rest of the run's download.
+- Never edit those files, or write a `lean` property for Lean you or the user wrote: an edited statement is Lean you
+  wrote, which Aristotle doesn't verify. To state a property differently, use another kind, or a statement from a new
+  run that `ci setup --from` saves.
+- Before the upload, `aristotle ci` exits 2 when a `lean` property's file, or a file of its folder that it imports,
+  isn't in the checkout, isn't tracked by git, is held back by an ignore rule, is a link or in a folder that is one,
+  or isn't UTF-8. `--dry-run` lists the files the run is asked to leave as they are: those and the committed files of
+  their folder they import, never an interface Aristotle generates.
+
 ## Creating a manifest
 
 - Write it by hand in the format above, then run `aristotle ci --dry-run`.
-- `aristotle ci setup --from <project-id>` writes one from a finished project's properties, under the ids Aristotle
-  chose, with a note above each saying what that run found. It writes `expect = "refuted"` for a property Aristotle
-  says shows its counterexample on purpose: confirm each with the user. The note also flags a statement that may
-  depend on that project's run, such as one mentioning "the input contract", or one fixing a parameter to a number
-  the code never sets: check those. It refuses to replace an existing manifest unless you pass `--force`. From a
-  subfolder it writes the manifest `aristotle ci` reads there, else a new one in that folder.
+- `aristotle ci setup --from <project-id>` writes one from a finished project's properties, under the ids Aristotle or
+  the manifest chose, with a note above each saying what that run found. A property it writes from a description is a
+  `lean` property where that project's run published its statement, and where that run published a `lean` property's
+  file, it saves that file as published. From a project `aristotle ci setup` started, it writes `assumptions`, and
+  `expect = "refuted"` for a counterexample shown on purpose, from the sentences that run asks Aristotle to end a
+  description with. From a project `aristotle ci` ran, it copies the manifest that run checked, from the project's
+  files, with each property's kind, `assumptions` and `expect`, noting one the project has nothing under, which the run
+  may never have reached or a run removed, one marked `expect = "refuted"` that the run proved, or a `lean` one whose
+  committed statement the run reports no longer builds, either of which `aristotle ci` fails on, and one a later run
+  changed, which may have restated it: compare that one with Aristotle's description in its note. When those files don't
+  hold that manifest, it says so and writes from the descriptions. A run recorded before `aristotle ci` recorded
+  expectations vouches only for the properties, so it warns that each `expect` it copies may not be that run's, and
+  writes from the descriptions where the files hold that manifest with differing `expect`. Any other project's run, such
+  as one `aristotle submit` started, isn't asked for those sentences, so from one it writes them only where a
+  description happens to end that way. Confirm each `expect = "refuted"` it writes with the user. The note also flags a
+  statement, other than a `lean` property's, that may depend on that project's run, such as one mentioning "the input
+  contract", or one fixing a parameter to a number the code never sets, and one written from a description whose file
+  the repository doesn't have: check those. It refuses to replace an existing manifest, or a saved statement's file that
+  differs from the published one or is a symbolic link, unless you pass `--force`, and stops, even with it, where a
+  folder on a statement file's path is a symbolic link. From a subfolder it writes the manifest `aristotle ci` reads
+  there, else a new one in that folder.
 - `aristotle ci setup` with no `--from` starts a run that proposes properties and asks questions, at an interactive
   terminal only.
 

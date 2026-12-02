@@ -850,6 +850,71 @@ def test_a_file_swapped_for_a_link_before_it_is_opened_is_refused_not_followed(n
     )
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["file", "link"])
+@pytest.mark.parametrize(
+    ("code", "named"), [(errno.EACCES, True), (errno.ENOSPC, False)], ids=["permission", "no space"]
+)
+def test_a_permission_error_copying_a_file_names_it_and_a_full_disk_does_not(
+    tmp_path: Path, code: int, named: bool, linked: bool
+):
+    """A read raises it naming no file, as Windows does for a file another process has locked part of; a full disk is
+    the archive's, not the file's. A link's target's is named by the link, the tracked path."""
+    (tmp_path / "a.sv").write_text("module a; endmodule\n")
+    path = tmp_path / ("notes" if linked else "a.sv")
+    if linked:
+        _symlink(path, "a.sv")
+    with (
+        tarfile.open(tmp_path / "out.tar", "w") as tar,
+        patch("tarfile.copyfileobj", side_effect=OSError(code, os.strerror(code))),
+        pytest.raises(OSError) as raised,
+    ):
+        if linked:
+            add_symlinked_file(tar, path, "notes", {file_identity(os.stat(path))})
+        else:
+            add_file(tar, path, "a.sv", os.lstat(path))
+
+    assert raised.value.errno == code
+    assert raised.value.filename == (str(path) if named else None)
+
+
+def _windows_error(winerror: int | None) -> PermissionError:
+    """The PermissionError Windows raises with ``winerror``, None for one os.open() or a read raises from the C
+    library's EACCES; elsewhere OSError keeps no winerror, so it is set."""
+    error = PermissionError(errno.EACCES, "Permission denied", "rtl\\fifo.sv")
+    error.winerror = winerror
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "unreadable"),
+    [
+        pytest.param(
+            PermissionError(errno.EACCES, "Permission denied", "fifo.sv"),
+            True,
+            id="denied",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Windows gives every OSError a winerror"),
+        ),
+        pytest.param(_windows_error(5), True, id="Windows access denied"),
+        pytest.param(_windows_error(32), False, id="Windows sharing violation"),
+        pytest.param(_windows_error(33), False, id="Windows lock violation"),
+        pytest.param(_windows_error(None), False, id="Windows EACCES"),
+        pytest.param(FileNotFoundError(errno.ENOENT, "No such file or directory", "fifo.sv"), False, id="missing"),
+    ],
+)
+def test_only_a_file_its_permissions_keep_from_being_read_is_unreadable(error: OSError, unreadable: bool):
+    """On Windows, os.open() and reads give EACCES with no Windows error for a file another process holds, as for
+    one it may not read."""
+    assert local_file_utils.is_unreadable(error) is unreadable
+
+
+@pytest.mark.parametrize("winerror", [None, 32, 33])
+def test_a_file_another_process_may_hold_on_windows_advises_a_retry_once_it_is_closed(winerror: int | None):
+    assert local_file_utils.archive_error(_windows_error(winerror)) == (
+        "Could not archive rtl\\fifo.sv: Permission denied. If another program has the file open, try again once it "
+        "closes it."
+    )
+
+
 @NO_FOLLOW
 def test_a_file_replaced_by_another_before_it_is_opened_goes_in_only_where_the_open_refuses_a_link(
     no_follow, tmp_path, monkeypatch
@@ -1242,6 +1307,56 @@ def test_a_folder_that_git_ignores_gets_only_its_own_gitignore(tmp_path):
     files = _write(project, "top.sv", "run.log", "wave.vcd")
 
     assert gitignored_files(project, files) == {Path("run.log")}
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="POSIX permissions, as a non-root user")
+@pytest.mark.parametrize("ignored_by_git", [False, True], ids=["outside a work tree", "in a folder git ignores"])
+@pytest.mark.parametrize("locked", ["the folder it links into", "the file it links to", "the file itself"])
+def test_a_top_level_gitignore_that_cant_be_read_is_refused(tmp_path, ignored_by_git: bool, locked: str):
+    """Going on without its rules could upload the files they leave out."""
+    project = tmp_path / "repo" / "scratch" if ignored_by_git else tmp_path / "project"
+    project.mkdir(parents=True)
+    if ignored_by_git:
+        _repository(tmp_path / "repo")
+        (tmp_path / "repo" / ".gitignore").write_text("scratch/\n")
+    target = tmp_path / "elsewhere" / "rules"
+    target.parent.mkdir()
+    target.write_text("*.vcd\n")
+    gitignore = project / ".gitignore"
+    if locked == "the file itself":
+        gitignore.write_text("*.vcd\n")
+    else:
+        gitignore.symlink_to(target)
+    sealed = {"the folder it links into": target.parent, "the file it links to": target}.get(locked, gitignore)
+    files = _write(project, "wave.vcd", "top.sv")
+    sealed.chmod(0o600 if sealed.is_dir() else 0o000)
+    try:
+        with pytest.raises(LeanProjectError) as info:
+            gitignored_files(project, files)
+    finally:
+        sealed.chmod(0o700)
+
+    assert (
+        str(info.value)
+        == f"Can't read {project / '.gitignore'}, which holds the folder's ignore rules: Permission denied."
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("target", ["nowhere", ".gitignore"], ids=["broken", "a loop"])
+def test_a_top_level_gitignore_that_links_to_no_file_is_none(tmp_path, target: str):
+    (tmp_path / ".gitignore").symlink_to(tmp_path / target)
+    files = _write(tmp_path, "wave.vcd", "top.sv")
+
+    assert gitignored_files(tmp_path, files) == set()
+
+
+def test_a_top_level_gitignore_windows_cant_resolve_is_none(tmp_path):
+    """Windows reports a link to itself as winerror 1921, with errno EINVAL."""
+    error = OSError(errno.EINVAL, "The name of the file cannot be resolved by the system")
+    error.winerror = 1921
+    with patch.object(local_file_utils.os, "stat", side_effect=error):
+        assert load_gitignore_spec(tmp_path) is None
 
 
 def test_in_a_folder_that_git_ignores_a_tracked_file_its_own_gitignore_matches_is_named(tmp_path, caplog):

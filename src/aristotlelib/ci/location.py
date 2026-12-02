@@ -22,8 +22,9 @@ class SourceLocation:
     line: int | None = None
 
 
-def _in_workspace(path: str | None, workspace: Path) -> str | None:
-    """Return ``path`` as a workspace-relative file that exists, or None."""
+def contained(path: str | None) -> str | None:
+    """``path`` as a relative POSIX path, or None when it is empty or could lead out of the workspace: absolute, or
+    climbing with ``..``."""
     if not path:
         return None
 
@@ -32,12 +33,16 @@ def _in_workspace(path: str | None, workspace: Path) -> str | None:
     if strict.anchor or ".." in strict.parts:
         logger.debug(f"Ignoring out-of-workspace declaration path {path!r}")
         return None
+    return PurePosixPath(path).as_posix()
 
-    relative = PurePosixPath(path)
+
+def _in_workspace(path: str | None, workspace: Path) -> str | None:
+    """Return ``path`` as a workspace-relative file that exists, or None."""
+    relative = contained(path)
     # os.path, not pathlib: before 3.14, Path.is_file() raises for a path out of reach.
-    if not os.path.isfile(workspace / relative):
+    if relative is None or not os.path.isfile(workspace / relative):
         return None
-    return relative.as_posix()
+    return relative
 
 
 @functools.lru_cache(maxsize=128)
@@ -109,5 +114,5 @@ def describe(declaration: Declaration, workspace: Path | None = None) -> str | N
 
 
 def reported_path(declaration: Declaration) -> str | None:
-    """The source file, else the generated artifact, without checking that either exists."""
-    return declaration.source_file or declaration.filename or None
+    """The source file, else the generated artifact, as contained() takes each, without checking that either exists."""
+    return contained(declaration.source_file) or contained(declaration.filename)

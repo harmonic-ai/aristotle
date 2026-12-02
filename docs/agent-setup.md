@@ -178,4 +178,6 @@ Print one line for each part. Follow every line that isn't ✓ with the next act
 ✓ means checked, ⚠ means the user has something to do, and ✗ means a step failed. List every User step that is still
 open, such as `/reload-plugins` or `uv tool update-shell`. Then tell the user what they can ask you for, such as "prove
 that this FIFO never overflows". They send their code as it is, whatever its language, and Aristotle says what it can't verify and writes the Lean itself. It
-doesn't verify pure mathematics or Lean: a project with only Lean files runs and verifies nothing. Runs cost money, so you'll confirm with them before starting one.
+doesn't verify pure mathematics or Lean they write: a project with only Lean files runs and verifies nothing. The one
+exception is a Lean statement Aristotle wrote, which `aristotle ci` checks once it's committed unchanged. Runs cost
+money, so you'll confirm with them before starting one.

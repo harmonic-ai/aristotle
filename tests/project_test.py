@@ -1,6 +1,7 @@
 """Tests for aristotlelib.project module."""
 
 import asyncio
+import contextlib
 import copy
 import errno
 import gc
@@ -11,6 +12,7 @@ import logging
 import os
 import pickle
 import re
+import signal
 import socket
 import stat
 import struct
@@ -20,6 +22,7 @@ import tarfile
 import tempfile
 import threading
 import uuid
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -48,6 +51,7 @@ from aristotlelib.local_file_utils import SECRET_FILE_PATTERNS, LeanProjectError
 from aristotlelib.progress_utils import ProgressDisplay
 from aristotlelib.project import (
     ARCHIVE_FILES_HEADER,
+    PROJECT_LOOKUP_LIMIT,
     AgentQuestionsSetting,
     AmbiguousProjectError,
     ArchiveError,
@@ -73,6 +77,7 @@ from tests.conftest import (
     FRAME_ERASE,
     OUT_OF_CREDITS,
     Terminal,
+    cancel_from_the_loop,
     fast_api_clock,
     fstat_on_another_device,
     hard_link,
@@ -233,21 +238,42 @@ def _listed(project_id: str, name: str | None, day: int = 1) -> Project:
     )
 
 
-def _page(projects: list[Project], pagination_key: str | None) -> Mock:
-    body = {"projects": [p.model_dump(mode="json") for p in projects], "pagination_key": pagination_key}
+def _page(projects: list[Project], pagination_key: str | None, **echo: str | None) -> Mock:
+    body = {"projects": [p.model_dump(mode="json") for p in projects], "pagination_key": pagination_key, **echo}
     return Mock(json=Mock(return_value=body))
 
 
-def _serving(*pages: list[Project]) -> AsyncMock:
-    """A request client answering each GET with the next page; every page but the last has a pagination key."""
+def _answers(pages: Sequence[list[Project]]) -> list[Mock]:
+    """A lookup's answers, one per page; every page but the last has a pagination key."""
+    return [_page(page, None if i == len(pages) - 1 else f"key-{i}") for i, page in enumerate(pages)]
+
+
+def _routing(answers: list[Mock], archived: list[Mock], filtering: bool = False) -> AsyncMock:
+    """A request client answering each GET with the next of ``answers``, or, when it asks for archived projects, of
+    ``archived``. A ``filtering`` one echoes the name and id prefix it was sent, as a server that filters by them
+    does."""
+    queues = {False: iter(answers), True: iter(archived)}
+
+    def get(endpoint: str, params: dict) -> Mock:
+        answer = next(queues["archived" in params])
+        if not filtering:
+            return answer
+        echo = {"name": params.get("name"), "id_prefix": params.get("id_prefix")}
+        return Mock(json=Mock(return_value={**answer.json(), **echo}))
+
     client = AsyncMock()
-    client.get = AsyncMock(
-        side_effect=[_page(page, None if i == len(pages) - 1 else f"key-{i}") for i, page in enumerate(pages)]
-    )
+    client.get = AsyncMock(side_effect=get)
     client.rate_limit_refusals = 0
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=None)
     return client
+
+
+def _serving(*pages: list[Project], archived: Sequence[list[Project]] = ([],), filtering: bool = False) -> AsyncMock:
+    """A request client answering each GET with the next of ``pages``, or, when it asks for archived projects, of
+    ``archived``, by default an empty page; every page but the last of each has a pagination key. A ``filtering`` one
+    echoes the name and id prefix it was sent, as a server that filters by them does."""
+    return _routing(_answers(pages), _answers(archived), filtering)
 
 
 def _lookup(client: AsyncMock) -> ExitStack:
@@ -257,10 +283,16 @@ def _lookup(client: AsyncMock) -> ExitStack:
     return stack
 
 
-async def _resolve(reference: str, *pages: list[Project]) -> tuple[str, AsyncMock]:
-    client = _serving(*pages)
+async def _resolve(reference: str, *pages: list[Project], filtering: bool = False) -> tuple[str, AsyncMock]:
+    client = _serving(*pages, filtering=filtering)
     with _lookup(client):
         return await Project.resolve_id(reference), client.get
+
+
+@pytest.fixture(params=[False, True], ids=["older server", "filtering server"])
+def filtering(request) -> bool:
+    """Whether the lookup's server filters by name and id prefix, or predates the filters and ignores them."""
+    return request.param
 
 
 @pytest.mark.parametrize(
@@ -274,38 +306,63 @@ async def test_resolve_id_returns_a_uuid_in_canonical_form_without_a_request(ref
 
 
 @pytest.mark.parametrize("reference", ["fifo", "  fifo  "])
-async def test_resolve_id_finds_a_project_by_its_name(reference):
-    project_id, get = await _resolve(reference, [_listed(OTHER_ID, "other"), _listed(FIFO_ID, " fifo")])
+async def test_resolve_id_finds_a_project_by_its_name(reference, filtering):
+    project_id, get = await _resolve(
+        reference, [_listed(OTHER_ID, "other"), _listed(FIFO_ID, " fifo")], filtering=filtering
+    )
 
     assert project_id == FIFO_ID
-    get.assert_awaited_once_with("/project", params={"pagination_key": None, "limit": 100})
+    get.assert_awaited_once_with("/project", params={"name": "fifo", "id_prefix": None, "limit": 100})
 
 
-async def test_an_exact_name_wins_over_the_same_name_in_another_case():
-    project_id, _ = await _resolve("fifo", [_listed(OTHER_ID, "FIFO"), _listed(FIFO_ID, "fifo")])
+async def test_an_exact_name_wins_over_the_same_name_in_another_case(filtering):
+    project_id, _ = await _resolve("fifo", [_listed(OTHER_ID, "FIFO"), _listed(FIFO_ID, "fifo")], filtering=filtering)
 
     assert project_id == FIFO_ID
 
 
-async def test_a_name_in_another_case_matches_when_nothing_matches_exactly():
-    project_id, _ = await _resolve("Fifo", [_listed(OTHER_ID, "other"), _listed(FIFO_ID, "FIFO")])
+async def test_a_name_in_another_case_matches_when_nothing_matches_exactly(filtering):
+    project_id, _ = await _resolve("Fifo", [_listed(OTHER_ID, "other"), _listed(FIFO_ID, "FIFO")], filtering=filtering)
 
     assert project_id == FIFO_ID
 
 
 @pytest.mark.parametrize("reference", ["2fa30605", "2FA30605", "2fa30605-173d", "2fa30605173d4e2b"])
-async def test_resolve_id_finds_a_project_by_an_id_prefix(reference):
-    project_id, _ = await _resolve(reference, [_listed(OTHER_ID, "other"), _listed(FIFO_ID, "fifo")])
+async def test_resolve_id_finds_a_project_by_an_id_prefix(reference, filtering):
+    project_id, _ = await _resolve(
+        reference, [_listed(OTHER_ID, "other"), _listed(FIFO_ID, "fifo")], filtering=filtering
+    )
 
     assert project_id == FIFO_ID
 
 
-async def test_a_prefix_shorter_than_eight_digits_is_only_a_name():
+@pytest.mark.parametrize(
+    ("reference", "name", "id_prefix"),
+    [
+        ("Straße", "Straße", None),
+        ("  FIFO overflow ", "FIFO overflow", None),
+        ("2fa3060", "2fa3060", None),
+        ("2FA30605-173d", "2FA30605-173d", "2fa30605173d"),
+        ("deadbeef" * 5, "deadbeef" * 5, "deadbeef" * 5),
+    ],
+)
+async def test_a_lookup_asks_to_filter_by_the_name_and_by_an_id_prefix_of_eight_or_more_hex_digits(
+    reference, name, id_prefix
+):
+    project_id, get = await _resolve(reference, [_listed(FIFO_ID, name)], filtering=True)
+
+    assert project_id == FIFO_ID
+    get.assert_awaited_once_with("/project", params={"name": name, "id_prefix": id_prefix, "limit": 100})
+
+
+async def test_a_prefix_shorter_than_eight_digits_is_only_a_name(filtering):
     with pytest.raises(AristotleNotFoundError) as info:
-        await _resolve("2fa3060", [_listed(FIFO_ID, "fifo")])
+        await _resolve("2fa3060", [_listed(FIFO_ID, "fifo")], filtering=filtering)
 
     assert str(info.value) == "No project is named '2fa3060'. An id prefix needs at least 8 characters."
-    project_id, _ = await _resolve("2fa3060", [_listed(FIFO_ID, "fifo"), _listed(OTHER_ID, "2fa3060")])
+    project_id, _ = await _resolve(
+        "2fa3060", [_listed(FIFO_ID, "fifo"), _listed(OTHER_ID, "2fa3060")], filtering=filtering
+    )
     assert project_id == OTHER_ID
 
 
@@ -317,9 +374,9 @@ async def test_a_prefix_shorter_than_eight_digits_is_only_a_name():
         ("add", "No project is named 'add'. An id prefix needs at least 8 characters."),
     ],
 )
-async def test_a_reference_that_matches_nothing_is_not_found(reference, message):
+async def test_a_reference_that_matches_nothing_is_not_found(reference, message, filtering):
     with pytest.raises(AristotleNotFoundError) as info:
-        await _resolve(reference, [_listed(FIFO_ID, "other"), _listed(OTHER_ID, None)])
+        await _resolve(reference, [_listed(FIFO_ID, "other"), _listed(OTHER_ID, None)], filtering=filtering)
 
     assert (str(info.value), info.value.kind, info.value.object_id, info.value.status_code) == (
         message,
@@ -335,11 +392,11 @@ async def test_an_empty_reference_is_not_found_without_a_request(reference):
         await _resolve(reference)
 
 
-async def test_a_name_shared_by_two_projects_is_ambiguous_and_lists_both_newest_first():
+async def test_a_name_shared_by_two_projects_is_ambiguous_and_lists_both_newest_first(filtering):
     newer, older = _listed(FIFO_ID, "fifo", day=2), _listed(OTHER_ID, "fifo", day=1)
 
     with pytest.raises(AmbiguousProjectError) as info:
-        await _resolve("fifo", [newer, older])
+        await _resolve("fifo", [newer, older], filtering=filtering)
 
     assert info.value.reference == "fifo"
     assert info.value.matches == [newer, older]
@@ -349,25 +406,25 @@ async def test_a_name_shared_by_two_projects_is_ambiguous_and_lists_both_newest_
     assert lines[2].startswith(f"  {OTHER_ID}  fifo (IDLE, created ")
 
 
-async def test_a_name_in_two_other_cases_is_ambiguous():
+async def test_a_name_in_two_other_cases_is_ambiguous(filtering):
     with pytest.raises(AmbiguousProjectError) as info:
-        await _resolve("fifo", [_listed(FIFO_ID, "FIFO"), _listed(OTHER_ID, "Fifo")])
+        await _resolve("fifo", [_listed(FIFO_ID, "FIFO"), _listed(OTHER_ID, "Fifo")], filtering=filtering)
 
     assert [p.project_id for p in info.value.matches] == [FIFO_ID, OTHER_ID]
 
 
-async def test_a_name_of_one_project_and_an_id_prefix_of_another_are_ambiguous():
+async def test_a_name_of_one_project_and_an_id_prefix_of_another_are_ambiguous(filtering):
     with pytest.raises(AmbiguousProjectError) as info:
-        await _resolve("2fa30605", [_listed(FIFO_ID, "fifo"), _listed(OTHER_ID, "2fa30605")])
+        await _resolve("2fa30605", [_listed(FIFO_ID, "fifo"), _listed(OTHER_ID, "2fa30605")], filtering=filtering)
 
     assert [p.project_id for p in info.value.matches] == [FIFO_ID, OTHER_ID]
 
 
-async def test_an_ambiguous_listing_shows_ten_matches_and_counts_the_rest():
+async def test_an_ambiguous_listing_shows_ten_matches_and_counts_the_rest(filtering):
     projects = [_listed(str(uuid.UUID(int=i)), "fifo") for i in range(12)]
 
     with pytest.raises(AmbiguousProjectError) as info:
-        await _resolve("fifo", projects)
+        await _resolve("fifo", projects, filtering=filtering)
 
     lines = str(info.value).splitlines()
     assert len(info.value.matches) == 12
@@ -383,7 +440,7 @@ def test_ambiguous_project_error_survives_pickle_and_copy():
         assert (str(restored), restored.reference, restored.matches) == (str(error), "fifo", error.matches)
 
 
-async def test_resolve_id_reads_every_page_over_one_connection_with_the_previous_key():
+async def test_an_older_server_is_searched_on_from_its_answer_to_the_filters_over_one_connection():
     client = _serving([_listed(OTHER_ID, "other")], [_listed(FIFO_ID, "fifo")])
 
     with (
@@ -394,9 +451,110 @@ async def test_resolve_id_reads_every_page_over_one_connection_with_the_previous
 
     new_client.assert_called_once_with()
     assert client.get.await_args_list == [
-        call("/project", params={"pagination_key": None, "limit": 100}),
+        call("/project", params={"name": "fifo", "id_prefix": None, "limit": 100}),
         call("/project", params={"pagination_key": "key-0", "limit": 100}),
     ]
+
+
+async def test_a_filtering_server_s_matches_are_read_on_every_page_with_the_filters_and_no_window(caplog):
+    caplog.set_level(logging.INFO, logger="aristotle")
+    newest, oldest = _listed(FIFO_ID, "fifo", day=30), _listed(OTHER_ID, "fifo", day=1)
+    other_cases = [[_listed(str(uuid.UUID(int=i)), "FIFO", day=2)] for i in range(PROJECT_LOOKUP_LIMIT // 100)]
+    client = _serving([newest], *other_cases, [oldest], filtering=True)
+
+    with patched_client(client) as new_client, pytest.raises(AmbiguousProjectError) as info:
+        await Project.resolve_id("fifo")
+
+    new_client.assert_called_once_with()
+    assert info.value.matches == [newest, oldest]
+    later_pages = [
+        call("/project", params={"name": "fifo", "id_prefix": None, "pagination_key": f"key-{i}", "limit": 100})
+        for i in range(21)
+    ]
+    assert client.get.await_args_list == [
+        call("/project", params={"name": "fifo", "id_prefix": None, "limit": 100}),
+        *later_pages,
+    ]
+    assert caplog.messages == []
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        {"name": "2fa30605", "id_prefix": None},
+        {"name": None, "id_prefix": "2fa30605"},
+        {"name": "2FA30605", "id_prefix": "2fa30605"},
+    ],
+    ids=["no id prefix", "no name", "another name"],
+)
+async def test_an_answer_that_applied_other_filters_than_those_sent_is_searched_again_without_them(echo, caplog):
+    caplog.set_level(logging.INFO, logger="aristotle")
+    client = _serving()
+    client.get = AsyncMock(
+        side_effect=[
+            _page([_listed(OTHER_ID, "2fa30605")], "key-0", **echo),
+            _page([_listed(OTHER_ID, "2fa30605")], "key-1"),
+            _page([_listed(FIFO_ID, "fifo")], None),
+        ]
+    )
+
+    with _lookup(client), pytest.raises(AmbiguousProjectError) as info:
+        await Project.resolve_id("2fa30605")
+
+    assert [p.project_id for p in info.value.matches] == [OTHER_ID, FIFO_ID]
+    assert client.get.await_args_list == [
+        call("/project", params={"name": "2fa30605", "id_prefix": "2fa30605", "limit": 100}),
+        call("/project", params={"pagination_key": None, "limit": 100}),
+        call("/project", params={"pagination_key": "key-1", "limit": 100}),
+    ]
+    assert caplog.messages == [
+        "Searching your 2,000 most recent projects for '2fa30605'. A full project id needs no search."
+    ]
+
+
+async def test_a_server_receives_the_filters_as_sent_and_its_echo_is_the_whole_lookup(api_server):
+    name = "FIFO & co=1+2% #3"
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        query = parse_qs(request.url.query.decode(), keep_blank_values=True)
+        projects = [_listed(FIFO_ID, query["name"][0]).model_dump(mode="json")]
+        return httpx.Response(
+            200, json={"projects": projects, "pagination_key": None, "name": query["name"][0], "id_prefix": None}
+        )
+
+    requests = api_server(answer)
+
+    assert await Project.resolve_id(f" {name} ") == FIFO_ID
+
+    [request] = requests
+    assert parse_qs(request.url.query.decode(), keep_blank_values=True) == {"name": [name], "limit": ["100"]}
+
+
+async def test_a_name_over_2048_bytes_of_utf_8_is_searched_for_without_the_filters():
+    name = "é" * 1024
+    project_id, get = await _resolve(name, [_listed(FIFO_ID, name)], filtering=True)
+
+    assert project_id == FIFO_ID
+    get.assert_awaited_once_with("/project", params={"name": name, "id_prefix": None, "limit": 100})
+    project_id, get = await _resolve(
+        f"{name}a", [_listed(OTHER_ID, name), _listed(FIFO_ID, f"{name}a")], filtering=True
+    )
+
+    assert project_id == FIFO_ID
+    get.assert_awaited_once_with("/project", params={"pagination_key": None, "limit": 100})
+
+
+async def test_a_name_with_a_lone_surrogate_is_searched_for_without_the_filters():
+    client = _serving([_listed(FIFO_ID, "fifo")], filtering=True)
+
+    with _lookup(client), pytest.raises(AristotleNotFoundError) as info:
+        await Project.resolve_id("\udcff")
+
+    assert client.get.await_args_list == [
+        call("/project", params={"pagination_key": None, "limit": 100}),
+        call("/project", params={"archived": True, "pagination_key": None, "limit": 100}),
+    ]
+    assert str(info.value) == "No project is named '\udcff'."
 
 
 RETRY_SECONDS = 1.5
@@ -501,12 +659,12 @@ async def test_a_lookup_page_the_rate_limit_refused_is_sent_again_and_the_pages_
     assert started == pytest.approx([0, 0, 1, 1.5, 2])
 
 
-def _endless(first: list[Project]) -> AsyncMock:
-    """A request client whose first page is ``first`` and whose every page after it has more to come."""
-    client = _serving()
+def _endless(first: list[Project], archived: bool = False) -> AsyncMock:
+    """A request client whose first page is ``first`` and whose every page after it has more to come, of archived
+    projects with ``archived``, and otherwise of unarchived ones, with no archived project."""
     rest = _page([_listed(OTHER_ID, "other")], "more")
-    client.get = AsyncMock(side_effect=[_page(first, "more")] + [rest] * 30)
-    return client
+    endless = [_page(first, "more")] + [rest] * 30
+    return _routing([], endless) if archived else _routing(endless, _answers([[]]))
 
 
 async def test_resolve_id_searches_only_the_two_thousand_most_recent_projects():
@@ -515,7 +673,10 @@ async def test_resolve_id_searches_only_the_two_thousand_most_recent_projects():
     with _lookup(client), pytest.raises(AristotleNotFoundError) as info:
         await Project.resolve_id("fifo")
 
-    assert client.get.await_count == 20
+    assert client.get.await_count == 21
+    assert client.get.await_args == call(
+        "/project", params={"archived": True, "name": "fifo", "id_prefix": None, "limit": 100}
+    )
     assert str(info.value) == (
         "No project is named 'fifo' among your 2,000 most recent projects. Use the full id of an older one."
     )
@@ -582,9 +743,26 @@ async def test_at_a_terminal_a_lookup_still_running_when_its_note_is_due_says_wh
     ]
 
 
-async def test_a_lookup_gives_the_project_as_listed_and_a_uuid_none():
+@pytest.mark.usefixtures("at_a_terminal")
+async def test_at_a_terminal_a_slow_lookup_a_server_filters_says_nothing(caplog):
+    caplog.set_level(logging.INFO, logger="aristotle")
+    client = _serving([_listed(OTHER_ID, "FIFO")], [_listed(FIFO_ID, "fifo")], filtering=True)
+    serve = client.get
+
+    async def get(*args, **kwargs):
+        await asyncio.sleep(0.2)
+        return await serve(*args, **kwargs)
+
+    client.get = get
+    with _lookup(client):
+        assert await Project.resolve_id("fifo") == FIFO_ID
+
+    assert caplog.messages == []
+
+
+async def test_a_lookup_gives_the_project_as_listed_and_a_uuid_none(filtering):
     listed = _listed(FIFO_ID, "fifo")
-    client = _serving([_listed(OTHER_ID, "other"), listed])
+    client = _serving([_listed(OTHER_ID, "other"), listed], filtering=filtering)
 
     with _lookup(client):
         assert await Project._resolve("fifo") == (FIFO_ID, listed)
@@ -593,26 +771,29 @@ async def test_a_lookup_gives_the_project_as_listed_and_a_uuid_none():
     client.get.assert_awaited_once()
 
 
-async def test_an_empty_page_ends_the_search_even_with_a_key():
-    client = _serving()
-    client.get = AsyncMock(side_effect=[_page([_listed(OTHER_ID, "other")], "key-0"), _page([], "key-1")])
+async def test_an_empty_page_ends_the_search_even_with_a_key(filtering):
+    echo = {"name": "fifo", "id_prefix": None} if filtering else {}
+    client = _routing(
+        [_page([_listed(OTHER_ID, "other")], "key-0", **echo), _page([], "key-1", **echo)], [_page([], None, **echo)]
+    )
 
     with _lookup(client), pytest.raises(AristotleNotFoundError) as info:
         await Project.resolve_id("fifo")
 
-    assert client.get.await_count == 2
+    assert client.get.await_count == 3
     assert str(info.value) == "No project is named 'fifo'."
 
 
-async def test_an_archived_lookup_reads_only_archived_projects():
-    client = _serving([_listed(OTHER_ID, "other")], [_listed(FIFO_ID, "fifo")])
+async def test_an_archived_lookup_reads_only_archived_projects(filtering):
+    client = _serving(archived=[[_listed(OTHER_ID, "other")], [_listed(FIFO_ID, "fifo")]], filtering=filtering)
 
     with _lookup(client):
         assert await Project.resolve_id("fifo", archived=True) == FIFO_ID
 
+    kept = {"name": "fifo", "id_prefix": None} if filtering else {}
     assert client.get.await_args_list == [
-        call("/project", params={"pagination_key": None, "limit": 100, "archived": True}),
-        call("/project", params={"pagination_key": "key-0", "limit": 100, "archived": True}),
+        call("/project", params={"archived": True, "name": "fifo", "id_prefix": None, "limit": 100}),
+        call("/project", params={"archived": True, **kept, "pagination_key": "key-0", "limit": 100}),
     ]
 
 
@@ -623,8 +804,8 @@ async def test_an_archived_lookup_reads_only_archived_projects():
         ("deadbeef", "No archived project has the id prefix or name 'deadbeef'."),
     ],
 )
-async def test_an_archived_lookup_that_matches_nothing_says_no_archived_project_matches(reference, message):
-    client = _serving([_listed(OTHER_ID, "other")])
+async def test_an_archived_lookup_that_matches_nothing_says_no_archived_project_matches(reference, message, filtering):
+    client = _serving(archived=[[_listed(OTHER_ID, "other")]], filtering=filtering)
 
     with _lookup(client), pytest.raises(AristotleNotFoundError) as info:
         await Project.resolve_id(reference, archived=True)
@@ -634,7 +815,7 @@ async def test_an_archived_lookup_that_matches_nothing_says_no_archived_project_
 
 async def test_an_archived_lookup_names_the_archived_projects_it_searched_and_did_not(caplog):
     caplog.set_level(logging.INFO, logger="aristotle")
-    client = _endless([_listed(OTHER_ID, "other")])
+    client = _endless([_listed(OTHER_ID, "other")], archived=True)
 
     with _lookup(client), pytest.raises(AristotleNotFoundError) as info:
         await Project.resolve_id("fifo", archived=True)
@@ -648,6 +829,19 @@ async def test_an_archived_lookup_names_the_archived_projects_it_searched_and_di
     )
 
 
+async def test_a_filtering_server_s_archived_matches_are_read_with_no_window_and_no_note(caplog):
+    caplog.set_level(logging.INFO, logger="aristotle")
+    other_cases = [[_listed(str(uuid.UUID(int=i)), "other", day=2)] for i in range(PROJECT_LOOKUP_LIMIT // 100)]
+    client = _serving(archived=[*other_cases, [_listed(FIFO_ID, "fifo")]], filtering=True)
+
+    with _lookup(client):
+        assert await Project.resolve_id("fifo", archived=True) == FIFO_ID
+
+    assert client.get.await_count == 21
+    assert all(c.kwargs["params"]["archived"] is True for c in client.get.await_args_list)
+    assert caplog.messages == []
+
+
 async def test_an_archived_lookup_of_a_uuid_sends_nothing():
     client = _serving()
 
@@ -655,6 +849,127 @@ async def test_an_archived_lookup_of_a_uuid_sends_nothing():
         assert await Project.resolve_id(FIFO_ID.upper(), archived=True) == FIFO_ID
 
     client.get.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("reference", "id_prefix", "missed"),
+    [
+        ("fifo", None, "No project is named 'fifo'."),
+        ("2fa30605", "2fa30605", "No project has the id prefix or name '2fa30605'."),
+    ],
+)
+async def test_a_reference_only_an_archived_project_matches_says_how_to_unarchive_it(
+    reference, id_prefix, missed, filtering
+):
+    client = _serving([_listed(OTHER_ID, "other")], archived=[[_listed(FIFO_ID, "fifo")]], filtering=filtering)
+
+    with _lookup(client), pytest.raises(AristotleNotFoundError) as info:
+        await Project.resolve_id(reference)
+
+    assert str(info.value) == (
+        f"{missed}\nArchived project {FIFO_ID} matches '{reference}'. Give its full id, or unarchive it with:\n"
+        f"  aristotle unarchive {FIFO_ID}"
+    )
+    filters = {"name": reference, "id_prefix": id_prefix, "limit": 100}
+    assert client.get.await_args_list == [
+        call("/project", params=filters),
+        call("/project", params={"archived": True, **filters}),
+    ]
+
+
+async def test_a_name_several_archived_projects_have_lists_them_and_how_to_unarchive_one(filtering):
+    newer, older = _listed(FIFO_ID, "fifo", day=2), _listed(OTHER_ID, "fifo", day=1)
+    client = _serving([_listed(OTHER_ID, "other")], archived=[[newer, older]], filtering=filtering)
+
+    with _lookup(client), pytest.raises(AristotleNotFoundError) as info:
+        await Project.resolve_id("fifo")
+
+    missed, lead, *listed = str(info.value).splitlines()
+    assert (missed, lead) == (
+        "No project is named 'fifo'.",
+        "2 archived projects match 'fifo'. Give the full id of one, or unarchive it with `aristotle unarchive <id>`:",
+    )
+    assert [line.split()[0] for line in listed] == [FIFO_ID, OTHER_ID]
+
+
+async def test_a_miss_whose_archived_projects_cannot_be_listed_says_only_that_nothing_matched():
+    client = _serving([_listed(OTHER_ID, "other")])
+    serve = client.get.side_effect
+
+    def get(endpoint, params):
+        if "archived" in params:
+            raise AristotleAPIError("API request failed with status 500", status_code=500)
+        return serve(endpoint, params)
+
+    client.get.side_effect = get
+    with _lookup(client), pytest.raises(AristotleNotFoundError) as info:
+        await Project.resolve_id("fifo")
+
+    assert str(info.value) == "No project is named 'fifo'."
+
+
+async def test_the_archived_lookup_after_a_miss_retries_quietly_and_leaves_the_message_as_it_was(api_server, caplog):
+    caplog.set_level(logging.DEBUG, logger="aristotle")
+    page = {"projects": [_listed(OTHER_ID, "other").model_dump(mode="json")], "pagination_key": None}
+    unavailable = httpx.Response(503, json={"detail": "Service Unavailable"})
+    sent = api_server(httpx.Response(200, json=page), *[unavailable] * api_request.RETRY_ATTEMPTS)
+
+    with pytest.raises(AristotleNotFoundError) as info:
+        await Project.resolve_id("fifo")
+
+    assert str(info.value) == "No project is named 'fifo'."
+    archived = [parse_qs(request.url.query.decode()).get("archived") for request in sent]
+    assert archived == [None] + [["true"]] * api_request.RETRY_ATTEMPTS
+    assert [r.message for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert any(r.message.startswith("Archived projects couldn't be listed: ") for r in caplog.records)
+
+
+async def test_a_miss_waits_no_longer_than_its_cap_for_archived_projects_that_never_answer(caplog, monkeypatch):
+    caplog.set_level(logging.DEBUG, logger="aristotle")
+    monkeypatch.setattr("aristotlelib.project._ARCHIVED_MATCH_SECONDS", 0.05)
+    client = _serving([_listed(OTHER_ID, "other")])
+    serve = client.get.side_effect
+
+    async def get(endpoint, params):
+        if "archived" in params:
+            await asyncio.Event().wait()
+        return serve(endpoint, params)
+
+    client.get.side_effect = get
+    with _lookup(client), pytest.raises(AristotleNotFoundError) as info:
+        await Project.resolve_id("fifo")
+
+    assert str(info.value) == "No project is named 'fifo'."
+    assert "Archived projects weren't listed within 0.05 s" in caplog.messages
+
+
+async def test_the_archived_lookup_after_a_miss_never_says_it_is_searching(caplog):
+    caplog.set_level(logging.INFO, logger="aristotle")
+    client = _serving([_listed(OTHER_ID, "other")], archived=[[_listed(OTHER_ID, "old")], [_listed(OTHER_ID, "older")]])
+
+    with _lookup(client), pytest.raises(AristotleNotFoundError):
+        await Project.resolve_id("fifo")
+
+    assert client.get.await_count == 3
+    assert caplog.messages == []
+
+
+@pytest.mark.usefixtures("at_a_terminal")
+async def test_at_a_terminal_a_slow_archived_lookup_after_a_miss_never_says_it_is_searching(caplog):
+    caplog.set_level(logging.INFO, logger="aristotle")
+    client = _serving([_listed(OTHER_ID, "other")], archived=[[_listed(OTHER_ID, "old")], [_listed(OTHER_ID, "older")]])
+    serve = client.get.side_effect
+
+    async def get(endpoint, params):
+        if "archived" in params:
+            await asyncio.sleep(0.2)
+        return serve(endpoint, params)
+
+    client.get.side_effect = get
+    with _lookup(client), pytest.raises(AristotleNotFoundError):
+        await Project.resolve_id("fifo")
+
+    assert caplog.messages == []
 
 
 async def test_project_from_id_accepts_a_uuid():
@@ -2902,14 +3217,16 @@ async def _upload(project_dir: Path, include_ignored: bool = False) -> dict[str,
         return {m.name: tar.extractfile(m).read() if m.isfile() else None for m in tar.getmembers()}
 
 
-async def _refused_upload(project_dir: Path) -> tuple[str, AsyncMock]:
+async def _refused_upload(project_dir: Path, include_ignored: bool = False) -> tuple[str, AsyncMock]:
     """The error creating a project from ``project_dir`` raises, and the mock of the create."""
     client = _upload_mock_client()
     with (
         patched_client(client),
         pytest.raises(LeanProjectError) as info,
     ):
-        await Project.create_from_directory(prompt="Verify this", project_dir=project_dir)
+        await Project.create_from_directory(
+            prompt="Verify this", project_dir=project_dir, include_ignored=include_ignored
+        )
     return str(info.value), client.post
 
 
@@ -3020,6 +3337,30 @@ async def test_a_folder_whose_only_other_files_are_in_a_folder_that_cant_be_read
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+async def test_folders_it_cant_list_are_named_when_anything_else_goes_up(tmp_path, caplog):
+    """Even one an ignore rule matches, which can still hold a file that would go up; not a folder of credentials."""
+    (tmp_path / "top.v").write_text("module top; endmodule\n")
+    (tmp_path / ".gitignore").write_text("build/\n")
+    modes = {"sub": 0o000, "opaque": 0o300, "only": 0o600, "build": 0o000, ".ssh": 0o000}
+    for name in ["sub", "opaque", "only/deeper", "build", ".ssh"]:
+        (tmp_path / name).mkdir(parents=True)
+        (tmp_path / name / "a.v").write_text("module a; endmodule\n")
+    for name, mode in modes.items():
+        (tmp_path / name).chmod(mode)
+    try:
+        with caplog.at_level(logging.WARNING, logger="aristotle"):
+            entries = await _upload(tmp_path)
+    finally:
+        for name in modes:
+            (tmp_path / name).chmod(0o700)
+
+    assert sorted(entries) == [".gitignore", "top.v"]
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        "WARNING: Not uploading 4 folder(s) that can't be read, or anything in them: build, only/deeper, opaque, sub"
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
 @pytest.mark.parametrize("name", ["lake-manifest.json", "lean-toolchain", ".lake"])
 async def test_a_lean_file_linked_into_a_folder_it_cant_enter_is_left_out_not_a_crash(name, tmp_path):
     locked = tmp_path / "locked"
@@ -3037,6 +3378,29 @@ async def test_a_lean_file_linked_into_a_folder_it_cant_enter_is_left_out_not_a_
         locked.chmod(0o700)
 
     assert list(entries) == ["Main.lean"]
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+@pytest.mark.parametrize("include_ignored", [False, True], ids=["by default", "with include_ignored"])
+async def test_a_gitignore_linked_into_a_folder_it_cant_enter_is_refused_before_anything_is_sent(
+    tmp_path, include_ignored: bool
+):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "rules").write_text("secret.txt\n")
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    (folder / "top.v").write_text("module top; endmodule\n")
+    (folder / "secret.txt").write_text("x\n")
+    (folder / ".gitignore").symlink_to(locked / "rules")
+    locked.chmod(0o600)
+    try:
+        message, create = await _refused_upload(folder, include_ignored)
+    finally:
+        locked.chmod(0o700)
+
+    assert message == f"Can't read {folder / '.gitignore'}, which holds the folder's ignore rules: Permission denied."
+    create.assert_not_awaited()
 
 
 async def test_result_archives_an_earlier_run_saved_are_left_out_and_named(tmp_path, caplog):
@@ -4572,6 +4936,37 @@ async def test_a_wait_on_a_task_billing_stopped_prints_aristotles_message_then_w
     ]
 
 
+async def test_an_interrupt_while_the_wait_says_aristotles_billing_message_still_says_when_to_resume(
+    interrupt_handlers, caplog
+):
+    """The notice that says what to do next follows the message: an interrupt during the message leaves it to say."""
+    client = _streaming_client([_plain_event("event-1", "Stopping")])
+    refresh = client.get.side_effect
+
+    def stopped(path):
+        response = refresh(path)
+        if client.stream_ended:
+            ended = {"status": "OUT_OF_BUDGET", "budget_failure_reason": 1, "output_summary": OWNER_MESSAGE}
+            response.json.return_value = {**response.json.return_value, **ended}
+        return response
+
+    client.get = AsyncMock(side_effect=stopped)
+    with (
+        patched_client(client),
+        patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(return_value=[])),
+        caplog.at_level(logging.INFO, logger="aristotle"),
+        _sigterm_as_logged(OWNER_MESSAGE),
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            await _waiting_task().wait_for_completion(interactive=False)
+
+    resume = (
+        "Task stopped: your organization ran out of credits. Once an organization admin buys credits at "
+        f"{BILLING_PAGE}, resume it on the same project with:\n  aristotle continue proj-wait Continue --wait"
+    )
+    assert caplog.messages.count(resume) == 1
+
+
 @pytest.mark.parametrize(
     ("sent", "reason", "name"),
     [
@@ -4796,19 +5191,30 @@ async def test_a_wait_with_default_arguments_leaves_the_terminal_alone_and_logs_
 
 
 @pytest.mark.parametrize(
-    ("error", "outcome"),
-    [(httpx.ReadError("connection reset"), nullcontext()), (KeyboardInterrupt(), pytest.raises(KeyboardInterrupt))],
+    ("error", "outcome", "echoed", "message"),
+    [
+        (httpx.ReadError("connection reset"), nullcontext(), [], "The connection to Aristotle kept failing"),
+        (KeyboardInterrupt(), pytest.raises(KeyboardInterrupt), ["^C"], "Task task-wait-q is still running."),
+    ],
+    ids=["broken off", "ctrl-c"],
 )
 @pytest.mark.usefixtures("terminal_size")
-async def test_a_wait_that_breaks_off_leaves_the_last_frame_above_its_message_on_a_terminal(error, outcome):
+async def test_a_wait_that_breaks_off_leaves_the_last_frame_above_its_message_on_a_terminal(
+    error, outcome, echoed, message
+):
     task = _waiting_task()
     terminal = Terminal()
+
+    async def break_off(*_args, **_kwargs):
+        # Below the frame, where the cursor is, as a terminal echoes Ctrl-C.
+        terminal.write("".join(echoed))
+        raise error
 
     with (
         patch("sys.stdout", new=terminal),
         logged_to(terminal),
         patched_client(_streaming_client([])),
-        patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(side_effect=error)),
+        patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(side_effect=break_off)),
         outcome,
     ):
         await task.wait_for_completion(interactive=True)
@@ -4816,7 +5222,8 @@ async def test_a_wait_that_breaks_off_leaves_the_last_frame_above_its_message_on
     screen = screen_of(terminal.getvalue())
     assert screen[0].startswith("IN_PROGRESS (started ")
     assert screen[1:3] == ["Task: task-wait-q", "Project: proj-wait"]
-    assert screen[3].startswith(("The connection to Aristotle kept failing", "Task task-wait-q is still running."))
+    assert screen[3 : 3 + len(echoed)] == echoed
+    assert screen[3 + len(echoed)].startswith(message)
 
 
 @pytest.mark.usefixtures("terminal_size")
@@ -6944,6 +7351,178 @@ async def test_an_interrupted_wait_whose_refresh_fails_claims_no_status_and_says
     ]
 
 
+@pytest.mark.parametrize(
+    ("end_status", "says"),
+    [
+        ("COMPLETE", "Task complete!"),
+        ("COMPLETE_WITH_ERRORS", INCOMPLETE_ENDING),
+        ("CANCELED", ending_notice(TaskStatus.CANCELED, "proj-wait")),
+        ("FAILED", ending_notice(TaskStatus.FAILED, "proj-wait")),
+    ],
+    ids=["complete", "incomplete", "cancelled", "failed"],
+)
+async def test_an_interrupt_during_the_waits_last_refresh_says_how_the_run_ended(end_status, says, caplog):
+    """The stream ends once the run has, its own reconnect check having seen the end; Ctrl-C then lands in the
+    refresh that follows."""
+    task = _waiting_task()
+    waiter = asyncio.current_task()
+    assert waiter is not None
+    client = _streaming_client([], end_status=end_status)
+    refreshed = client.get.side_effect
+    refreshes = 0
+
+    async def stream(endpoint, reconnect_if, **_):
+        client.stream_ended = True
+        assert not await reconnect_if()
+        return
+        yield
+
+    async def get(path):
+        nonlocal refreshes
+        refreshes += 1
+        if refreshes == 2:
+            cancel_from_the_loop(waiter)
+            await asyncio.Event().wait()
+        return refreshed(path)
+
+    client.stream_sse = stream
+    client.get = AsyncMock(side_effect=get)
+    with (
+        patched_client(client),
+        patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(return_value=[])),
+        patch("aristotlelib.progress_utils.ProgressDisplay.clear"),
+        patch("aristotlelib.progress_utils.ProgressDisplay.draw"),
+        caplog.at_level(logging.INFO, logger="aristotle"),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await task.wait_for_completion(interactive=True)
+
+    assert refreshes == 2
+    assert task.status == TaskStatus(end_status)
+    assert caplog.messages == [says]
+
+
+async def test_an_interrupt_after_the_run_ended_incomplete_leaves_the_ending_to_a_caller_that_says_it(caplog):
+    """As `ci setup` does, in its own words."""
+    task = _waiting_task()
+    waiter = asyncio.current_task()
+    assert waiter is not None
+
+    async def interrupted(task_id: str) -> list:
+        task.status = TaskStatus.COMPLETE_WITH_ERRORS
+        cancel_from_the_loop(waiter)
+        await asyncio.Event().wait()
+        return []
+
+    with (
+        patched_client(_streaming_client([])),
+        patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(side_effect=interrupted)),
+        patch("aristotlelib.progress_utils.ProgressDisplay.clear"),
+        patch("aristotlelib.progress_utils.ProgressDisplay.draw"),
+        caplog.at_level(logging.INFO, logger="aristotle"),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await task.wait_for_completion(interactive=True, resumable=False, _incomplete_ending=False)
+
+    assert caplog.messages == []
+
+
+class _SigtermOnce(logging.Handler):
+    """Raises SIGTERM as ``message`` is first logged, once the root logger's earlier handlers, caplog's, have it: as
+    SIGTERM raises it wherever the main thread is, such as in a write to a terminal that holds its output."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__()
+        self.message = message
+        self.raised = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage() == self.message and not self.raised:
+            self.raised = True
+            signal.raise_signal(signal.SIGTERM)
+
+
+@contextlib.contextmanager
+def _sigterm_as_logged(message: str) -> Iterator[None]:
+    handler = _SigtermOnce(message)
+    logging.getLogger().addHandler(handler)
+    try:
+        yield
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+
+async def test_an_interrupt_while_the_wait_says_how_the_run_ended_says_it_once(interrupt_handlers, caplog):
+    with (
+        patched_client(_streaming_client([])),
+        patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(return_value=[])),
+        patch("aristotlelib.progress_utils.ProgressDisplay.clear"),
+        patch("aristotlelib.progress_utils.ProgressDisplay.draw"),
+        caplog.at_level(logging.INFO, logger="aristotle"),
+        _sigterm_as_logged("Task complete!"),
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            await _waiting_task().wait_for_completion(interactive=True)
+
+    assert caplog.messages == ["Task complete!"]
+
+
+async def test_an_interrupt_after_a_refresh_saw_the_run_cancelled_says_it_was_cancelled(monkeypatch, caplog):
+    """The run was cancelled elsewhere, and the stream has yet to end when Ctrl-C lands."""
+    monkeypatch.setattr("aristotlelib.agent_task.QUESTION_REFRESH_SECONDS", 0.05)
+    task = _waiting_task()
+    waiter = asyncio.current_task()
+    assert waiter is not None
+    client = _streaming_client([], live_status="CANCELED")
+    refreshed = client.get.side_effect
+
+    async def quiet(endpoint, **_):
+        await asyncio.Event().wait()
+        yield {}
+
+    def get(path):
+        cancel_from_the_loop(waiter)
+        return refreshed(path)
+
+    client.stream_sse = quiet
+    client.get = AsyncMock(side_effect=get)
+    with (
+        patched_client(client),
+        patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(return_value=[])),
+        patch("aristotlelib.progress_utils.ProgressDisplay.clear"),
+        patch("aristotlelib.progress_utils.ProgressDisplay.draw"),
+        caplog.at_level(logging.INFO, logger="aristotle"),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await task.wait_for_completion(interactive=True)
+
+    assert caplog.messages == [ending_notice(TaskStatus.CANCELED, "proj-wait")]
+
+
+async def test_an_interrupted_wait_on_a_queued_run_cancelled_meanwhile_says_it_was_cancelled(caplog):
+    task = _waiting_task()
+    task.status = TaskStatus.QUEUED
+    waiter = asyncio.current_task()
+    assert waiter is not None
+
+    async def interrupted(task_id: str) -> list:
+        cancel_from_the_loop(waiter)
+        await asyncio.Event().wait()
+        return []
+
+    with (
+        patched_client(_streaming_client([], live_status="CANCELED")),
+        patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(side_effect=interrupted)),
+        patch("aristotlelib.progress_utils.ProgressDisplay.clear"),
+        patch("aristotlelib.progress_utils.ProgressDisplay.draw"),
+        caplog.at_level(logging.INFO, logger="aristotle"),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await task.wait_for_completion(interactive=True)
+
+    assert caplog.messages == [ending_notice(TaskStatus.CANCELED, "proj-wait")]
+
+
 async def test_an_interrupt_after_the_stream_ended_during_a_flow_leaves_no_unretrieved_read(caplog):
     """The next-event read ends with StopAsyncIteration while the flow is open; Ctrl-C must not leave it unretrieved."""
     task = _waiting_task()
@@ -7434,6 +8013,37 @@ async def test_a_create_sends_the_name_only_when_given(name, api_server):
     body = _create_body(requests[0])
     assert body.get("name") == name
     assert ("name" in body) is (name is not None)
+
+
+@pytest.mark.parametrize("read_only_files", [(), ["Spec/Property.lean", "Spec/Setup.lean"]])
+async def test_a_create_sends_read_only_files_only_when_given(read_only_files, api_server):
+    requests = api_server(_record())
+
+    await Project.create(prompt="Prove it", read_only_files=read_only_files)
+
+    body = _create_body(requests[0])
+    assert body.get("read_only_files") == (list(read_only_files) or None)
+
+
+@pytest.mark.parametrize(
+    "path", ["", "/Spec/Property.lean", "../Property.lean", "Spec\\Property.lean", "Spec//Property.lean"]
+)
+async def test_a_read_only_file_outside_the_upload_is_refused_before_anything_is_sent(path: str, api_server):
+    requests = api_server(_record())
+
+    with pytest.raises(ValueError, match=f"Read-only file {re.escape(repr(path))}: "):
+        await Project.create(prompt="Prove it", read_only_files=["Spec/Setup.lean", path])
+
+    assert requests == []
+
+
+async def test_read_only_files_given_as_one_string_are_refused(api_server):
+    requests = api_server(_record())
+
+    with pytest.raises(TypeError, match="read_only_files takes a list of paths, not one string"):
+        await Project.create(prompt="Prove it", read_only_files="Spec/Property.lean")
+
+    assert requests == []
 
 
 async def test_a_name_goes_without_surrounding_whitespace_and_an_empty_one_is_refused(api_server):

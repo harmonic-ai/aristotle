@@ -6,7 +6,7 @@ description: Formally verify code with Harmonic's Aristotle through the `aristot
 # Aristotle
 
 Aristotle formally verifies code. You state a property in plain language, or name an assertion or a function in the
-code, and Aristotle either proves it or finds a counterexample. This skill targets **aristotlelib 3.4.0**. Its commands are for POSIX shells; in
+code, and Aristotle either proves it or finds a counterexample. This skill targets **aristotlelib 3.5.0**. Its commands are for POSIX shells; in
 Windows PowerShell, read [references/windows.md](references/windows.md) first.
 
 ## Before the first command
@@ -61,9 +61,12 @@ Windows PowerShell, read [references/windows.md](references/windows.md) first.
 
 - Send the user's code as it is, whatever its language, never Lean you wrote or a translation of the code: Aristotle
   writes the Lean itself, and if the account can't verify a language, the run says so. It doesn't verify pure
-  mathematics or Lean: a project with only Lean files runs, costs money and verifies nothing, so tell the user that
-  rather than submitting one. To verify existing code, always pass `--project-dir`: without it only the prompt goes up,
-  and unless the prompt includes the code itself or asks Aristotle to design new hardware, the run verifies nothing.
+  mathematics or Lean you write: a project with only Lean files runs, costs money and verifies nothing, so tell the
+  user that rather than submitting one. The one exception is a statement Aristotle published, which a `lean` property
+  checks once its file is committed unchanged
+  ([references/aristotle-toml.md](references/aristotle-toml.md#lean-statements)). To verify existing code, always
+  pass `--project-dir`: without it only the prompt goes up, and unless the prompt includes the code itself or asks
+  Aristotle to design new hardware, the run verifies nothing.
 - Every run is a paid agent run. Most take under an hour, about one in ten a few hours and a rare one a day or more,
   since a proof can take verification specialists weeks to months by hand: tell the user so when one starts (in a
   [headless session](#long-waits), in your final report instead), and treat a long run as working, not stuck. Start
@@ -190,7 +193,7 @@ command again, or resume a run it had already started rather than start another.
 | 3 | The run failed or was cancelled, or the command couldn't finish. | If stderr says nothing was done or no run was started (under `--json`, `{"outcome": "not_processed"}`), run the same command again, after the wait its message asks for, if any; if the files weren't saved, run `aristotle download <id> --destination <out>/result.tar.gz`. Otherwise read `task.status` with `aristotle show <id> --json`: resume a `QUEUED` or `IN_PROGRESS` run, report a `FAILED` or `CANCELED` one, and otherwise retry later. |
 | 4 | Not found, or refused: a closed question or an ended run. | Check the ids, for example with `aristotle questions <id> --json`. Don't retry the same command. |
 | 5 | No API key, or Aristotle rejected it, or it can't be sent (blank, or a space, a control or a non-ASCII character in it). From `aristotle login`, the user denied the login or its code expired. | Ask the user which way to log in (see above). After a denied or expired login, ask before starting another. |
-| 6 | Rate limited: too many projects in progress, or too many requests. Or the organization doesn't have the credits to start a run. | If stderr says the organization needs credits, tell the user what it says: where to buy them, and, when Aristotle names it, which organization needs them. Run the command again only once that's done, or, when it says each active run needs a credit, once another of the organization's runs has finished. If it says too many runs or projects are in progress, `aristotle list --status RUNNING --json` shows what is running: wait for one to finish and retry, or ask the user whether to cancel one of theirs. Otherwise wait a minute and run the same command again. |
+| 6 | Rate limited: too many projects in progress, or too many requests. Or the organization doesn't have the credits to start a run. | If stderr says the organization needs credits, tell the user what it says: where to buy them, and, when Aristotle names it, which organization needs them. Run the command again only once that's done, or, when it says each active run needs a credit, once another of the organization's runs has finished. If it says too many runs or projects are in progress, `aristotle list --status RUNNING --json` shows what is running: wait for one to finish and retry, or ask the user whether to cancel one of theirs. If it names the account's hourly budget of read-only .lean files, run `aristotle ci` again once the hour it says ends is out. Otherwise wait a minute and run the same command again. |
 | 7 | The request may have gone through, but its response was lost. | Don't send it again yet: [look for it](#finding-a-run-that-may-exist). If stderr says an earlier copy was still in progress, wait a minute first. |
 | 124, 130 | `timeout` ended a slice (124), or Ctrl-C did (130). | Resume, as under [Long waits](#long-waits). |
 | 141 | stdout or stderr was closed early, for example by `\| head`. | Don't send it again: resume, with stdout and stderr going to files. |
@@ -309,8 +312,13 @@ When you change the code or the spec, update the manifest in the same change:
   be tracked by git in that folder, or be in a folder that `--allow-untracked` names.
 - Before writing properties by hand, look in `aristotle list --json` for a finished project that verified this code,
   and start from it: `aristotle ci setup --from <project-id>` writes a whole manifest from its properties. It copies
-  statements as they are, and comments on any that may depend on that project's run: fix those first, and review
-  the ones that never got a result. Confirm each `expect = "refuted"` it writes with the user before you commit.
+  statements as they are, and comments on any that may depend on that project's run or whose file the repository
+  doesn't have: fix those first, and review the ones that never got a result. A suggestion Aristotle made on its own
+  may keep only its first sentence as its statement: the warning names it, and its comment holds the rest, which may
+  belong in the statement. Another warning names one that kept all its text but may end with remarks, which don't
+  belong in it. A property it writes from a description is a `lean` property where the run published its statement,
+  and where the run published a `lean` property's file, it saves that file as published: stage those files with the
+  manifest, and never edit them. Confirm each `expect = "refuted"` it writes with the user before you commit.
   `ci setup` won't replace a manifest without `--force`, which you never pass: edit an existing one by hand, and
   leave replacing it to the user. Plain `aristotle ci setup` needs an interactive terminal, so leave it to the user
   too. Other candidates are what a finished project on related code proved
@@ -321,10 +329,13 @@ Then check it:
 1. From the repository, or with `--directory <root>`, run `aristotle ci --dry-run`, which needs no key and starts
    no run. It validates the manifest and builds the upload, printing its size; exit 2 says what is wrong with either.
    For Verilog, check that it says `Using the Verilog filelist committed at aristotle.f` and lists the design's files.
+   If `ci setup` saved Lean statements' files, stage them with the manifest first, as step 2 says: the dry run exits 2
+   on a `lean` property's file that git doesn't track.
 2. Make sure git tracks every file the properties depend on, since `aristotle ci` uploads only tracked files, as they
    are on disk: `git add` each new one your change adds, such as a new source, `aristotle.toml` or `aristotle.f`, and
    stage nothing else; ask before you stage the user's own files (if your sandbox can't write to `.git`, ask the user
-   to). The dry run names each tracked file an ignore rule holds back, other than `.lean` files.
+   to). The dry run names each tracked file an ignore rule holds back, other than `.lean` files, and exits 2 on a
+   `lean` property's file that can't go up as committed.
 3. Run the real check when the user wants the gate confirmed. Each run proves every property from scratch.
    **Never stop it with a signal or a shell timeout: that cancels its run.** Give it a budget under your shell's time
    limit instead, and let the run go on when the budget runs out:
@@ -340,7 +351,8 @@ Then check it:
    - `aristotle review` takes the same `--no-junit`, `--timeout` and `--on-timeout leave`, but no `--project`: resume
      a review left going with `show`.
    - Don't run a check that ran out of budget or time again as it was: for time, raise `--timeout`.
-4. Read the log: one `PASS`, `FAIL` or `SKIP` line per id, then Aristotle's suggestions.
+4. Read the log: one `PASS`, `FAIL` or `SKIP` line per id, then Aristotle's suggestions. Past 100 ids without a
+   verdict, it counts the rest instead of listing them: each manifest id with no `PASS` or `FAIL` line has none.
    - Exit 0: the gate passes.
    - Exit 1: a property fails the gate (refuted, or proved while marked `expect = "refuted"`), none was verified
      (the log names the likely causes), or Aristotle stopped for decisions only the user can make. Relay the

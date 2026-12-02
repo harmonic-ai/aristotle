@@ -3,12 +3,14 @@
 import argparse
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 
 from aristotlelib.agent_task import AgentTask, TaskStatus
+from aristotlelib.cli.api_action import task_from_reference
 from aristotlelib.cli.command.tasks import TasksAction
 from aristotlelib.project import Project
 
@@ -154,37 +156,152 @@ async def test_tasks_action_with_pagination_key_in_response():
         await action.run_action(args)
 
 
-async def test_tasks_action_truncates_long_description():
-    """Test that long task descriptions are truncated."""
-    parser = argparse.ArgumentParser()
-    subparsers = parser.add_subparsers()
-    action = TasksAction(subparsers)
-    action.add_action_arguments()
+PROMPT = "Here is the final version:\n\n  Prove that\tthe FIFO never overflows,\n  and that it never underflows.\n"
 
-    args = action.parser.parse_args(["project-123"])
+TASK_IDS = [
+    "4d5e6f70-8192-4a3b-8c4d-5e6f708192a3",
+    "0a1b2c3d-41f5-4e2a-8c6b-9d0e1f2a3b4c",
+    "7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b",
+]
+"""Task ids apart in their first 8 characters."""
 
-    mock_project = Mock(spec=Project)
-    mock_project.project_id = "project-123"
+SHARED = [
+    "0a1b2c3d-41f5-4e2a-8c6b-9d0e1f2a3b4c",
+    "7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b",
+    "0a1b2c3d-42a6-4f3b-9d7c-0e1f2a3b4c5d",
+]
+"""Task ids, the first and last alike in their first 10 characters."""
 
-    mock_tasks = [
+
+def _project_listing(tasks: list[AgentTask]) -> Mock:
+    """A project of id ``project-123`` whose every listing is ``tasks``."""
+    project = Mock(spec=Project)
+    project.project_id = "project-123"
+    project.get_tasks = AsyncMock(return_value=(tasks, None))
+    return project
+
+
+def _tasks(descriptions: list[str | None], ids: list[str]) -> list[AgentTask]:
+    # Created "3 hours ago", which keeps the columns' widths from changing with the date.
+    created = datetime.now(timezone.utc) - timedelta(hours=3, minutes=1)
+    return [
         AgentTask(
             project_id="project-123",
-            agent_task_id="task-1",
+            agent_task_id=task_id,
             status=TaskStatus.COMPLETE,
-            created_at=datetime.now(),
-            last_updated_at=datetime.now(),
-            percent_complete=100,
+            created_at=created,
+            last_updated_at=created,
             file_name=None,
-            description="This is a very long description that should be truncated when displayed",
+            description=description,
             output_summary=None,
-        ),
+        )
+        for task_id, description in zip(ids, descriptions)
     ]
 
-    mock_project.get_tasks = AsyncMock(return_value=(mock_tasks, None))
 
-    with patch("aristotlelib.project.Project.from_id", return_value=mock_project):
-        # Should not raise error and should truncate the description
-        await action.run_action(args)
+async def _table(
+    capsys, descriptions: list[str | None], columns: int | None, *argv: str, ids: list[str] = TASK_IDS
+) -> list[str]:
+    """The lines of the table of tasks with ``descriptions`` and ``ids``, at a terminal ``columns`` wide, or piped for
+    None, as `aristotle tasks` with ``argv`` prints it."""
+    parser = argparse.ArgumentParser()
+    action = TasksAction(parser.add_subparsers())
+    action.add_action_arguments()
+
+    with (
+        patch("aristotlelib.project.Project.from_id", return_value=_project_listing(_tasks(descriptions, ids))),
+        patch("aristotlelib.cli.table.terminal_width", return_value=columns),
+    ):
+        await action.run_action(action.parser.parse_args(["project-123", *argv]))
+
+    return capsys.readouterr().out.splitlines()
+
+
+async def test_piped_output_shows_80_characters_of_a_prompt_on_its_row(capsys):
+    lines = await _table(capsys, [PROMPT, None], columns=None)
+
+    name, status = lines[0].index("NAME"), lines[0].index("STATUS")
+    assert [line[name:status].rstrip() for line in lines[2:]] == [
+        "Here is the final version: Prove that the FIFO never overflows, and that it n...",
+        "-",
+    ]
+    assert [line[status:] for line in lines[2:]] == ["COMPLETE", "COMPLETE"]
+
+
+async def test_a_prompt_is_cut_to_80_characters_after_its_control_characters_are_escaped(capsys):
+    lines = await _table(capsys, ["\x1b" * 100], columns=None)
+
+    name, status = lines[0].index("NAME"), lines[0].index("STATUS")
+    assert lines[2][name:status].rstrip() == "\\x1b" * 19 + "\\..."
+
+
+async def test_a_terminal_shows_no_more_than_80_characters_of_a_prompt(capsys):
+    lines = await _table(capsys, ["x" * 500], columns=300)
+
+    assert lines[2].split()[-2] == "x" * 77 + "..."
+
+
+async def test_a_terminal_cuts_prompts_to_fit_its_width(capsys):
+    lines = await _table(capsys, [PROMPT, "Also prove reset"], 100, "--full-ids")
+
+    name, status = lines[0].index("NAME"), lines[0].index("STATUS")
+    assert [line[name:status].rstrip() for line in lines[2:]] == [
+        "Here is the final version: Prove that ...",
+        "Also prove reset",
+    ]
+    assert max(map(len, lines)) == 99
+
+
+async def test_at_80_columns_the_table_shows_8_characters_of_each_id_and_fits(capsys):
+    lines = await _table(capsys, [PROMPT, "Also prove reset", None], columns=80)
+
+    assert [line.split()[0] for line in lines[2:]] == ["4d5e6f70", "0a1b2c3d", "7e8f9a0b"]
+    name, status = lines[0].index("NAME"), lines[0].index("STATUS")
+    assert [line[name:status].rstrip() for line in lines[2:]] == [
+        "Here is the final version: Prove that the FIFO...",
+        "Also prove reset",
+        "-",
+    ]
+    assert max(map(len, lines)) == 79
+
+
+@pytest.mark.parametrize(
+    ("columns", "argv", "shown"),
+    [
+        (80, (), ["4d5e6f70", "0a1b2c3d", "7e8f9a0b"]),
+        (None, (), TASK_IDS),
+        (80, ("--full-ids",), TASK_IDS),
+        (None, ("--full-ids",), TASK_IDS),
+    ],
+    ids=["terminal", "piped", "terminal --full-ids", "piped --full-ids"],
+)
+async def test_ids_show_8_characters_at_a_terminal_and_in_full_piped_or_with_full_ids(
+    columns: int | None, argv: tuple[str, ...], shown: list[str], capsys
+):
+    lines = await _table(capsys, [PROMPT, "Also prove reset", None], columns, *argv)
+
+    assert [line.split()[0] for line in lines[2:]] == shown
+
+
+async def test_ids_alike_in_their_first_8_characters_show_as_many_more_as_tell_them_apart(capsys):
+    lines = await _table(capsys, ["one", "two", "three"], 80, ids=SHARED)
+
+    assert [line.split()[0] for line in lines[2:]] == ["0a1b2c3d-41", "7e8f9a0b", "0a1b2c3d-42"]
+
+
+async def test_each_id_the_table_shows_finds_its_task(api_server, capsys):
+    shown = [line.split()[0] for line in (await _table(capsys, ["one", "two", "three"], 80, ids=SHARED))[2:]]
+    page = {"agent_tasks": [task.model_dump(mode="json") for task in _tasks(["x"] * 3, SHARED)], "pagination_key": None}
+    api_server(*[httpx.Response(200, json=page) for _ in shown])
+
+    assert [(await task_from_reference("project-123", short_id)).agent_task_id for short_id in shown] == SHARED
+
+
+@pytest.mark.parametrize("argv", [("--json",), ("--json", "--full-ids")], ids=["--json", "with --full-ids"])
+async def test_json_keeps_each_id_in_full(argv: tuple[str, ...], capsys):
+    lines = await _table(capsys, ["one", "two", "three"], 80, *argv, ids=SHARED)
+
+    assert [record["agent_task_id"] for record in json.loads("\n".join(lines))["tasks"]] == SHARED
 
 
 @pytest.mark.parametrize("limit", ["0", "101"])

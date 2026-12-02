@@ -163,3 +163,19 @@ def expecting_refuted(*statuses: DeclarationStatus):
         for i in range(len(statuses))
     ]
     return RunResults.from_declarations(declarations, duration_seconds=1.0, requested=requested)
+
+
+def restated_lean_property():
+    """RunResults of a manifest run that registered, under its one ``lean`` property's id, a statement other than the
+    one the property's committed file holds, and proved it."""
+    from aristotlelib.ci.manifest import Kind, RequestedProperty
+    from aristotlelib.ci.results import RunResults
+
+    declaration = make_declaration(
+        "Fifo.fifo_no_overflow",
+        description="The FIFO never takes a write while full.",
+        lean_code="def fifo_no_overflow : Prop := True",
+    ).model_copy(update={"declaration_id": "fifo_no_overflow"})
+    requested = RequestedProperty("fifo_no_overflow", Kind.LEAN, "Fifo.fifo_no_overflow", file="Spec/Property.lean")
+    committed = {"Spec/Property.lean": "def fifo_no_overflow : Prop := NoOverflow\n"}
+    return RunResults.from_declarations([declaration], duration_seconds=1.0, requested=[requested], committed=committed)

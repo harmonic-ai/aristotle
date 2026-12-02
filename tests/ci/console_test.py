@@ -5,12 +5,12 @@ import logging
 
 import pytest
 
-from aristotlelib.ci import console
-from aristotlelib.ci.manifest import Kind, RequestedProperty
+from aristotlelib.ci import console, statements
+from aristotlelib.ci.manifest import MAX_LISTED_PROPERTIES, Kind, RequestedProperty
 from aristotlelib.ci.results import RunResults
 from aristotlelib.declaration import DeclarationEvidence, DeclarationFailureReason, DeclarationStatus
 from aristotlelib.printable import escape_logged_text
-from tests.ci.conftest import expecting_refuted, make_declaration
+from tests.ci.conftest import expecting_refuted, make_declaration, restated_lean_property
 
 NO_OVERFLOW = RequestedProperty("no_overflow", Kind.NATURAL_LANGUAGE, "The FIFO never overflows.")
 
@@ -34,6 +34,25 @@ def test_a_run_that_stopped_is_skipped_with_its_reason():
     assert "  SKIP  Spec.Slow  (in progress)" in rendered
     assert "  SKIP  Spec.Unlucky  (unresolved (out of budget))" in rendered
     assert "FAIL" not in rendered
+
+
+def test_lean_s_errors_for_a_statement_that_does_not_build_follow_its_property_a_line_each():
+    unbuilt = make_declaration(
+        "Spec.NoOverflow", DeclarationStatus.FAILED, failure_reason=DeclarationFailureReason.STATEMENT_CHECK_FAILED
+    ).model_copy(
+        update={
+            "failure_message": "Spec/Property.lean:5:31: unknown identifier 'count'\n\n"
+            "Spec/Setup.lean:3:4: unknown identifier 'count'"
+        }
+    )
+
+    rendered = console.render(RunResults.from_declarations([unbuilt], duration_seconds=1.0))
+
+    assert (
+        "  SKIP  Spec.NoOverflow  (unresolved (its statement doesn't build))\n"
+        "      Spec/Property.lean:5:31: unknown identifier 'count'\n"
+        "      Spec/Setup.lean:3:4: unknown identifier 'count'\n"
+    ) in rendered
 
 
 @pytest.mark.parametrize(
@@ -249,8 +268,8 @@ def test_a_run_stopped_for_open_questions_prints_its_summary_verbatim_with_how_t
         "    2. Is the depth fixed?\n"
         "\n"
         "  A CI run takes no reply, whatever its summary says: answer them in the manifest, in a property's "
-        "statement or its `assumptions`, the place for an `sva` property's answers, or in the code they concern, and "
-        "run again.\n"
+        "statement or its `assumptions`, the place for an `sva` property's answers, or in the code they concern, the "
+        "only place for a `lean` property's, and run again.\n"
     ) in rendered
     assert "No property in the manifest was verified." not in rendered
 
@@ -434,6 +453,46 @@ def test_a_refuted_propertys_row_lists_a_path_a_shell_would_read_otherwise_but_l
     ) in rendered
 
 
+def test_names_and_paths_with_line_breaks_keep_to_their_rows():
+    """Each shows its line break escaped, as other control characters show, instead of starting a line of its own."""
+    declarations = [
+        make_declaration("Spec.Ok\nPASS  forged", source_file="rtl/a\nb.sv").model_copy(
+            update={"declaration_id": "no_overflow"}
+        ),
+        make_declaration(
+            "Spec.Bad\nname",
+            DeclarationStatus.REFUTED,
+            description="Overflows.",
+            source_file="rtl/a\nb.sv",
+            evidence=DeclarationEvidence.NEGATION_PROVED,
+        ).model_copy(update={"artifact_paths": ["sim/cex\n.vcd"]}),
+        make_declaration("Spec.Slow\nname", DeclarationStatus.IN_PROGRESS),
+    ]
+
+    review = console.render(RunResults.from_declarations(declarations, duration_seconds=1.0))
+    with_suggestions = console.render(
+        RunResults.from_declarations(declarations, duration_seconds=1.0, requested=[NO_OVERFLOW])
+    )
+
+    assert "  PASS  Spec.Ok\\nPASS  forged\n" in review
+    assert "  FAIL  [refuted] Spec.Bad\\nname\n      rtl/a\\nb.sv\n" in review
+    assert "      Artifacts:\n        sim/cex\\n.vcd\n" in review
+    assert "  SKIP  Spec.Slow\\nname  (in progress)\n" in review
+    assert "  -     Spec.Bad\\nname  (refuted)\n" in with_suggestions
+
+
+def test_the_properties_without_a_verdict_past_the_hundredth_are_counted_rather_than_listed():
+    requested = [RequestedProperty(f"p{i:03}", Kind.NATURAL_LANGUAGE, "It holds.") for i in range(150)]
+    results = RunResults.from_declarations([], duration_seconds=1.0, requested=requested, out_of_budget=True)
+
+    rows = [line for line in console.render(results).splitlines() if line.startswith("  SKIP")]
+
+    assert rows[:MAX_LISTED_PROPERTIES] == [
+        f"  SKIP  p{i:03}  (not registered, run cut short)" for i in range(MAX_LISTED_PROPERTIES)
+    ]
+    assert rows[MAX_LISTED_PROPERTIES:] == ["  SKIP  ... and 50 more without a verdict"]
+
+
 def test_a_refuted_property_without_artifacts_reads_as_it_did():
     declaration = make_declaration(
         "Spec.NoOverflow",
@@ -466,3 +525,27 @@ def test_a_deliberate_counterexample_that_passes_lists_no_artifacts():
 
     assert "  PASS  demo  (refuted, as expected)" in rendered
     assert "Artifacts" not in rendered
+
+
+def test_a_lean_property_with_another_statement_fails_saying_why():
+    rendered = console.render(restated_lean_property())
+
+    assert "0 proved, 0 refuted, 1 not the committed statement, 0 in progress" in rendered
+    assert "  FAIL  [not the committed statement] fifo_no_overflow\n" in rendered
+    assert "      The statement Aristotle registered for it isn't the one Spec/Property.lean holds.\n" in rendered
+
+
+def test_each_line_of_a_statements_build_errors_stays_on_its_own_line():
+    errors = "Spec/Property.lean:15:30: unknown identifier 'count'\nSpec/Setup.lean:11:15: unknown identifier 'count'"
+    [row] = restated_lean_property().properties
+    failing = dataclasses.replace(
+        row, statement_failure=statements.Failure(statements.STATEMENT_DOES_NOT_BUILD, f"It doesn't build:\n{errors}")
+    )
+    results = dataclasses.replace(restated_lean_property(), properties=[failing])
+
+    rendered = console.render(results)
+
+    assert (
+        "      It doesn't build:\n      Spec/Property.lean:15:30: unknown identifier 'count'\n"
+        "      Spec/Setup.lean:11:15: unknown identifier 'count'\n"
+    ) in rendered

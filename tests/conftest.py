@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import signal
 import socket
 import sys
 import tempfile
@@ -22,6 +23,7 @@ import httpx
 import pytest
 
 from aristotlelib import api_request, credentials
+from aristotlelib.cli import api_action
 from aristotlelib.cli.controller import _AfterStdoutHandler
 from aristotlelib.cli.version import get_version
 
@@ -294,12 +296,41 @@ def no_request_pacing(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
+def no_interrupt_yet(monkeypatch: pytest.MonkeyPatch):
+    """Start each test as each command starts: no interrupt held back, and no line ended after a ^C."""
+    monkeypatch.setattr(api_action, "_interrupt_held", False)
+    monkeypatch.setattr(api_action, "_interrupt_line_ended", False)
+
+
+@pytest.fixture(autouse=True)
 def restore_log_formatters():
     """Undo escape_logged_text(), which running a command installs on the root logger's handlers, pytest's included."""
     saved = [(handler, handler.formatter) for handler in logging.root.handlers]
     yield
     for handler, formatter in saved:
         handler.setFormatter(formatter)
+
+
+def cancel_from_the_loop(task: asyncio.Task) -> None:
+    """Cancel ``task`` from the event loop, as asyncio.run does on Ctrl-C from Python 3.11."""
+    asyncio.get_running_loop().call_soon(task.cancel)
+
+
+def raise_keyboard_interrupt() -> None:
+    """Raise KeyboardInterrupt; called from the event loop, as SIGTERM or Ctrl-C on Python 3.10 raise it there."""
+    raise KeyboardInterrupt
+
+
+@pytest.fixture
+def interrupt_handlers() -> Iterator[None]:
+    """SIGINT and SIGTERM as a command has them: each raises KeyboardInterrupt, SIGINT until asyncio.run takes it on
+    Python 3.11+; so a signal no handler takes ends the test, not the process."""
+    previous = [(sig, signal.signal(sig, signal.default_int_handler)) for sig in (signal.SIGINT, signal.SIGTERM)]
+    try:
+        yield
+    finally:
+        for sig, handler in previous:
+            signal.signal(sig, handler)
 
 
 @pytest.fixture

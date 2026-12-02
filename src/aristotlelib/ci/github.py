@@ -55,7 +55,9 @@ def _annotation(
             properties.append(f"line={source.line}")
 
     # A property with no verdict to describe takes the reason it has none as the message.
-    if result.unchecked_verdict:
+    if result.statement_failure is not None:
+        message = f"{result.name} {result.result_label}: {result.statement_failure.reason}"
+    elif result.unchecked_verdict:
         message = f"{result.name} {result.result_label}"
         if result.description:
             message += f": {result.description}"
@@ -68,7 +70,7 @@ def _annotation(
         message = f"{result.name} {result.result_label}. {in_progress_reason or ''}".rstrip()
         if result.description:
             message += f" {result.description}"
-    if summarized and result.refuted:
+    if summarized and result.refuted and result.statement_failure is None:
         message += f" {SUMMARY_POINTER}"
     if artifacts := artifact_lines(result):
         message += "\n" + "\n".join(artifacts)
@@ -378,7 +380,9 @@ def _summary_row(result: PropertyResult, workspace: Path | None) -> str:
     if where:
         name = f"{name}<br>{_code(where)}"
 
-    detail = _cell(*(part for part in (result.description, assuming) if part))
+    # A server's error comes a line per error, which stay apart.
+    reasons = result.statement_failure.reason.splitlines() if result.statement_failure is not None else []
+    detail = _cell(*(part for part in (*reasons, *result.build_errors, result.description, assuming) if part))
     return f"| {icon} | {name} | {result.result_label} | {detail} |"
 
 

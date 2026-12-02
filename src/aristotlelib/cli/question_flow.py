@@ -12,6 +12,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
+from aristotlelib.cli.table import one_line
 from aristotlelib.question import Question, QuestionClosed
 
 # Budget for one session from when it opens; not synchronised with the agent's own fifteen-minute wait.
@@ -102,14 +103,6 @@ async def read_stdin_line() -> str:
             return future.result()
         except UnicodeDecodeError:
             print("That line could not be read as text; type it again.")
-
-
-def one_line(text: str, width: int) -> str:
-    """``text`` with its whitespace collapsed to single spaces, cut to ``width`` characters with "..." if longer."""
-    text = " ".join(text.split())
-    if len(text) > width:
-        return text[: width - 3] + "..."
-    return text
 
 
 def pending_footer(count: int, project_id: str, read_only: bool = False) -> str:

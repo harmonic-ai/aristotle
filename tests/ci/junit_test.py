@@ -31,7 +31,7 @@ from aristotlelib.declaration import (
     DeclarationStatus,
     DeclarationType,
 )
-from tests.ci.conftest import expecting_refuted, make_declaration
+from tests.ci.conftest import expecting_refuted, make_declaration, restated_lean_property
 from tests.conftest import hard_link
 
 NO_OVERFLOW = RequestedProperty("no_overflow", Kind.NATURAL_LANGUAGE, "The FIFO never overflows.")
@@ -636,6 +636,80 @@ def test_a_test_case_from_a_subproject_names_the_file_from_the_repository_top():
     assert testcase.get("file") == "hw/rtl/counter.sv"
 
 
+@pytest.mark.parametrize("escaping", ["../../etc/passwd", "/etc/passwd", "C:\\keys\\id_rsa", "rtl\\..\\..\\up.sv"])
+def test_a_review_case_names_no_path_that_could_lead_out_of_the_checkout(escaping: str):
+    """As its annotation names none: a path the server gives that climbs out, or is absolute, by Windows rules too."""
+    results = RunResults.from_declarations(
+        [
+            make_declaration(
+                "Spec.A",
+                DeclarationStatus.REFUTED,
+                filename=escaping,
+                source_file=escaping,
+                source_line=3,
+                evidence=DeclarationEvidence.COUNTEREXAMPLE,
+            )
+        ],
+        duration_seconds=1.0,
+        path_prefix="hw/",
+    )
+
+    testcase = _suite(results).find("testcase")
+
+    assert testcase is not None
+    assert testcase.attrib == {"name": "Spec.A", "classname": "aristotle"}
+
+
+def test_a_review_case_with_a_source_that_could_lead_out_falls_back_to_its_generated_file():
+    results = RunResults.from_declarations(
+        [make_declaration("Spec.A", filename="Spec/A.lean", source_file="../../etc/passwd", source_line=3)],
+        duration_seconds=1.0,
+    )
+
+    testcase = _suite(results).find("testcase")
+
+    assert testcase is not None
+    assert testcase.attrib == {"name": "Spec.A", "classname": "Spec/A.lean"}
+
+
+def test_a_manifest_propertys_case_names_no_source_that_could_lead_out_of_the_checkout():
+    """Its classname is the suite's whatever the source, so only its file had the path to drop."""
+    declaration = make_declaration("Spec.NoOverflow", source_file="../../etc/passwd", source_line=3)
+    results = RunResults.from_declarations(
+        [declaration.model_copy(update={"declaration_id": "no_overflow"})],
+        duration_seconds=1.0,
+        requested=[NO_OVERFLOW],
+    )
+
+    testcase = _suite(results).find("testcase")
+
+    assert testcase is not None
+    assert testcase.attrib == {"name": "no_overflow", "classname": "aristotle"}
+
+
+def test_a_failures_message_keeps_its_line_breaks_on_every_python():
+    """A parser reads each line break in the message back, on every Python the CLI runs on."""
+    results = RunResults.from_declarations(
+        [
+            make_declaration(
+                "Spec.A",
+                DeclarationStatus.REFUTED,
+                description="Overflows when full.\nSee cycle 12.",
+                evidence=DeclarationEvidence.COUNTEREXAMPLE,
+            )
+        ],
+        duration_seconds=1.0,
+    )
+
+    xml = junit.to_string(results)
+
+    assert xml.startswith('<?xml version="1.0" ?>\n<testsuites ')
+    failure = ET.fromstring(xml).find("testsuite/testcase/failure")
+    assert failure is not None
+    assert failure.get("message") == "Overflows when full.\nSee cycle 12."
+    assert (failure.text or "").endswith("Overflows when full.\nSee cycle 12.")
+
+
 def test_a_manifest_property_the_run_did_not_register_is_a_skipped_case_with_no_file():
     results = RunResults.from_declarations([], duration_seconds=1.0, requested=[NO_OVERFLOW])
 
@@ -1013,8 +1087,51 @@ def test_a_refuted_propertys_failure_names_its_artifacts_and_the_download_comman
     ) in text
 
 
+def test_a_refuted_propertys_failure_keeps_each_artifact_path_on_its_line():
+    """A line break shows as \\n and another control character escaped, as the log shows them."""
+    text = _linked_failure_text(["sim/cex\n.vcd", "sim/e\x1bsc.vcd"])
+
+    assert "Artifacts:\n  sim/cex\\n.vcd\n  sim/e\\x1bsc.vcd\n" in text
+
+
 def test_a_refuted_propertys_failure_without_artifacts_reads_as_it_did():
     text = _linked_failure_text([])
 
     assert "Artifacts" not in text
     assert "def NoOverflow : Prop\n\nAristotle's summary of the run" in text
+
+
+def test_a_lean_property_with_another_statement_is_a_failure_saying_why():
+    failure = _suite(restated_lean_property()).find("testcase/failure")
+
+    assert failure is not None
+    assert failure.get("type") == "not the committed statement"
+    reason = "The statement Aristotle registered for it isn't the one Spec/Property.lean holds."
+    assert failure.get("message") == f"fifo_no_overflow not the committed statement: {reason}"
+    assert failure.text is not None
+    assert f"Result: not the committed statement\n\n{reason}\n\nRequested: Fifo.fifo_no_overflow in " in failure.text
+
+
+def test_a_lean_property_with_another_statement_carries_the_runs_summary_as_no_counterexample():
+    results = dataclasses.replace(restated_lean_property(), run_summary="It proved a weaker statement.")
+
+    failure = _suite(results).find("testcase/failure")
+
+    assert failure is not None and failure.text is not None
+    assert failure.text.endswith("\n\nAristotle's summary of the run:\nIt proved a weaker statement.")
+
+
+def test_a_property_whose_statement_does_not_build_is_skipped_with_lean_s_error():
+    declaration = make_declaration(
+        "Spec.NoOverflow", DeclarationStatus.FAILED, failure_reason=DeclarationFailureReason.STATEMENT_CHECK_FAILED
+    ).model_copy(update={"failure_message": "unknown identifier 'count'"})
+    results = RunResults.from_declarations([declaration], duration_seconds=1.0)
+
+    skipped = _suite(results).find("testcase/skipped")
+
+    assert skipped is not None
+    assert skipped.get("message") == (
+        "Unresolved: At the end of the run, Aristotle found that its statement doesn't build: "
+        "unknown identifier 'count'"
+    )
+    assert results.properties[0].result_label == "unresolved (its statement doesn't build)"

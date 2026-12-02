@@ -289,7 +289,8 @@ class ContinueAction(APIAction):
             if not task.live:
                 await log_download_hint(args.project_id)
                 if not args.json:
-                    log_next_steps(task, bool(properties))
+                    # --project-dir, which --files and --send-folder send from, else the current folder.
+                    log_next_steps(task, properties, Path(args.project_dir or "."))
             if unjudged is not None:
                 # The prompt was sent: 3, not the exit code of a refusal to retry, which would send it again.
                 log_unjudged(task.project_id, unjudged)

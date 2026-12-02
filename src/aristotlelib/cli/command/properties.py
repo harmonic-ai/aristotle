@@ -2,8 +2,6 @@ import argparse
 import logging
 import os
 import re
-import shutil
-import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -16,6 +14,15 @@ from aristotlelib.cli.api_action import (
     fetch_tasks,
     print_json,
 )
+from aristotlelib.cli.table import (
+    ELLIPSIS,
+    LEAST_WIDTH,
+    cell_text,
+    fit_widths,
+    print_rows,
+    terminal_width,
+    unfit_width,
+)
 from aristotlelib.date_utils import format_relative_time
 from aristotlelib.declaration import (
     Declaration,
@@ -25,7 +32,7 @@ from aristotlelib.declaration import (
     DeclarationType,
 )
 from aristotlelib.exit_codes import EXIT_NOT_FOUND
-from aristotlelib.printable import print_line
+from aristotlelib.printable import escape_controls
 from aristotlelib.project import Project
 from aristotlelib.results import DeclarationPage, DeclarationRecord, unchecked
 
@@ -55,15 +62,6 @@ SORT_KEYS: dict[str, tuple[Callable[[Declaration], Any], bool]] = {
 
 DEFAULT_LIMIT = 30
 
-NAME_WIDTH = 40
-"""The name column's preferred width; evidence and longer statuses can take space from it at a terminal."""
-STATUS_WIDTH = 22
-CREATED_BY_WIDTH = 10
-UPDATED_WIDTH = 14
-LOCATION_WIDTH = 30
-"""The most of a terminal's width held for locations when the name column widens; a longer location runs past it."""
-ELLIPSIS = "..."
-
 
 def project_not_found(error: AristotleAPIError) -> bool:
     """The server answers an unknown project id with 403, so 403 and 404 are both reported as not found."""
@@ -79,7 +77,7 @@ def created_by_label(declaration: Declaration) -> str:
     return "-"
 
 
-#: A failure reason short enough for STATUS_WIDTH where its label isn't; `aristotle property` gives the label.
+#: A failure reason short enough for the table where its label isn't; `aristotle property` gives the label.
 SHORT_FAILURE_REASONS = {DeclarationFailureReason.PROOF_CHECK_FAILED: "proof broken"}
 
 
@@ -129,6 +127,31 @@ def location_label(declaration: Declaration) -> str:
     if declaration.source_line is None:
         return declaration.source_file
     return f"{declaration.source_file}:{declaration.source_line}"
+
+
+def shown_location(location: str, width: int) -> str:
+    """``location`` cut at its start to fit ``width``, which keeps its line and as much of its path's end as fits."""
+    if len(location) <= width:
+        return location
+    return ELLIPSIS + location[len(location) - width + len(ELLIPSIS) :]
+
+
+def _shown(character: str) -> str:
+    """``character`` as it is if Python counts it printable, as it does a space; else escaped, but for a lone surrogate,
+    which is left to escape_controls()."""
+    if character.isprintable() or "\ud800" <= character <= "\udfff":
+        return character
+    return character.encode("unicode_escape").decode("ascii")
+
+
+def name_text(name: str) -> str:
+    """``name`` as the table shows it before any cut, and as `aristotle property` takes it: on one line, with every
+    character Python doesn't count printable escaped, such as a tab, a no-break space or a zero-width space, and a space
+    at either end as ``\\x20``, so that names apart only in such characters show apart; "-" if empty."""
+    body = name.strip(" ")
+    lead = len(name) - len(name.lstrip(" "))
+    trail = len(name) - lead - len(body)
+    return "\\x20" * lead + escape_controls("".join(map(_shown, body))) + "\\x20" * trail or "-"
 
 
 def truncate_middle(text: str, width: int) -> str:
@@ -208,12 +231,13 @@ def shown_names(names: list[str], width: int) -> list[str]:
     return [show(name) for name in names]
 
 
-def terminal_width() -> int | None:
-    """The width in columns of the terminal stdout writes to; None when stdout isn't a terminal."""
-    isatty = getattr(sys.stdout, "isatty", None)
-    if isatty is None or not isatty():
-        return None
-    return shutil.get_terminal_size().columns
+def fitted_names(names: list[str], width: int) -> list[str]:
+    """``names`` as shown_names() shows them at the narrowest width from ``width`` up at which each fits it."""
+    shown = shown_names(names, width)
+    while max(map(len, shown)) > width:
+        width += 1
+        shown = shown_names(names, width)
+    return shown
 
 
 def _statuses(args: argparse.Namespace) -> set[DeclarationStatus]:
@@ -345,31 +369,28 @@ class PropertiesAction(APIAction):
     def _print_table(declarations: list[Declaration], tasks: Sequence[AgentTask]) -> bool:
         """Print the table, with the verdicts the project's ``tasks`` show Aristotle never checked marked; return
         whether a name was shortened to fit the terminal."""
-        names = [declaration.name for declaration in declarations]
+        names = [name_text(declaration.name) for declaration in declarations]
         statuses = [status_label(declaration, tasks, short=True) for declaration in declarations]
-        status_width = max(STATUS_WIDTH, *map(len, statuses))
         evidence = [evidence_label(declaration) for declaration in declarations]
-        evidence_width = max(len("EVIDENCE"), *map(len, evidence))
-        locations = [location_label(declaration) for declaration in declarations]
-        location_width = min(LOCATION_WIDTH, max(len(location) for location in [*locations, "LOCATION"]))
-        others = status_width + evidence_width + CREATED_BY_WIDTH + UPDATED_WIDTH + location_width + 5
-        name_width = max(NAME_WIDTH, *map(len, names))
-        if (columns := terminal_width()) is not None:
-            # Evidence and a wider status take space from names so the table keeps its fit.
-            least = NAME_WIDTH - (status_width - STATUS_WIDTH) - evidence_width - 1
-            name_width = max(least, min(name_width, columns - others))
-        shown = shown_names(names, name_width)
-
-        print(
-            f"{'NAME':<{name_width}} {'STATUS':<{status_width}} {'EVIDENCE':<{evidence_width}} "
-            f"{'CREATED BY':<{CREATED_BY_WIDTH}} "
-            f"{'UPDATED':<{UPDATED_WIDTH}} LOCATION"
-        )
-        print("-" * (name_width + others))
-        for declaration, name, status, kind, location in zip(declarations, shown, statuses, evidence, locations):
-            updated = format_relative_time(declaration.last_updated)
-            print_line(
-                f"{name:<{name_width}} {status:<{status_width}} {kind:<{evidence_width}} "
-                f"{created_by_label(declaration):<{CREATED_BY_WIDTH}} {updated:<{UPDATED_WIDTH}} {location}"
-            )
+        authors = [created_by_label(declaration) for declaration in declarations]
+        updated = [format_relative_time(declaration.last_updated) for declaration in declarations]
+        locations = [cell_text(location_label(declaration)) for declaration in declarations]
+        headers = ("NAME", "STATUS", "EVIDENCE", "CREATED BY", "UPDATED", "LOCATION")
+        values = [names, statuses, evidence, authors, updated, locations]
+        natural = [max(len(header), *map(len, column)) for header, column in zip(headers, values)]
+        columns = terminal_width()
+        widths = fit_widths(natural, cuttable={0, 5}, columns=columns)
+        shown, cut_locations = names, locations
+        if columns is not None:
+            # The name column takes what the names need once each is told apart, and the locations fit what's left. A
+            # table that can't fit with names in full first tries them at the floor, where a namespace cut may need less.
+            unfit = sum(widths) + len(widths) > columns
+            shown = fitted_names(names, min(widths[0], LEAST_WIDTH) if unfit else widths[0])
+            widths = fit_widths([max(len(headers[0]), *map(len, shown)), *natural[1:]], cuttable={5}, columns=columns)
+            if sum(widths) + len(widths) > columns:
+                # Rows that wrap anyway keep as much of each name as of each location.
+                shown = fitted_names(names, max(widths[0], unfit_width(natural[0])))
+                widths[0] = max(len(headers[0]), *map(len, shown))
+            cut_locations = [shown_location(location, widths[5]) for location in locations]
+        print_rows(headers, zip(shown, *values[1:5], cut_locations), widths)
         return shown != names

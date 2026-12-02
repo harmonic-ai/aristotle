@@ -13,10 +13,10 @@ import tarfile
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncGenerator, Iterable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, NamedTuple, TypeVar
 from urllib.parse import quote, urlencode
 
 import httpx
@@ -89,7 +89,14 @@ def continuation_uploads(
         path = Path(os.path.abspath(path))
         if not path.is_relative_to(root) or not Path(os.path.realpath(path)).is_relative_to(real_root):
             raise ValueError(f"File {path} is outside project directory {root}")
-        if not os.path.isfile(path):
+        try:
+            is_file = stat.S_ISREG(os.stat(path).st_mode)
+        except PermissionError as e:
+            # In a folder it can't enter.
+            raise ValueError(f"{path} can't be read") from e
+        except (OSError, ValueError):
+            is_file = False
+        if not is_file:
             raise ValueError(f"{path} is not a file")
         if not os.access(path, os.R_OK):
             raise ValueError(f"{path} can't be read")
@@ -127,7 +134,7 @@ def validate_project_id(project_id: str) -> str:
     try:
         return str(uuid.UUID(project_id))
     except ValueError:
-        raise ValueError(f"'{project_id}' is not a project id (a UUID, as `aristotle list` shows)") from None
+        raise ValueError(f"'{project_id}' is not a project id (a UUID, as `aristotle list --full-ids` shows)") from None
 
 
 def same_project_id(project_id: str, other: str) -> bool:
@@ -480,8 +487,9 @@ def build_archive(
     Raises:
         LeanProjectError: nothing in ``project_dir`` would go up, or, without ``block`` or with ``follow_up``, an ignore
             rule leaves out each of its Verilog sources and no .c or .rs file goes up either, git could not say
-            which files it ignores, ``project_dir`` has an ``_ext`` folder where the block's files from outside it
-            would go, or the archive is over local_file_utils.MAX_FILE_SIZE_BYTES.
+            which files it ignores, the folder's .gitignore can't be read where it applies, ``project_dir`` has an
+            ``_ext`` folder where the block's files from outside it would go, or the archive is over
+            local_file_utils.MAX_FILE_SIZE_BYTES.
         verilog_bundle.BundleError: a file of the block changed after it was read, or a .v, .sv, .vh or .svh file in
             ``project_dir`` that would go up declares a black box beside another design unit.
         ArchiveError: a file couldn't be read, or was replaced while it was archived, or the archive written.
@@ -692,6 +700,20 @@ def _build_archive(
         logger.warning(local_file_utils.not_utf8_warning(sorted(not_utf8), "file"))
     if skipped_symlinks:
         logger.warning("WARNING: " + local_file_utils.skipped_symlinks_warning(skipped_symlinks))
+    if project_dir is not None and unreadable and names:
+        # A block can name a file in a folder the walk can't list, and nothing in a folder of credentials goes up.
+        holding = set(itertools.chain.from_iterable(PurePosixPath(name).parents for name in names))
+        unlisted = [
+            p
+            for p in sorted(unreadable)
+            if PurePosixPath(p.as_posix()) not in holding
+            and not local_file_utils.is_in_secret_folder(p / "_", project_dir)
+        ]
+        if unlisted:
+            logger.warning(
+                f"WARNING: Not uploading {len(unlisted)} folder(s) that can't be read, or anything in them:"
+                + local_file_utils.listing(unlisted)
+            )
     # Not when nothing goes up and a folder couldn't be read, which nothing_to_upload names.
     if project_dir is not None and block is None and (names or not unreadable):
         boxed_files = itertools.chain.from_iterable(box.files for box in withhold.blackboxes) if withhold else ()
@@ -744,9 +766,8 @@ _OTHER_SOURCES = (".c", ".rs")
 """Suffixes of a C or Rust file."""
 
 LEAN_FILES_WARNING = (
-    "WARNING: The folder holds .lean files. Aristotle verifies Verilog, C, and Rust code, "
-    "and writes the Lean itself: it doesn't verify Lean you send, and a project with only Lean files ends without "
-    "verifying anything."
+    "WARNING: The folder holds .lean files. Aristotle writes the Lean itself: it doesn't verify Lean you send, and a "
+    "project with only Lean files ends without verifying anything."
 )
 
 _LEFT_OUT_SHOWN = 5
@@ -839,7 +860,11 @@ PROJECT_ID_PREFIX_MIN_LENGTH = 8
 """Fewest hex digits of an id that Project.resolve_id accepts as a prefix."""
 
 PROJECT_LOOKUP_LIMIT = 2000
-"""How many of the caller's most recent projects Project.resolve_id searches for a name or id prefix."""
+"""How many of the caller's most recent projects Project.resolve_id searches for a name or id prefix on a server that
+can't filter the project list by them, and for a name too long to send as a filter."""
+
+TASK_LOOKUP_LIMIT = PROJECT_LOOKUP_LIMIT
+"""How many of a project's most recent tasks Project._find_tasks searches for an id prefix."""
 
 create_sent: contextvars.ContextVar[bool] = contextvars.ContextVar("create_sent", default=False)
 """Set once a Project.create() in this context starts sending its request, after which Aristotle may act on it however
@@ -863,21 +888,18 @@ _LOOKUP_PAGE_INTERVAL = 0.5
 """Least seconds between asking for two lookup pages, counting a refused page from its answered retry, once the
 per-second limit has refused one of the lookup's requests; the server allows each user 10 requests a second."""
 _LOOKUP_NOTE_SECONDS = 1.5
+_LOOKUP_FILTER_MAX_BYTES = 2048
+"""Longest name, in UTF-8, that a lookup sends the server to filter by: servers and proxies refuse a long URL."""
 _AMBIGUOUS_MATCHES_SHOWN = 10
+_ARCHIVED_MATCH_SECONDS = 10
+"""Longest a lookup that matched nothing waits for the archived projects that its message names."""
 
 
 class AmbiguousProjectError(ValueError):
     """A project name or id prefix matches more than one project; ``matches`` holds them, newest first."""
 
     def __init__(self, reference: str, matches: list["Project"]):
-        lines = [f"'{reference}' matches {len(matches)} projects. Give the id of one instead:"]
-        for project in matches[:_AMBIGUOUS_MATCHES_SHOWN]:
-            created = format_relative_time(project.created_at)
-            lines.append(
-                f"  {project.project_id}  {project.description or '-'} ({project.status.name}, created {created})"
-            )
-        if len(matches) > _AMBIGUOUS_MATCHES_SHOWN:
-            lines.append(f"  and {len(matches) - _AMBIGUOUS_MATCHES_SHOWN} more")
+        lines = [f"'{reference}' matches {len(matches)} projects. Give the id of one instead:", *_match_lines(matches)]
         super().__init__("\n".join(lines))
         self.reference = reference
         self.matches = matches
@@ -885,6 +907,17 @@ class AmbiguousProjectError(ValueError):
     def __reduce__(self) -> tuple[type["AmbiguousProjectError"], tuple[str, list["Project"]]]:
         """Rebuilds from the constructor's arguments; args holds only the message."""
         return type(self), (self.reference, self.matches)
+
+
+def _match_lines(matches: list["Project"]) -> list[str]:
+    """A line for each of the first _AMBIGUOUS_MATCHES_SHOWN of ``matches``, then how many more there are."""
+    lines = []
+    for project in matches[:_AMBIGUOUS_MATCHES_SHOWN]:
+        created = format_relative_time(project.created_at)
+        lines.append(f"  {project.project_id}  {project.description or '-'} ({project.status.name}, created {created})")
+    if len(matches) > _AMBIGUOUS_MATCHES_SHOWN:
+        lines.append(f"  and {len(matches) - _AMBIGUOUS_MATCHES_SHOWN} more")
+    return lines
 
 
 def _no_match_message(reference: str, by_prefix: bool, short_hex: bool, searched_all: bool, archived: bool) -> str:
@@ -903,6 +936,15 @@ def _no_match_message(reference: str, by_prefix: bool, short_hex: bool, searched
     return message
 
 
+def _filterable(name: str) -> bool:
+    """Whether a lookup can send ``name`` as a filter: UTF-8, which a lone surrogate isn't, of at most
+    _LOOKUP_FILTER_MAX_BYTES."""
+    try:
+        return len(name.encode()) <= _LOOKUP_FILTER_MAX_BYTES
+    except UnicodeEncodeError:
+        return False
+
+
 @asynccontextmanager
 async def _logged_if_slow(message: str) -> AsyncGenerator[None, None]:
     """Log ``message`` at INFO if the context is still open after _LOOKUP_NOTE_SECONDS."""
@@ -911,6 +953,44 @@ async def _logged_if_slow(message: str) -> AsyncGenerator[None, None]:
         yield
     finally:
         timer.cancel()
+
+
+_Listed = TypeVar("_Listed")
+
+
+async def _search(
+    client: api_request.AristotleRequestClient,
+    read_page: Callable[[api_request.AristotleRequestClient, str | None], Awaitable[tuple[list[_Listed], str | None]]],
+    limit: int | None = None,
+    note: str | None = None,
+    first: tuple[list[_Listed], str | None] | None = None,
+) -> tuple[list[_Listed], bool]:
+    """What ``read_page`` lists over ``client`` from the page each key starts, up to ``limit`` items of _LOOKUP_PAGE_SIZE
+    a page unless None, and whether that reached the last; with ``first``, unless None, as the first page, read already,
+    and ``note``, unless None, logged as the second page starts, or at a terminal once it is slow."""
+    listed: list[_Listed] = []
+    at_terminal = lookup_at_terminal.get()
+    pagination_key = None
+    pages = None if limit is None else limit // _LOOKUP_PAGE_SIZE
+    # One connection for every page, paced as any request is, and slower once the per-second limit refuses one.
+    async with _logged_if_slow(note) if note is not None and at_terminal else nullcontext():
+        started = time.monotonic()
+        for page in itertools.islice(itertools.count(), pages):
+            if page == 0 and first is not None:
+                items, pagination_key = first
+            else:
+                if page == 1 and note is not None and not at_terminal:
+                    logger.info(note)
+                if client.rate_limit_refusals:
+                    await asyncio.sleep(max(0.0, started + _LOOKUP_PAGE_INTERVAL - time.monotonic()))
+                started, refusals = time.monotonic(), client.rate_limit_refusals
+                items, pagination_key = await read_page(client, pagination_key)
+                if client.rate_limit_refusals > refusals:
+                    started = time.monotonic()
+            listed += items
+            if not pagination_key or not items:
+                return listed, True
+    return listed, False
 
 
 def project_web_url(project_id: str) -> str:
@@ -990,6 +1070,7 @@ class Project(AristotleObject):
         public_file_path: str | None = None,
         agent_questions_setting: AgentQuestionsSetting = AgentQuestionsSetting.TIMEOUT_15_MIN,
         name: str | None = None,
+        read_only_files: Sequence[str] = (),
     ) -> "Project":
         """Create a project from a prompt and a tar file.
 
@@ -1001,18 +1082,28 @@ class Project(AristotleObject):
                 minutes for each answer; DISABLED turns questions off.
             name: The project's name, without surrounding whitespace; a server that doesn't take one names it as
                 it would without, which the returned project's ``description`` shows.
+            read_only_files: Files in the upload, by their paths in it, that the run is to leave as they are, as
+                `aristotle ci` names the files of the Lean statements it checks. Aristotle records them with the run.
 
         Returns:
             The created Project instance.
 
         Raises:
-            ValueError: If the prompt is empty, or the name is.
+            ValueError: If the prompt is empty, or the name is, or file_path_error() refuses a read-only file's path.
+            TypeError: If ``read_only_files`` is one string rather than a list of them.
             LeanProjectError: If the tar file is over local_file_utils.MAX_FILE_SIZE_BYTES.
         """
         validate_prompt(prompt)
         fields: dict[str, Any] = {"prompt": prompt, "agent_questions_setting": agent_questions_setting.value}
         if name is not None:
             fields["name"] = validate_project_name(name)
+        if isinstance(read_only_files, str):
+            raise TypeError("read_only_files takes a list of paths, not one string")
+        for file_path in read_only_files:
+            if (error := file_path_error(file_path)) is not None:
+                raise ValueError(f"Read-only file {file_path!r}: {error}")
+        if read_only_files:
+            fields["read_only_files"] = list(read_only_files)
         body = json.dumps(fields)
         with ExitStack() as stack:
             files = None
@@ -1078,13 +1169,13 @@ class Project(AristotleObject):
         ``local_file_utils.LEAN_BUILD_FILES``, files that local_file_utils.is_secret_path calls credentials, by name or
         by folder, result archives an earlier run saved, and files whose names aren't UTF-8; the ``aristotle`` logger
         names which tracked files but .lean ones, which credential files, which result archives and which names that
-        aren't UTF-8 it left out, without ``block``, the Verilog sources an ignore rule leaves out when none goes up
-        but a .c or .rs file does, and, when a .lean file other than Lean's build files goes up, that Aristotle doesn't
-        verify Lean.
+        aren't UTF-8 it left out, which folders it can't list, but for one of credentials or one holding a file of
+        ``block``, without ``block``, the Verilog sources an ignore rule leaves out when none goes up but a .c or .rs
+        file does, and, when a .lean file other than Lean's build files goes up, that Aristotle doesn't verify Lean.
 
         Args:
             prompt: Tells Aristotle what to do.
-            project_dir: Path to the directory with the code to verify, e.g. a Verilog, C, or Rust project.
+            project_dir: Path to the directory with the code to verify.
             agent_questions_setting: Whether the agent can ask questions. By default it can, and waits up to 15
                 minutes for each answer; DISABLED turns questions off.
             name: The project's name, as for create().
@@ -1102,7 +1193,8 @@ class Project(AristotleObject):
             ValueError: If the prompt or the name is empty, or the path is empty or not a directory.
             LeanProjectError: If Aristotle cannot take the directory, nothing in it would go up, or without ``block``
                 an ignore rule leaves out each of its Verilog sources and no .c or .rs file goes up either, git
-                cannot say which files it ignores, or the archive is over local_file_utils.MAX_FILE_SIZE_BYTES.
+                cannot say which files it ignores, the folder's .gitignore can't be read where it applies, or the
+                archive is over local_file_utils.MAX_FILE_SIZE_BYTES.
             verilog_bundle.BundleError: If a file of ``block`` changed after it was read, or a .v, .sv, .vh or .svh
                 file in ``project_dir`` that would go up declares a black box beside another design unit.
             ArchiveError: If a file can't be read, or is replaced while it is archived, or the archive written: an
@@ -1171,17 +1263,17 @@ class Project(AristotleObject):
             params["archived"] = True
 
         async with api_request.AristotleRequestClient() as client:
-            return await cls._list_page(client, params)
+            page = await cls._list_page(client, params)
+        return page.projects, page.pagination_key
 
     @classmethod
-    async def _list_page(
-        cls, client: api_request.AristotleRequestClient, params: dict[str, Any]
-    ) -> tuple[list["Project"], str | None]:
-        """One page of the caller's projects, and the key of the next, over an open client."""
+    async def _list_page(cls, client: api_request.AristotleRequestClient, params: dict[str, Any]) -> "_ListedPage":
+        """One page of the caller's projects over an open client."""
 
-        def read(response: httpx.Response) -> tuple[list["Project"], str | None]:
+        def read(response: httpx.Response) -> _ListedPage:
             page = _ProjectPage.model_validate(response.json())
-            return [cls.model_validate(project) for project in page.projects], page.pagination_key
+            projects: list[Project] = [cls.model_validate(project) for project in page.projects]
+            return _ListedPage(projects, page.pagination_key, page.name, page.id_prefix)
 
         return await client.get(f"/{cls.endpoint_prefix}", params=params, read=read)
 
@@ -1190,21 +1282,26 @@ class Project(AristotleObject):
         """Return the id of the project that a UUID, a unique id prefix or a name refers to.
 
         A UUID, in any case and with or without dashes, is returned in canonical form without a request.
-        Anything else is looked up among the caller's PROJECT_LOOKUP_LIMIT most recent projects, archived ones left
-        out, or with ``archived`` among the most recent archived ones alone: an id prefix of at least
-        PROJECT_ID_PREFIX_MIN_LENGTH hex digits (case and dashes ignored) or an exact name, and failing both, a name in
-        another case. Surrounding whitespace is ignored.
+        Anything else is looked up among the caller's projects, archived ones left out, or with ``archived`` among
+        their archived ones alone: every one on a server that filters the project list by name and id prefix, and
+        otherwise, or for a name too long to send as a filter, the PROJECT_LOOKUP_LIMIT most recent. It matches an id
+        prefix of at least PROJECT_ID_PREFIX_MIN_LENGTH hex digits (case and dashes ignored) or an exact name, and
+        failing both, a name in another case. Surrounding whitespace is ignored.
 
         Raises:
-            AristotleNotFoundError: If no project matches.
+            AristotleNotFoundError: If no project matches; without ``archived``, after a second lookup, among archived
+                projects, whose matches its message names when they are listed within 10 seconds.
             AmbiguousProjectError: If more than one project matches.
         """
         project_id, _ = await cls._resolve(reference, archived=archived)
         return project_id
 
     @classmethod
-    async def _resolve(cls, reference: str, *, archived: bool = False) -> tuple[str, "Project | None"]:
-        """resolve_id's id, with the project as the lookup listed it; None for a UUID, which takes no request."""
+    async def _resolve(
+        cls, reference: str, *, archived: bool = False, announce: bool = True
+    ) -> tuple[str, "Project | None"]:
+        """resolve_id's id, with the project as the lookup listed it; None for a UUID, which takes no request. Without
+        ``announce``, the search never says it is searching."""
         reference = reference.strip()
         try:
             return validate_project_id(reference), None
@@ -1217,45 +1314,18 @@ class Project(AristotleObject):
         is_hex = all(c in "0123456789abcdef" for c in digits)
         by_prefix = is_hex and len(digits) >= PROJECT_ID_PREFIX_MIN_LENGTH
         folded = reference.casefold()
+        listed, searched_all = await cls._candidates(reference, digits if by_prefix else None, archived, announce)
 
         matched: list[Project] = []
         other_case: list[Project] = []
-        searched_all = False
-        pagination_key = None
-        filters = {"archived": True} if archived else {}
-        kind = "archived projects" if archived else "projects"
-        note = (
-            f"Searching your {PROJECT_LOOKUP_LIMIT:,} most recent {kind} for '{reference}'. "
-            "A full project id needs no search."
-        )
-        at_terminal = lookup_at_terminal.get()
-        # One connection for every page, paced as any request is, and slower once the per-second limit refuses one.
-        async with (
-            api_request.AristotleRequestClient() as client,
-            _logged_if_slow(note) if at_terminal else nullcontext(),
-        ):
-            started = 0.0
-            for page in range(PROJECT_LOOKUP_LIMIT // _LOOKUP_PAGE_SIZE):
-                if page == 1 and not at_terminal:
-                    logger.info(note)
-                if client.rate_limit_refusals:
-                    await asyncio.sleep(max(0.0, started + _LOOKUP_PAGE_INTERVAL - time.monotonic()))
-                started, refusals = time.monotonic(), client.rate_limit_refusals
-                params = {**filters, "pagination_key": pagination_key, "limit": _LOOKUP_PAGE_SIZE}
-                projects, pagination_key = await cls._list_page(client, params)
-                if client.rate_limit_refusals > refusals:
-                    started = time.monotonic()
-                for project in projects:
-                    name = (project.description or "").strip()
-                    if (by_prefix and project.project_id.replace("-", "").lower().startswith(digits)) or (
-                        name and name == reference
-                    ):
-                        matched.append(project)
-                    elif name and name.casefold() == folded:
-                        other_case.append(project)
-                if not pagination_key or not projects:
-                    searched_all = True
-                    break
+        for project in listed:
+            name = (project.description or "").strip()
+            if (by_prefix and project.project_id.replace("-", "").lower().startswith(digits)) or (
+                name and name == reference
+            ):
+                matched.append(project)
+            elif name and name.casefold() == folded:
+                other_case.append(project)
 
         matches = matched or other_case
         if len(matches) == 1:
@@ -1263,9 +1333,108 @@ class Project(AristotleObject):
         if matches:
             raise AmbiguousProjectError(reference, matches)
         short_hex = is_hex and 0 < len(digits) < PROJECT_ID_PREFIX_MIN_LENGTH
-        raise api_request.AristotleNotFoundError(
-            "project", reference, message=_no_match_message(reference, by_prefix, short_hex, searched_all, archived)
+        message = _no_match_message(reference, by_prefix, short_hex, searched_all, archived)
+        if not archived:
+            message += await cls._archived_match_note(reference)
+        raise api_request.AristotleNotFoundError("project", reference, message=message)
+
+    @classmethod
+    async def _archived_match_note(cls, reference: str) -> str:
+        """What a lookup that matched nothing adds when ``reference`` matches archived projects: the one and how to
+        unarchive it, or several; nothing when none matches, or when the archived projects can't be listed within
+        _ARCHIVED_MATCH_SECONDS, a search that logs only at debug level."""
+        try:
+            with api_request.quietly(lambda: True):
+                lookup = cls._resolve(reference, archived=True, announce=False)
+                project_id, _ = await asyncio.wait_for(lookup, _ARCHIVED_MATCH_SECONDS)
+        except AmbiguousProjectError as e:
+            lead = (
+                f"{len(e.matches)} archived projects match '{reference}'. Give the full id of one, or unarchive it "
+                "with `aristotle unarchive <id>`:"
+            )
+            return "\n" + "\n".join([lead, *_match_lines(e.matches)])
+        except api_request.AristotleNotFoundError:
+            return ""
+        except asyncio.TimeoutError:
+            logger.debug(f"Archived projects weren't listed within {_ARCHIVED_MATCH_SECONDS} s")
+            return ""
+        except api_request.AristotleAPIError as e:
+            logger.debug(f"Archived projects couldn't be listed: {e}")
+            return ""
+        lead = f"Archived project {project_id} matches '{reference}'. Give its full id, or unarchive it with"
+        return "\n" + shell_hint(lead, ["aristotle", "unarchive", project_id])
+
+    @classmethod
+    async def _find_tasks(cls, project_id: str, reference: str, digits: str) -> tuple[list[AgentTask], bool]:
+        """The tasks among the project's TASK_LOOKUP_LIMIT most recent whose ids start with ``digits``, the hex digits of
+        ``reference`` with case and dashes ignored, newest first; and whether that searched them all."""
+        note = (
+            f"Searching the project's {TASK_LOOKUP_LIMIT:,} most recent tasks for '{reference}'. "
+            "A full task id needs no search."
         )
+
+        async def read_page(
+            client: api_request.AristotleRequestClient, pagination_key: str | None
+        ) -> tuple[list[AgentTask], str | None]:
+            params = {"pagination_key": pagination_key, "limit": _LOOKUP_PAGE_SIZE, "ascending": False}
+            path = f"/{cls.endpoint_prefix}/{project_id}/tasks"
+            page = await client.get(path, params=params, read=api_request.json_as(_TaskPage))
+            return page.agent_tasks, page.pagination_key
+
+        try:
+            async with api_request.AristotleRequestClient() as client:
+                tasks, searched_all = await _search(client, read_page, TASK_LOOKUP_LIMIT, note)
+        except api_request.AristotleAPIError as e:
+            if isinstance(e, api_request._IntermediaryError):
+                raise
+            if e.status_code in (403, 404):
+                raise api_request.AristotleNotFoundError(cls.endpoint_prefix, project_id, e.status_code) from e
+            if e.status_code == 410:
+                message = f"Project {project_id} was deleted."
+                raise api_request.AristotleNotFoundError(cls.endpoint_prefix, project_id, 410, message) from e
+            raise
+        return [task for task in tasks if task.agent_task_id.replace("-", "").lower().startswith(digits)], searched_all
+
+    @classmethod
+    async def _candidates(
+        cls, name: str, id_prefix: str | None, archived: bool, announce: bool
+    ) -> tuple[list["Project"], bool]:
+        """_resolve's candidates, newest first, and whether they hold every match: of the caller's projects, or with
+        ``archived`` their archived ones, those a server's filters by ``name`` and by ``id_prefix`` unless None keep,
+        else the PROJECT_LOOKUP_LIMIT most recent. Without ``announce``, the search never says it is searching."""
+        listing = {"archived": True} if archived else {}
+        filters = {**listing, "name": name, "id_prefix": id_prefix}
+
+        def reader(
+            query: dict[str, Any],
+        ) -> Callable[[api_request.AristotleRequestClient, str | None], Awaitable[tuple[list[Project], str | None]]]:
+            async def read_page(
+                client: api_request.AristotleRequestClient, pagination_key: str | None
+            ) -> tuple[list[Project], str | None]:
+                page = await cls._list_page(
+                    client, {**query, "pagination_key": pagination_key, "limit": _LOOKUP_PAGE_SIZE}
+                )
+                return page.projects, page.pagination_key
+
+            return read_page
+
+        first: tuple[list[Project], str | None] | None = None
+        # One connection for the first answer and every page after it.
+        async with api_request.AristotleRequestClient() as client:
+            if _filterable(name):
+                answer = await cls._list_page(client, {**filters, "limit": _LOOKUP_PAGE_SIZE})
+                first = (answer.projects, answer.pagination_key)
+                if (answer.name, answer.id_prefix) == (name, id_prefix):
+                    return await _search(client, reader(filters), first=first)
+                # A server that predates the filters ignores them, and answers with its newest page, echoing neither.
+                if (answer.name, answer.id_prefix) != (None, None):
+                    first = None
+            kind = "archived projects" if archived else "projects"
+            note = (
+                f"Searching your {PROJECT_LOOKUP_LIMIT:,} most recent {kind} for '{name}'. "
+                "A full project id needs no search."
+            )
+            return await _search(client, reader(listing), PROJECT_LOOKUP_LIMIT, note if announce else None, first)
 
     @classmethod
     async def rename_by_id(cls, project_id: str, name: str) -> "Project":
@@ -1623,6 +1792,18 @@ class Project(AristotleObject):
 class _ProjectPage(pydantic.BaseModel):
     projects: list[dict[str, Any]]
     pagination_key: str | None = None
+    name: str | None = None
+    id_prefix: str | None = None
+
+
+class _ListedPage(NamedTuple):
+    """A page of the project list, with the ``name`` and ``id_prefix`` filters the server says it applied: None for
+    each it didn't, and from a server that predates them."""
+
+    projects: list[Project]
+    pagination_key: str | None
+    name: str | None
+    id_prefix: str | None
 
 
 class _TaskPage(pydantic.BaseModel):

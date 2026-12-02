@@ -9,7 +9,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -35,12 +34,6 @@ SOURCE_EXTENSIONS = frozenset(
 
 #: The subset of SOURCE_EXTENSIONS that is Verilog, whose build configuration comes from a filelist.
 VERILOG_EXTENSIONS = verilog_bundle.VERILOG_SUFFIXES
-
-#: What makes Aristotle find Verilog in a ``.v`` or ``.sv`` file, rather than Coq, which shares ``.v``.
-VERILOG_KEYWORD = re.compile(rb"\bendmodule\b")
-
-#: The language of each extension in SOURCE_EXTENSIONS that Aristotle proves only where the account enables it.
-GATED_EXTENSIONS = {**dict.fromkeys(VERILOG_EXTENSIONS, "Verilog"), ".c": "C", ".h": "C"}
 
 #: Extensions conventionally used for a Verilog filelist ("dot-f file").
 FILELIST_EXTENSIONS = frozenset({".f", ".flist"})
@@ -609,33 +602,11 @@ def is_source_file(path: Path) -> bool:
     return path.suffix.lower() in SOURCE_EXTENSIONS
 
 
-def gated_languages(root: Path, paths: list[Path], taken: Sequence[Path] = ()) -> list[str]:
-    """The languages enabled per account that Aristotle finds in the upload of ``paths`` under ``root``, and of
-    ``taken``, files that go up whatever the upload set's rules, as a block's do, sorted, by its own rules: C for a name
-    ending ``.c`` and Verilog for ``.v`` or ``.sv`` containing VERILOG_KEYWORD."""
-    languages: set[str] = set()
-    for path in [*uploaded_paths(root, paths, taken), *taken]:
-        if path.name.endswith(".c"):
-            languages.add("C")
-        elif "Verilog" not in languages and path.name.endswith((".v", ".sv")) and _declares_a_module(root / path):
-            languages.add("Verilog")
-    return sorted(languages)
-
-
-def uploaded_paths(root: Path, paths: list[Path], taken: Sequence[Path] = ()) -> list[Path]:
-    """The ``paths`` runner.build_tarball uploads: regular files but credentials, and links to a regular file it uploads,
-    one of ``taken`` included: files that go up whatever these rules say, as a block's do."""
+def uploaded_paths(root: Path, paths: list[Path]) -> list[Path]:
+    """The ``paths`` runner.build_tarball uploads: regular files but credentials, and links to a regular file it uploads."""
     regular: list[Path] = []
     links: list[Path] = []
     archived: set[tuple[int, int]] = set()
-    for path in taken:
-        try:
-            # Through a link, as the block writes it.
-            identity = local_file_utils.file_identity(os.stat(root / path))
-        except OSError:
-            continue
-        if identity is not None:
-            archived.add(identity)
     for path in paths:
         if local_file_utils.is_secret_path(path, root):
             continue
@@ -657,27 +628,6 @@ def uploaded_paths(root: Path, paths: list[Path], taken: Sequence[Path] = ()) ->
         if stat.S_ISREG(target.st_mode) and local_file_utils.file_identity(target) in archived:
             regular.append(path)
     return regular
-
-
-def _declares_a_module(path: Path) -> bool:
-    """Whether the regular file ``path`` names, through a link if it is one, contains VERILOG_KEYWORD, read a mebibyte
-    at a time."""
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-    except OSError:
-        return False
-    with os.fdopen(fd, "rb") as file:
-        try:
-            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
-                return False
-            tail = b""
-            while chunk := file.read(1 << 20):
-                if VERILOG_KEYWORD.search(tail + chunk):
-                    return True
-                tail = chunk[-16:]
-        except OSError:
-            return False
-    return False
 
 
 def find_filelists(upload_files: list[Path]) -> list[Path]:
@@ -831,8 +781,24 @@ def _upload_files(
     if not upload_files and not allow_empty:
         if warn:
             _warn_held_back(root, held_back)
-        raise ScopeError(f"No tracked files found in {root}. Has the repository been checked out?")
+        raise ScopeError(_no_tracked_files(root))
     return upload_files, not_utf8, held_back
+
+
+def _no_tracked_files(root: Path) -> str:
+    """Why ``root`` has no file to upload: git tracks none of the files it holds, or it holds none it doesn't ignore,
+    as a checkout that was never made, which is also said when git can't list them."""
+    untracked = ("--others", "--exclude-standard", "--directory", "--no-empty-directory")
+    try:
+        unadded = not _ls_files(root) and bool(_ls_files(root, *untracked))
+    except ScopeError:
+        unadded = False
+    if unadded:
+        return (
+            f"No tracked files found in {root}: git tracks none of the files in it, and only tracked files are "
+            "uploaded. Add them with `git add`, then run again."
+        )
+    return f"No tracked files found in {root}. Has the repository been checked out?"
 
 
 def _result(root: Path, upload_files: list[Path], focus_files: list[Path], held_back: list[Path]) -> ScopeResult:

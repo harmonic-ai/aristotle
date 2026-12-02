@@ -3,9 +3,10 @@
 import argparse
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+import httpx
 import pytest
 
 from aristotlelib.agent_task import TaskStatus
@@ -351,3 +352,134 @@ def test_a_run_status_this_version_does_not_know_reads_as_unknown_without_a_warn
 
     assert project.latest_run_status == TaskStatus.UNKNOWN
     assert caplog.records == []
+
+
+CI_RUNS = [
+    "acme-hw/fifo-controller: ci @ fix/overflow-guard 9be41d0",
+    "acme-hw/fifo-controller: ci @ main 3f2a9c1",
+]
+
+IDS = [
+    "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f",
+    "9be41d07-6c2a-4f3e-b5d6-1a8c7e9f2b40",
+    "c3f1e8a2-5d4b-4a6c-9e0f-7b2d8c1a3e65",
+]
+"""Project ids apart in their first 8 characters."""
+
+
+async def _table(capsys, names: list[str | None], columns: int | None, *argv: str, ids: list[str] = IDS) -> list[str]:
+    """The lines of the table of projects named ``names``, with ``ids``, at a terminal ``columns`` wide, or piped for
+    None, as `aristotle list` with ``argv`` prints it."""
+    parser = argparse.ArgumentParser()
+    action = ListAction(parser.add_subparsers())
+    action.add_action_arguments()
+    # Created "3 hours ago", which keeps the columns' widths from changing with the date.
+    created = datetime.now(timezone.utc) - timedelta(hours=3, minutes=1)
+    projects = [
+        _project(project_id, ProjectStatus.IDLE).model_copy(update={"description": name, "created_at": created})
+        for project_id, name in zip(ids, names)
+    ]
+
+    with (
+        patch("aristotlelib.cli.command.list.Project.list_projects", return_value=(projects, None)),
+        patch("aristotlelib.cli.table.terminal_width", return_value=columns),
+    ):
+        await action.run_action(action.parser.parse_args(list(argv)))
+
+    return capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("columns", [None, 200], ids=["piped", "terminal"])
+async def test_a_name_over_several_lines_stays_on_its_row(columns: int | None, capsys):
+    lines = await _table(capsys, ["Here is the final version:\n\n  Prove that\tthe FIFO never overflows.\n"], columns)
+
+    [row] = lines[2:]
+    name, status = lines[0].index("NAME"), lines[0].index("STATUS")
+    assert row[name:status] == "Here is the final version: Prove that the FIFO never overflows. "
+    assert row[status:].split() == ["IDLE", "-"]
+
+
+async def test_piped_output_prints_every_name_in_full(capsys):
+    lines = await _table(capsys, [*CI_RUNS, None], columns=None)
+
+    name, status = lines[0].index("NAME"), lines[0].index("STATUS")
+    assert [line[name:status].rstrip() for line in lines[2:]] == [*CI_RUNS, "-"]
+    assert all(line[status:].startswith("IDLE") for line in lines[2:])
+
+
+async def test_a_terminal_sizes_the_name_column_to_its_width(capsys):
+    lines = await _table(capsys, [*CI_RUNS, "counter saturation"], 110, "--full-ids")
+
+    name, status = lines[0].index("NAME"), lines[0].index("STATUS")
+    names = [line[name:status].rstrip() for line in lines[2:]]
+    assert names == ["acme-hw/fifo-controller: ci @ fix/overflo...", CI_RUNS[1], "counter saturation"]
+    assert max(map(len, lines)) == 109
+
+
+@pytest.mark.parametrize(
+    ("columns", "shown"),
+    [(82, "acme-hw/fifo-..."), (81, "acme-hw/fifo-controller: ci...")],
+    ids=["fits with 16 characters", "can't fit, so 30 and wrap"],
+)
+async def test_names_keep_16_characters_to_fit_the_terminal_and_30_where_it_cant(columns: int, shown: str, capsys):
+    lines = await _table(capsys, CI_RUNS, columns, "--full-ids")
+
+    name, status = lines[0].index("NAME"), lines[0].index("STATUS")
+    assert [line[name:status].rstrip() for line in lines[2:]] == [shown] * 2
+
+
+async def test_at_80_columns_the_table_shows_8_characters_of_each_id_and_fits(capsys):
+    lines = await _table(capsys, [*CI_RUNS, "counter saturation"], columns=80)
+
+    assert [line.split()[0] for line in lines[2:]] == ["5f0c1d2e", "9be41d07", "c3f1e8a2"]
+    name, status = lines[0].index("NAME"), lines[0].index("STATUS")
+    names = [line[name:status].rstrip() for line in lines[2:]]
+    assert names == ["acme-hw/fifo-controller: ci @ fix/overf...", CI_RUNS[1], "counter saturation"]
+    assert max(map(len, lines)) == 79
+
+
+@pytest.mark.parametrize(
+    ("columns", "argv", "shown"),
+    [
+        (80, (), ["5f0c1d2e", "9be41d07", "c3f1e8a2"]),
+        (None, (), IDS),
+        (80, ("--full-ids",), IDS),
+        (None, ("--full-ids",), IDS),
+        (80, ("--archived",), IDS),
+    ],
+    ids=["terminal", "piped", "terminal --full-ids", "piped --full-ids", "terminal --archived"],
+)
+async def test_ids_show_8_characters_at_a_terminal_and_in_full_piped_with_full_ids_or_archived(
+    columns: int | None, argv: tuple[str, ...], shown: list[str], capsys
+):
+    lines = await _table(capsys, [*CI_RUNS, "counter saturation"], columns, *argv)
+
+    assert [line.split()[0] for line in lines[2:]] == shown
+
+
+SHARED = ["2fa30605-6b1e-4c9d-8a7f-3e5d1c0b9a82", "2fa30605-6b2f-4d0e-9b8a-4f6e2d1c0b93"]
+"""Two project ids alike in their first 11 characters."""
+
+
+async def test_ids_alike_in_their_first_8_characters_show_as_many_more_as_tell_them_apart(capsys):
+    lines = await _table(capsys, ["one", "two", "three"], 80, ids=[SHARED[0], IDS[1], SHARED[1]])
+
+    assert [line.split()[0] for line in lines[2:]] == ["2fa30605-6b1", "9be41d07", "2fa30605-6b2"]
+
+
+@pytest.mark.usefixtures("project_lookup")
+async def test_each_id_the_table_shows_finds_its_project(api_server, capsys):
+    ids = [SHARED[0], IDS[1], SHARED[1]]
+    shown = [line.split()[0] for line in (await _table(capsys, ["one", "two", "three"], 80, ids=ids))[2:]]
+    page = {"projects": [_project(project_id, ProjectStatus.IDLE).model_dump(mode="json") for project_id in ids]}
+    api_server(*[httpx.Response(200, json={**page, "pagination_key": None}) for _ in shown])
+
+    assert [await Project.resolve_id(short_id) for short_id in shown] == ids
+
+
+@pytest.mark.parametrize("argv", [("--json",), ("--json", "--full-ids")], ids=["--json", "with --full-ids"])
+async def test_json_keeps_each_id_in_full(argv: tuple[str, ...], capsys):
+    ids = [SHARED[0], IDS[1], SHARED[1]]
+    lines = await _table(capsys, ["one", "two", "three"], 80, *argv, ids=ids)
+
+    assert [record["project_id"] for record in json.loads("\n".join(lines))["projects"]] == ids

@@ -4,6 +4,7 @@ import dataclasses
 
 import pytest
 
+from aristotlelib.ci import statements
 from aristotlelib.ci.manifest import Kind, RequestedProperty
 from aristotlelib.ci.results import (
     CANCELED_REASON,
@@ -739,3 +740,202 @@ def test_a_property_the_manifest_expects_refuted_without_a_checked_verdict_is_un
     assert [p.name for p in results.without_verdict] == ["demo"]
     assert results.passed == [] and results.failed == []
     assert results.without_verdict[0].result_label not in (EXPECTED_FAILURE, UNEXPECTEDLY_PROVED)
+
+
+STATEMENT = "@[expose] public def fifo_no_overflow : Prop :=\n  ∀ T : Execution, NoOverflow T"
+COMMITTED = {"Spec/Property.lean": f"module\n\npublic import Spec.Setup\n\n{STATEMENT}\n"}
+LEAN = RequestedProperty("fifo_no_overflow", Kind.LEAN, "Fifo.fifo_no_overflow", file="Spec/Property.lean")
+
+
+def _stated(status: DeclarationStatus = DeclarationStatus.PROVED, lean_code: str = STATEMENT, **kwargs) -> Declaration:
+    evidence = DeclarationEvidence.COUNTEREXAMPLE if status == DeclarationStatus.REFUTED else None
+    return _declared(
+        "fifo_no_overflow",
+        name="Fifo.fifo_no_overflow",
+        status=status,
+        lean_code=lean_code,
+        evidence=evidence,
+        **kwargs,
+    )
+
+
+def _lean_results(declaration: Declaration, requested: RequestedProperty = LEAN, **run: bool) -> RunResults:
+    return RunResults.from_declarations(
+        [declaration], duration_seconds=1.0, requested=[requested], committed=COMMITTED, **run
+    )
+
+
+@pytest.mark.parametrize(
+    ("reason", "message", "errors"),
+    [
+        (
+            DeclarationFailureReason.STATEMENT_CHECK_FAILED,
+            "a.lean:1:1: Lean rejects this line\n\n  And more errors in a.lean. ",
+            ["a.lean:1:1: Lean rejects this line", "And more errors in a.lean."],
+        ),
+        (DeclarationFailureReason.STATEMENT_CHECK_FAILED, None, []),
+        (DeclarationFailureReason.INCOMPLETE, "ran out of steps", []),
+    ],
+    ids=["statement-check", "without-error", "other-reason"],
+)
+def test_lean_s_errors_come_with_the_statement_check_reason_alone(reason, message: str | None, errors: list[str]):
+    declaration = make_declaration("Spec.P", DeclarationStatus.FAILED, failure_reason=reason)
+
+    [row] = RunResults.from_declarations(
+        [declaration.model_copy(update={"failure_message": message})], duration_seconds=1.0
+    ).properties
+
+    assert row.build_errors == errors
+
+
+def test_a_lean_property_whose_statement_does_not_build_gives_lean_s_errors_once():
+    declaration = _stated(
+        DeclarationStatus.FAILED, failure_reason=DeclarationFailureReason.STATEMENT_CHECK_FAILED
+    ).model_copy(update={"failure_message": "Spec/Property.lean:2:4: unknown identifier 'count'"})
+
+    [row] = _lean_results(declaration).properties
+
+    assert row.statement_failure is not None and "unknown identifier 'count'" in row.statement_failure.reason
+    assert row.build_errors == []
+
+
+def test_a_lean_property_proved_as_committed_passes():
+    results = _lean_results(_stated())
+    [row] = results.properties
+
+    assert row.passed and row.statement_failure is None
+    assert row.requested == "Fifo.fifo_no_overflow in Spec/Property.lean"
+    assert results.exit_code(FailOn.FAILURE) == EXIT_SUCCESS
+
+
+@pytest.mark.parametrize(
+    "status",
+    [DeclarationStatus.PROVED, DeclarationStatus.REFUTED, DeclarationStatus.IN_PROGRESS, DeclarationStatus.FAILED],
+)
+def test_a_lean_property_registered_with_another_statement_fails_whatever_its_verdict(status: DeclarationStatus):
+    results = _lean_results(_stated(status, lean_code=STATEMENT.replace("NoOverflow", "True ∨ NoOverflow")))
+    [row] = results.properties
+
+    assert row.failed and not row.passed
+    assert (row.label, row.result_label) == (statements.NOT_THE_COMMITTED_STATEMENT,) * 2
+    assert row.statement_failure == statements.Failure(
+        statements.NOT_THE_COMMITTED_STATEMENT,
+        "The statement Aristotle registered for it isn't the one Spec/Property.lean holds.",
+    )
+    assert results.failed == [row] and results.without_verdict == []
+    assert results.summary_line() == "0 proved, 0 refuted, 1 not the committed statement, 0 in progress"
+    assert results.exit_code(FailOn.FAILURE) == EXIT_VERIFICATION_FAILED
+
+
+def test_a_lean_property_whose_statement_no_longer_builds_fails():
+    results = _lean_results(_stated(DeclarationStatus.IN_PROGRESS, description="Doesn't build: unknown field `full`"))
+    [row] = results.properties
+
+    assert row.failed
+    assert row.label == statements.STATEMENT_DOES_NOT_BUILD
+    assert results.summary_line() == "0 proved, 0 refuted, 1 statement doesn't build, 0 in progress"
+    assert results.exit_code(FailOn.FAILURE) == EXIT_VERIFICATION_FAILED
+
+
+def test_a_refutation_of_another_statement_does_not_pass_a_lean_property_expected_refuted():
+    expected = dataclasses.replace(LEAN, expect_refuted=True)
+    declaration = _stated(DeclarationStatus.REFUTED, lean_code="def other : Prop := False").model_copy(
+        update={"artifact_paths": ["cex.vcd"]}
+    )
+
+    [row] = _lean_results(declaration, expected).properties
+
+    assert row.failed and not row.passed
+    assert row.label == statements.NOT_THE_COMMITTED_STATEMENT
+    assert row.artifact_paths == []
+
+
+def test_a_counterexample_kept_on_a_lean_propertys_row_without_its_text_fails_it_as_refuted_with_the_artifacts():
+    declaration = _stated(DeclarationStatus.REFUTED, filename="").model_copy(
+        update={"lean_code": None, "artifact_paths": ["repro/overflow.c"]}
+    )
+
+    results = _lean_results(declaration)
+    [row] = results.properties
+
+    assert row.failed and row.refuted and row.statement_failure is None
+    assert row.artifact_paths == ["repro/overflow.c"]
+    assert results.summary_line() == "0 proved, 1 refuted, 0 in progress"
+    assert results.exit_code(FailOn.FAILURE) == EXIT_VERIFICATION_FAILED
+
+
+@pytest.mark.parametrize("run", [{"out_of_budget": True}, {"timed_out": True}], ids=["out of budget", "time budget"])
+def test_a_cut_short_run_checks_no_lean_statement(run: dict[str, bool]):
+    [row] = _lean_results(_stated(lean_code="def other : Prop := True"), **run).properties
+
+    assert row.statement_failure is None
+    assert row.unchecked_verdict
+
+
+@pytest.mark.parametrize("stopped", ["task_failed", "canceled"])
+def test_a_run_that_stopped_short_fails_a_lean_property_only_on_a_refutation_of_another_statement(stopped: str):
+    other = "def other : Prop := True"
+
+    [in_progress] = _lean_results(_stated(DeclarationStatus.IN_PROGRESS, lean_code=other), **{stopped: True}).properties
+    [refutation] = _lean_results(_stated(DeclarationStatus.REFUTED, lean_code=other), **{stopped: True}).properties
+
+    assert in_progress.statement_failure is None
+    assert refutation.statement_failure is not None and refutation.failed
+
+
+def test_a_lean_property_with_nothing_registered_is_not_registered():
+    results = RunResults.from_declarations([], duration_seconds=1.0, requested=[LEAN], committed=COMMITTED)
+    [row] = results.properties
+
+    assert (row.label, row.statement_failure) == (NOT_REGISTERED, None)
+    assert row.description == "Fifo.fifo_no_overflow in Spec/Property.lean"
+
+
+def test_a_lean_property_compared_with_no_committed_text_fails():
+    [row] = RunResults.from_declarations([_stated()], duration_seconds=1.0, requested=[LEAN]).properties
+
+    assert row.label == statements.NOT_THE_COMMITTED_STATEMENT
+
+
+def test_a_lean_property_whose_imported_file_the_run_changed_fails():
+    committed = {**COMMITTED, "Spec/Setup.lean": "module\n"}
+
+    [row] = RunResults.from_declarations(
+        [_stated()],
+        duration_seconds=1.0,
+        requested=[LEAN],
+        committed=committed,
+        changed_files=["Spec/Setup.lean", "Spec/Unrelated.lean"],
+    ).properties
+
+    assert row.label == statements.NOT_THE_COMMITTED_STATEMENT
+    assert row.statement_failure is not None
+    assert row.statement_failure.reason == (
+        "The run changed Spec/Setup.lean, which its statement relies on, from the committed version."
+    )
+
+
+@pytest.mark.parametrize("stopped", ["task_failed", "canceled"])
+def test_a_refutation_in_a_stopped_run_whose_imported_file_the_run_changed_is_not_the_committed_statement(stopped: str):
+    committed = {**COMMITTED, "Spec/Setup.lean": "module\n"}
+    expected = dataclasses.replace(LEAN, expect_refuted=True)
+
+    [row] = RunResults.from_declarations(
+        [_stated(DeclarationStatus.REFUTED)],
+        duration_seconds=1.0,
+        requested=[expected],
+        committed=committed,
+        changed_files=["Spec/Setup.lean"],
+        **{stopped: True},
+    ).properties
+
+    assert row.failed and not row.passed
+    assert row.label == statements.NOT_THE_COMMITTED_STATEMENT
+
+
+def test_a_file_the_statement_does_not_rely_on_changes_nothing():
+    [row] = RunResults.from_declarations(
+        [_stated()], duration_seconds=1.0, requested=[LEAN], committed=COMMITTED, changed_files=["Spec/Other.lean"]
+    ).properties
+
+    assert row.passed

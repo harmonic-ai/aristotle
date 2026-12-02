@@ -4,23 +4,21 @@ import logging
 
 from aristotlelib.agent_task import AgentTask
 from aristotlelib.api_request import AristotleAPIError, before_sending
-from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, exit_code_for, print_json
-from aristotlelib.cli.question_flow import (
-    DEFAULT_DEADLINE_SECONDS,
-    can_prompt,
-    one_line,
-    read_stdin_line,
-    run_question_flow,
+from aristotlelib.cli.api_action import (
+    PROJECT_REFERENCE_HELP,
+    APIAction,
+    exit_code_for,
+    print_json,
+    task_from_reference,
 )
+from aristotlelib.cli.question_flow import DEFAULT_DEADLINE_SECONDS, can_prompt, read_stdin_line, run_question_flow
+from aristotlelib.cli.table import print_table
 from aristotlelib.date_utils import format_relative_time
 from aristotlelib.exit_codes import EXIT_NOT_FOUND, EXIT_OUTCOME_UNKNOWN
 from aristotlelib.printable import print_line
 from aristotlelib.project import Project, same_project_id
 from aristotlelib.question import NOT_ANSWERED, Question, QuestionClosed
 from aristotlelib.results import TaskQuestions
-
-QUESTION_WIDTH = 50
-ANSWER_WIDTH = 30
 
 
 def answer_argument(value: str) -> tuple[str, str]:
@@ -61,7 +59,7 @@ class QuestionsAction(APIAction):
             "--task",
             type=str,
             dest="task_id",
-            help="A specific task instead of the most recent one",
+            help="A task by its id or id prefix, not the latest",
         )
         self.parser.add_argument(
             "--json",
@@ -105,13 +103,11 @@ class QuestionsAction(APIAction):
             return None
 
         live = task.live
-        print(f"{'STATUS':<11} {'ASKED':<20} {'QUESTION':<{QUESTION_WIDTH}} {'ANSWER':<{ANSWER_WIDTH}}")
-        print("-" * (11 + 20 + QUESTION_WIDTH + ANSWER_WIDTH + 3))
-        for question in questions:
-            asked = format_relative_time(question.created_at)
-            content = one_line(question.content, QUESTION_WIDTH)
-            answer = one_line(question.response, ANSWER_WIDTH) if question.response else "-"
-            print_line(f"{question.state:<11} {asked:<20} {content:<{QUESTION_WIDTH}} {answer:<{ANSWER_WIDTH}}")
+        rows = [
+            (question.state, format_relative_time(question.created_at), question.content, question.response or "-")
+            for question in questions
+        ]
+        print_table(("STATUS", "ASKED", "QUESTION", "ANSWER"), rows, cuttable={2, 3})
 
         pending = [question for question in questions if question.pending]
         if not pending:
@@ -212,7 +208,7 @@ class QuestionsAction(APIAction):
 
     async def _find_task(self, args: argparse.Namespace, listed: Project | None) -> AgentTask | None:
         if args.task_id is not None:
-            task = await AgentTask.from_id(args.task_id)
+            task = await task_from_reference(args.project_id, args.task_id)
             if not same_project_id(task.project_id, args.project_id):
                 logging.error(
                     f"Task {args.task_id} belongs to project {task.project_id}, but project {args.project_id} provided."

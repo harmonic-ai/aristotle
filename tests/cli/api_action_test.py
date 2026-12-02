@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import errno
+import gc
 import json
 import logging
 import os
@@ -13,29 +14,38 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import httpx
 import pytest
 
-from aristotlelib import api_request
+from aristotlelib import api_request, local_file_utils
 from aristotlelib.agent_task import AgentTask, TaskStatus
-from aristotlelib.api_request import AristotleAPIError
+from aristotlelib.api_request import AristotleAPIError, AristotleNotFoundError
+from aristotlelib.ci import scope
 from aristotlelib.cli import controller
 from aristotlelib.cli.api_action import (
+    AmbiguousTaskError,
     APIAction,
+    _missing_key_message,
     _run_loop,
     add_prompt_arguments,
+    ci_setup_hint,
     download_hint,
     fetch_tasks,
+    interrupts_land_at_waits,
     judge_properties,
+    log_next_steps,
     log_unjudged,
     read_prompt,
     resume_commands,
     resume_hint,
     task_exit_code,
+    task_from_reference,
 )
 from aristotlelib.cli.command.cancel import CancelAction
 from aristotlelib.cli.command.continue_ import ContinueAction
@@ -52,13 +62,27 @@ from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR, EXIT_RATE_LIMITED
 from aristotlelib.project import Project, lookup_at_terminal
 from aristotlelib.results import NO_SUMMARY
 from aristotlelib.shell import shell_commands, shell_hint
-from tests.ci.conftest import make_declaration
-from tests.conftest import FAKE_KEY, PADDED_KEYS, REFUSED_KEYS, give_key, patched_client, shown_key_runs
+from tests.ci.conftest import git, make_declaration
+from tests.cli.conftest import ci_setup_line
+from tests.conftest import (
+    FAKE_KEY,
+    PADDED_KEYS,
+    REFUSED_KEYS,
+    cancel_from_the_loop,
+    give_key,
+    patched_client,
+    shown_key_runs,
+)
 
 
 @pytest.fixture(autouse=True)
 def api_key(monkeypatch):
     monkeypatch.setattr(api_request, "API_KEY", "test-key")
+
+
+@pytest.fixture
+def stderr_off_a_terminal():
+    """Left as it is here, where the lookups' tests make stderr a terminal or not through its isatty."""
 
 
 @pytest.fixture(autouse=True)
@@ -151,7 +175,10 @@ def test_a_malformed_project_id_is_looked_up_as_a_name_and_reported_as_missing(c
     assert _run(ShowAction, ["not-a-project"], client) == 4
 
     assert caplog.messages == ["No project is named 'not-a-project'."]
-    assert [c.args[0] for c in client.get.await_args_list] == ["/project"]
+    assert [(c.args[0], "archived" in c.kwargs["params"]) for c in client.get.await_args_list] == [
+        ("/project", False),
+        ("/project", True),
+    ]
 
 
 def test_other_api_errors_are_one_error_line_and_exit_status_3(caplog, capsys):
@@ -211,6 +238,66 @@ def test_a_missing_key_exits_5_without_a_request(monkeypatch, caplog):
 
     assert caplog.messages[0].startswith("Aristotle API key not found.")
     client.get.assert_not_awaited()
+
+
+FORKS = "Pull requests from forks get no secrets, so their jobs have no key."
+
+
+@pytest.mark.parametrize(
+    ("environment", "advice"),
+    [
+        (
+            {},
+            "\nLog in with:\n  aristotle login\nFor a script or a CI job, create a key at "
+            "https://aristotle.harmonic.fun/keys and either set it in the environment:\n"
+            "  export ARISTOTLE_API_KEY=<your-key>\nor pass it for one command:\n  aristotle --api-key <your-key> <command>",
+        ),
+        (
+            {"GITLAB_CI": "true"},
+            " Create a key at https://aristotle.harmonic.fun/keys and give it to the job as ARISTOTLE_API_KEY, from a "
+            f"secret or a masked variable. {FORKS}",
+        ),
+        (
+            {"GITHUB_ACTIONS": "true"},
+            " Create a key at https://aristotle.harmonic.fun/keys and give it to the job as ARISTOTLE_API_KEY, from a "
+            f"secret or a masked variable. {FORKS}",
+        ),
+        (
+            {"GITHUB_ACTIONS": "true", "GITHUB_ACTION_REPOSITORY": "acme/setup-and-list"},
+            " Create a key at https://aristotle.harmonic.fun/keys and give it to the job as ARISTOTLE_API_KEY, from a "
+            f"secret or a masked variable. {FORKS}",
+        ),
+    ],
+    ids=["local", "GitLab", "a GitHub run step", "a command an action runs that the Action doesn't"],
+)
+def test_a_missing_key_says_how_to_give_one_where_the_command_runs(
+    monkeypatch, caplog, environment: dict[str, str], advice: str
+):
+    """A CI job can't log in or export, so there it says to give the job the key from the CI system's secrets."""
+    monkeypatch.setattr(api_request, "API_KEY", None)
+    monkeypatch.delenv("ARISTOTLE_API_KEY", raising=False)
+    monkeypatch.delenv("ARISTOTLE_WEB_URL", raising=False)
+    monkeypatch.delenv("GITHUB_ACTION_REPOSITORY", raising=False)
+    monkeypatch.setattr("aristotlelib.credentials.read_api_key", lambda: None)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    with patch("sys.stdin.isatty", return_value=False):
+        assert _run(TasksAction, ["p-1"], _client_answering(500)) == 5
+
+    assert caplog.messages == [f"Aristotle API key not found.{advice}"]
+
+
+@pytest.mark.parametrize("command", ["ci", "review"])
+def test_in_the_github_action_a_missing_key_names_its_api_key_input(monkeypatch, command: str):
+    monkeypatch.delenv("ARISTOTLE_WEB_URL", raising=False)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_ACTION_REPOSITORY", "harmonic-ai/aristotle")
+
+    assert _missing_key_message(command) == (
+        "Aristotle API key not found. Create a key at https://aristotle.harmonic.fun/keys, store it as a repository "
+        f"secret, and pass it to the action's api-key input: `api-key: ${{{{ secrets.ARISTOTLE_API_KEY }}}}`. {FORKS}"
+    )
 
 
 NO_PROJECTS = {"projects": [], "pagination_key": None}
@@ -720,11 +807,13 @@ def _project_record(project_id: str, name: str) -> dict:
 
 
 def _client_listing(*records: dict) -> AsyncMock:
-    """A request client that lists these projects on GET /project and refuses every other request."""
+    """A request client that lists these projects on GET /project, and none when it asks for archived projects, and
+    refuses every other request."""
 
     async def get(endpoint: str, params=None):
         if endpoint == "/project":
-            return Mock(json=Mock(return_value={"projects": list(records), "pagination_key": None}))
+            listed = [] if "archived" in (params or {}) else list(records)
+            return Mock(json=Mock(return_value={"projects": listed, "pagination_key": None}))
         raise AristotleAPIError("Forbidden", status_code=403)
 
     client = AsyncMock()
@@ -769,7 +858,7 @@ def test_every_command_looks_a_project_up_by_name_and_uses_its_id(argv, monkeypa
 
     requested = [c.args[0] for c in client.get.await_args_list + client.post.await_args_list]
     assert requested[0] == "/project"
-    assert client.get.await_args_list[0].kwargs["params"] == {"pagination_key": None, "limit": 100}
+    assert client.get.await_args_list[0].kwargs["params"] == {"name": "fifo", "id_prefix": None, "limit": 100}
     assert any(NAMED in endpoint for endpoint in requested[1:])
 
 
@@ -786,6 +875,40 @@ def test_every_command_refuses_an_ambiguous_name_with_exit_2_and_lists_the_match
     assert f"\n  {NAMED}  fifo (IDLE, created " in message
     assert f"\n  {SAME_NAME}  fifo (IDLE, created " in message
     assert [c.args[0] for c in client.get.await_args_list] == ["/project"]
+    client.post.assert_not_awaited()
+
+
+def _client_with_archived(archived: dict) -> AsyncMock:
+    """A request client that lists another project on GET /project, and ``archived`` when asked for archived projects,
+    and refuses every other request."""
+    client = _client_listing(_project_record(SAME_NAME, "other"))
+    unarchived = client.get.side_effect
+
+    async def get(endpoint: str, params=None):
+        if "archived" in (params or {}):
+            return Mock(json=Mock(return_value={"projects": [archived], "pagination_key": None}))
+        return await unarchived(endpoint, params)
+
+    client.get.side_effect = get
+    return client
+
+
+@pytest.mark.usefixtures("project_lookup")
+@pytest.mark.parametrize("argv", [*BY_NAME, ["archive", "fifo"], ["delete", "fifo", "--yes"]], ids=" ".join)
+def test_every_command_says_how_to_unarchive_the_archived_project_only_it_names(argv, monkeypatch, capsys, caplog):
+    client = _client_with_archived(_project_record(NAMED, "fifo"))
+
+    assert _main(argv, client, monkeypatch) == 4
+
+    assert capsys.readouterr().out == ""
+    assert caplog.messages == [
+        f"No project is named 'fifo'.\nArchived project {NAMED} matches 'fifo'. "
+        f"Give its full id, or unarchive it with:\n  aristotle unarchive {NAMED}"
+    ]
+    assert [(c.args[0], "archived" in c.kwargs["params"]) for c in client.get.await_args_list] == [
+        ("/project", False),
+        ("/project", True),
+    ]
     client.post.assert_not_awaited()
 
 
@@ -837,6 +960,216 @@ def test_a_command_that_needs_only_the_project_takes_it_as_the_lookup_listed_it(
     assert requested.count(f"/project/{NAMED}") == fetches
 
 
+TASK_IDS = [
+    "0a1b2c3d-41f5-4e2a-8c6b-9d0e1f2a3b4c",
+    "0a1b2c3d-42a6-4f3b-9d7c-0e1f2a3b4c5d",
+    "7e8f9a0b-1c2d-4e3f-8a4b-5c6d7e8f9a0b",
+]
+"""Project NAMED's tasks, newest first: two alike in their first 10 characters, and one apart."""
+
+
+def _task_record(task_id: str) -> dict:
+    return {
+        "project_id": NAMED,
+        "agent_task_id": task_id,
+        "status": "COMPLETE",
+        "created_at": "2026-09-01T00:00:00",
+        "last_updated_at": "2026-09-01T01:00:00",
+        "file_name": None,
+        "description": "Here is the final version:\n\n  Prove it.",
+        "output_summary": None,
+    }
+
+
+def _client_with_tasks(page_size: int = 100, task_ids: list[str] = TASK_IDS, endless: bool = False) -> AsyncMock:
+    """A request client that lists project NAMED's tasks with ``task_ids``, ``page_size`` to a page, every page with a
+    next key if ``endless``; serves each task by id with no questions; and refuses the rest with a 403."""
+    pages = [task_ids[start : start + page_size] for start in range(0, len(task_ids), page_size)]
+
+    async def get(endpoint: str, params=None):
+        if endpoint == f"/project/{NAMED}/tasks":
+            index = int(params["pagination_key"] or 0)
+            page = [_task_record(task_id) for task_id in pages[index % len(pages)]]
+            key = str(index + 1) if endless or index + 1 < len(pages) else None
+            return Mock(json=Mock(return_value={"agent_tasks": page, "pagination_key": key}))
+        task_id = endpoint.removeprefix("/task/").removesuffix("/questions")
+        if task_id in task_ids:
+            return Mock(json=Mock(return_value=[] if endpoint.endswith("/questions") else _task_record(task_id)))
+        raise AristotleAPIError("Forbidden", status_code=403)
+
+    client = AsyncMock()
+    client.get = AsyncMock(side_effect=get)
+    client.rate_limit_refusals = 0
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    return client
+
+
+@pytest.mark.parametrize("page_size", [100, 1], ids=["one page", "a page each"])
+@pytest.mark.parametrize(
+    ("reference", "expected"),
+    [
+        ("7e8f9a0b", TASK_IDS[2]),
+        ("7E8F9A0B", TASK_IDS[2]),
+        ("7e8f9a0b-1c2d", TASK_IDS[2]),
+        ("7e8f9a0b1c2d", TASK_IDS[2]),
+        ("0a1b2c3d-41", TASK_IDS[0]),
+    ],
+)
+async def test_a_task_id_prefix_finds_the_one_task_of_the_project_it_starts(reference, expected, page_size):
+    client = _client_with_tasks(page_size)
+
+    with patched_client(client) as new_client:
+        task = await task_from_reference(NAMED, reference)
+
+    assert task.agent_task_id == expected
+    new_client.assert_called_once_with()
+    keys = [None] if page_size == 100 else [None, "1", "2"]
+    assert client.get.await_args_list == [
+        call(f"/project/{NAMED}/tasks", params={"pagination_key": key, "limit": 100, "ascending": False})
+        for key in keys
+    ]
+
+
+@pytest.mark.parametrize("page_size", [100, 1], ids=["one page", "a page each"])
+async def test_a_task_id_prefix_two_tasks_start_is_ambiguous_and_lists_both(page_size):
+    with patched_client(_client_with_tasks(page_size)), pytest.raises(AmbiguousTaskError) as raised:
+        await task_from_reference(NAMED, "0a1b2c3d")
+
+    first, *listed = str(raised.value).splitlines()
+    assert first == "'0a1b2c3d' matches 2 tasks. Give the id of one instead:"
+    assert [line.split(" (")[0] for line in listed] == [
+        f"  {TASK_IDS[0]}  Here is the final version: Prove it.",
+        f"  {TASK_IDS[1]}  Here is the final version: Prove it.",
+    ]
+    assert all(line.endswith(" ago)") and "(COMPLETE, created " in line for line in listed)
+
+
+async def test_a_task_id_prefix_under_8_characters_is_not_found_and_sends_nothing():
+    client = _client_with_tasks()
+
+    with patched_client(client), pytest.raises(AristotleNotFoundError) as raised:
+        await task_from_reference(NAMED, "7e8f9a0")
+
+    assert str(raised.value) == "No task has the id '7e8f9a0'. An id prefix needs at least 8 characters."
+    client.get.assert_not_awaited()
+
+
+async def test_a_task_id_prefix_no_task_of_the_project_starts_is_not_found():
+    client = _client_with_tasks()
+
+    with patched_client(client), pytest.raises(AristotleNotFoundError) as raised:
+        await task_from_reference(NAMED, "deadbeef")
+
+    assert str(raised.value) == f"No task of project {NAMED} has the id prefix 'deadbeef'."
+    assert [c.args[0] for c in client.get.await_args_list] == [f"/project/{NAMED}/tasks"]
+
+
+async def test_a_task_id_prefix_is_looked_up_among_the_projects_2000_most_recent_tasks():
+    client = _client_with_tasks(endless=True)
+
+    with patched_client(client), pytest.raises(AristotleNotFoundError) as raised:
+        await task_from_reference(NAMED, "deadbeef")
+
+    assert str(raised.value) == (
+        f"No task of project {NAMED} has the id prefix 'deadbeef' among its 2,000 most recent tasks. Use the full id "
+        "of an older one."
+    )
+    assert client.get.await_count == 20
+
+
+async def test_a_task_search_past_its_first_page_says_what_it_is_doing(caplog):
+    caplog.set_level(logging.INFO, logger="aristotle")
+
+    with patched_client(_client_with_tasks(page_size=1)):
+        await task_from_reference(NAMED, "7e8f9a0b")
+
+    assert caplog.messages == [
+        "Searching the project's 2,000 most recent tasks for '7e8f9a0b'. A full task id needs no search."
+    ]
+
+
+async def test_an_ambiguous_task_id_prefix_lists_10_of_the_tasks_it_matches_and_counts_the_rest():
+    alike = [f"0a1b2c3d-{n:04x}-4e2a-8c6b-9d0e1f2a3b4c" for n in range(12)]
+
+    with patched_client(_client_with_tasks(task_ids=alike)), pytest.raises(AmbiguousTaskError) as raised:
+        await task_from_reference(NAMED, "0a1b2c3d")
+
+    first, *listed, last = str(raised.value).splitlines()
+    assert first == "'0a1b2c3d' matches 12 tasks. Give the id of one instead:"
+    assert [line.split()[0] for line in listed] == alike[:10]
+    assert last == "  and 2 more"
+
+
+@pytest.mark.parametrize("reference", [TASK_IDS[1], TASK_IDS[1].replace("-", ""), "task-456"])
+async def test_a_full_task_id_or_one_that_is_not_hex_is_fetched_as_given(reference):
+    client = _client_with_tasks()
+
+    with patched_client(client), suppress(AristotleNotFoundError):
+        await task_from_reference(NAMED, reference)
+
+    assert [c.args[0] for c in client.get.await_args_list] == [f"/task/{reference}"]
+
+
+@pytest.mark.parametrize("command", ["show", "questions"])
+def test_task_refuses_an_ambiguous_id_prefix_with_exit_2_and_lists_the_matches(command, monkeypatch, capsys, caplog):
+    assert _main([command, NAMED, "--task", "0a1b2c3d"], _client_with_tasks(), monkeypatch) == 2
+
+    assert capsys.readouterr().out == ""
+    [message] = caplog.messages
+    assert message.startswith("'0a1b2c3d' matches 2 tasks. Give the id of one instead:\n")
+    assert f"\n  {TASK_IDS[1]}  " in message
+
+
+@pytest.mark.parametrize(
+    ("reference", "message"),
+    [
+        ("7e8f9a0", "No task has the id '7e8f9a0'. An id prefix needs at least 8 characters."),
+        ("deadbeef", f"No task of project {NAMED} has the id prefix 'deadbeef'."),
+    ],
+    ids=["too short", "no match"],
+)
+@pytest.mark.parametrize("command", ["show", "questions"])
+def test_task_exits_4_for_an_id_prefix_that_finds_no_task(command, reference, message, monkeypatch, capsys, caplog):
+    assert _main([command, NAMED, "--task", reference], _client_with_tasks(), monkeypatch) == 4
+
+    assert capsys.readouterr().out == ""
+    assert caplog.messages == [message]
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (AristotleAPIError("Forbidden", status_code=403), f"Project {UNKNOWN} not found or not accessible."),
+        (AristotleAPIError("Gone", status_code=410), f"Project {UNKNOWN} was deleted."),
+        (api_request._IntermediaryError("Denied by proxy", status_code=403), "Denied by proxy"),
+    ],
+    ids=["hidden", "deleted", "a proxy's refusal"],
+)
+@pytest.mark.parametrize("command", ["show", "questions"])
+def test_a_task_id_prefix_of_a_project_the_key_cant_see_says_so_of_the_project(
+    command, error, message, monkeypatch, capsys, caplog
+):
+    client = _client_with_tasks()
+    client.get.side_effect = error
+
+    assert _main([command, UNKNOWN, "--task", "7e8f9a0b"], client, monkeypatch) == 4
+
+    assert capsys.readouterr().out == ""
+    assert caplog.messages == [message]
+    assert [c.args[0] for c in client.get.await_args_list] == [f"/project/{UNKNOWN}/tasks"]
+
+
+def test_questions_lists_the_questions_of_the_task_an_id_prefix_finds(monkeypatch, caplog):
+    client = _client_with_tasks()
+
+    with caplog.at_level(logging.INFO):
+        assert _main(["questions", NAMED, "--task", "7e8f9a0b"], client, monkeypatch) == 0
+
+    assert caplog.messages == ["Aristotle has not asked any questions on this task."]
+    assert [c.args[0] for c in client.get.await_args_list][-1] == f"/task/{TASK_IDS[2]}/questions"
+
+
 @pytest.mark.parametrize(
     ("action_cls", "argv", "terminal", "at_terminal"),
     [
@@ -878,6 +1211,173 @@ def test_sigterm_ends_a_command_as_ctrl_c_does_and_is_restored_after():
     assert code == 130
     assert seen == [signal.default_int_handler]
     assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_a_message_after_an_interrupt_ends_the_echoed_line_so_the_command_adds_no_newline(caplog, capsys):
+    caplog.set_level(logging.INFO)
+
+    async def run_action(self, args):
+        task = asyncio.current_task()
+        assert task is not None
+        cancel_from_the_loop(task)
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            logging.info("Task t-1 is still running.")
+            logging.info("Cancel it with: aristotle cancel p-1")
+            raise
+
+    handler = controller._AfterStdoutHandler()
+    logging.getLogger().addHandler(handler)
+    try:
+        with patch.object(TasksAction, "run_action", run_action):
+            assert _run(TasksAction, ["p-1"], _client_answering(200)) == 130
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+    assert capsys.readouterr().err == "\nTask t-1 is still running.\nCancel it with: aristotle cancel p-1\n"
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+def test_a_message_logged_while_an_interrupt_waits_to_land_starts_below_the_echoed_ctrl_c(
+    signum, interrupt_handlers, caplog, capsys
+):
+    """As the save's note does, when the interrupt comes as the archive is written."""
+    caplog.set_level(logging.INFO)
+
+    async def run_action(self, args):
+        with interrupts_land_at_waits():
+            signal.raise_signal(signum)
+            logging.info("Saved the project's files to out.tar.gz")
+
+    handler = controller._AfterStdoutHandler()
+    logging.getLogger().addHandler(handler)
+    try:
+        with patch.object(TasksAction, "run_action", run_action):
+            assert _run(TasksAction, ["p-1"], _client_answering(200)) == 130
+    finally:
+        logging.getLogger().removeHandler(handler)
+
+    assert capsys.readouterr().err == "\nSaved the project's files to out.tar.gz\n"
+
+
+def test_each_command_ends_the_echoed_line_after_its_own_interrupt(capsys):
+    """An earlier command's interrupt message doesn't count for the next."""
+    with patch.object(TasksAction, "run_action", side_effect=KeyboardInterrupt):
+        for _ in range(2):
+            assert _run(TasksAction, ["p-1"], _client_answering(200)) == 130
+
+    assert capsys.readouterr().err == "\n\n"
+
+
+SIGNALS = pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+
+
+@SIGNALS
+def test_an_interrupt_where_interrupts_land_at_waits_lands_at_the_next_wait(signum, interrupt_handlers):
+    steps = []
+
+    async def save() -> None:
+        with interrupts_land_at_waits():
+            signal.raise_signal(signum)
+            steps.append("noted")
+        steps.append("left the block")
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            steps.append("interrupted at the wait")
+            raise
+
+    with pytest.raises(KeyboardInterrupt):
+        _run_loop(save)
+
+    assert steps == ["noted", "left the block", "interrupted at the wait"]
+
+
+@SIGNALS
+def test_an_interrupt_where_interrupts_land_at_waits_still_ends_a_task_that_never_waits_again(
+    signum, interrupt_handlers
+):
+    steps = []
+
+    async def save() -> None:
+        with interrupts_land_at_waits():
+            signal.raise_signal(signum)
+        steps.append("returned")
+
+    with pytest.raises(KeyboardInterrupt):
+        _run_loop(save)
+
+    assert steps == ["returned"]
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [(signal.SIGTERM, signal.SIGTERM), (signal.SIGINT, signal.SIGINT), (signal.SIGINT, signal.SIGTERM)],
+    ids=["SIGTERM twice", "SIGINT twice", "SIGINT then SIGTERM"],
+)
+def test_a_second_interrupt_where_interrupts_land_at_waits_raises_at_once(first, second, interrupt_handlers, recwarn):
+    """From Python 3.11, asyncio.run takes Ctrl-C itself; a SIGTERM after it raises all the same."""
+    steps = []
+
+    async def save() -> None:
+        with interrupts_land_at_waits():
+            signal.raise_signal(first)
+            steps.append("first held")
+            try:
+                signal.raise_signal(second)
+            except KeyboardInterrupt:
+                steps.append("second raised")
+                raise
+
+    with pytest.raises(KeyboardInterrupt):
+        _run_loop(save)
+    gc.collect()
+
+    assert steps == ["first held", "second raised"]
+    assert [str(w.message) for w in recwarn if "never awaited" in str(w.message)] == []
+
+
+def test_where_interrupts_land_at_waits_a_handler_of_the_callers_own_is_left_alone_and_the_rest_restored(
+    interrupt_handlers,
+):
+    def own(signum: int, frame: object) -> None:
+        pass
+
+    signal.signal(signal.SIGTERM, own)
+    seen = []
+
+    async def save() -> None:
+        before = signal.getsignal(signal.SIGINT)
+        with interrupts_land_at_waits():
+            seen.append(signal.getsignal(signal.SIGTERM))
+        seen.append(signal.getsignal(signal.SIGINT) is before)
+
+    _run_loop(save)
+
+    assert seen == [own, True]
+    assert signal.getsignal(signal.SIGTERM) is own
+
+
+def test_where_interrupts_land_at_waits_nothing_changes_outside_the_main_thread(interrupt_handlers):
+    failures: list[BaseException] = []
+
+    async def save() -> None:
+        with interrupts_land_at_waits():
+            await asyncio.sleep(0)
+
+    def run() -> None:
+        try:
+            _run_loop(save)
+        except BaseException as e:
+            failures.append(e)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join(timeout=30)
+
+    assert failures == []
+    assert signal.getsignal(signal.SIGTERM) is signal.default_int_handler
 
 
 def test_the_loop_runs_a_name_lookup_in_a_daemon_thread_and_returns_what_it_returns_or_raises(monkeypatch):
@@ -1216,3 +1716,125 @@ async def test_judge_properties_takes_any_failure_to_list_as_unjudged_and_the_ex
 
     assert log_unjudged("project-1", broken) == EXIT_INFRASTRUCTURE_ERROR
     assert log_unjudged("project-1", AristotleAPIError("slow down", status_code=429)) == EXIT_RATE_LIMITED
+
+
+WEB_LINK = "Open in Aristotle Web: https://aristotle.harmonic.fun/projects/project-123"
+PROPERTIES_HINT = "See each property with:\n  aristotle properties project-123"
+
+
+def test_at_a_terminal_the_ci_setup_hint_writes_the_current_folders_manifest_from_the_project(checkout, watched):
+    assert ci_setup_hint("project-123", Path()) == ci_setup_line("project-123")
+
+
+def test_the_ci_setup_hint_names_another_folder_as_it_was_given(checkout, watched):
+    assert ci_setup_hint("project-123", Path("rtl")) == ci_setup_line("project-123", "rtl")
+
+
+def test_the_ci_setup_hint_names_no_folder_for_the_current_one_however_it_was_given(checkout, watched):
+    assert ci_setup_hint("project-123", checkout) == ci_setup_line("project-123")
+    assert ci_setup_hint("project-123", Path("rtl", "..")) == ci_setup_line("project-123")
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr"), [(False, True), (True, False), (False, False)], ids=["stdout", "stderr", "both"]
+)
+def test_piped_output_gets_no_ci_setup_hint_and_looks_for_no_manifest(checkout, watched, stdout, stderr):
+    on_stdout, on_stderr = watched
+    on_stdout.return_value, on_stderr.return_value = stdout, stderr
+
+    with (
+        patch.object(local_file_utils, "enclosing_repository") as enclosing_repository,
+        patch.object(scope, "local_root") as local_root,
+    ):
+        assert ci_setup_hint("project-123", Path()) is None
+
+    enclosing_repository.assert_not_called()
+    local_root.assert_not_called()
+
+
+@pytest.mark.parametrize("held", ["rtl", "."], ids=["in the folder", "above it, in the repository"])
+def test_no_ci_setup_hint_once_aristotle_ci_run_from_the_folder_finds_a_manifest(checkout, watched, held):
+    (checkout / held / "aristotle.toml").write_text("")
+
+    assert ci_setup_hint("project-123", Path("rtl")) is None
+
+
+def test_a_link_named_aristotle_toml_is_a_manifest_as_aristotle_ci_finds_one(checkout, watched):
+    try:
+        (checkout / "aristotle.toml").symlink_to(checkout / "missing.toml")
+    except OSError:
+        pytest.skip("this platform cannot create symlinks")
+
+    assert ci_setup_hint("project-123", Path()) is None
+
+
+def test_a_manifest_above_the_repository_leaves_the_ci_setup_hint(tmp_path, monkeypatch, watched):
+    (tmp_path / "aristotle.toml").write_text("")
+    (tmp_path / "repo").mkdir()
+    git(tmp_path / "repo", "init", "-q")
+    monkeypatch.chdir(tmp_path / "repo")
+
+    assert ci_setup_hint("project-123", Path()) == ci_setup_line("project-123")
+
+
+def test_a_folder_in_no_git_repository_gets_no_ci_setup_hint(tmp_path, monkeypatch, watched):
+    monkeypatch.chdir(tmp_path)
+
+    assert ci_setup_hint("project-123", Path()) is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows can't remove the working directory")
+def test_a_working_directory_removed_during_the_run_gets_no_ci_setup_hint(checkout, monkeypatch, watched):
+    monkeypatch.chdir(checkout / "rtl")
+    (checkout / "rtl").rmdir()
+
+    assert ci_setup_hint("project-123", Path()) is None
+
+
+@pytest.mark.parametrize(
+    ("status", "next_steps"),
+    [
+        (TaskStatus.COMPLETE, [WEB_LINK, PROPERTIES_HINT, ci_setup_line("project-123")]),
+        (TaskStatus.COMPLETE_WITH_ERRORS, [WEB_LINK, PROPERTIES_HINT]),
+        (TaskStatus.OUT_OF_BUDGET, [WEB_LINK]),
+        (TaskStatus.FAILED, [WEB_LINK]),
+        (TaskStatus.CANCELED, [WEB_LINK]),
+    ],
+    ids=["complete", "review suggested", "out of budget", "failed", "cancelled"],
+)
+def test_only_a_run_that_completed_in_full_ends_with_the_ci_setup_hint(checkout, watched, caplog, status, next_steps):
+    caplog.set_level(logging.INFO)
+
+    log_next_steps(Mock(project_id="project-123", status=status), [make_declaration()], Path())
+
+    assert caplog.messages == next_steps
+
+
+@pytest.mark.parametrize(
+    ("properties", "folder", "next_steps"),
+    [
+        ([], Path(), [WEB_LINK]),
+        (None, Path(), [WEB_LINK]),
+        ([make_declaration(status=DeclarationStatus.REMOVED)], Path(), [WEB_LINK, PROPERTIES_HINT]),
+        ([make_declaration()], None, [WEB_LINK, PROPERTIES_HINT]),
+    ],
+    ids=["no properties", "properties unknown", "only withdrawn ones", "no folder"],
+)
+def test_a_complete_run_without_a_property_to_copy_or_a_folder_gets_no_ci_setup_hint(
+    checkout, watched, caplog, properties, folder, next_steps
+):
+    """`aristotle ci setup --from` copies only the properties Aristotle didn't withdraw, and writes nothing without."""
+    caplog.set_level(logging.INFO)
+
+    log_next_steps(Mock(project_id="project-123", status=TaskStatus.COMPLETE), properties, folder)
+
+    assert caplog.messages == next_steps
+
+
+def test_a_withdrawn_property_beside_one_that_stands_leaves_the_ci_setup_hint(checkout, watched, caplog):
+    caplog.set_level(logging.INFO)
+    properties = [make_declaration("Spec.Gone", DeclarationStatus.REMOVED), make_declaration("Spec.Holds")]
+
+    log_next_steps(Mock(project_id="project-123", status=TaskStatus.COMPLETE), properties, Path())
+
+    assert caplog.messages == [WEB_LINK, PROPERTIES_HINT, ci_setup_line("project-123")]

@@ -6,7 +6,14 @@ import time
 
 import pytest
 
-from aristotlelib.printable import PrintableFormatter, escape_controls, escape_logged_text, print_line, printable
+from aristotlelib.printable import (
+    PrintableFormatter,
+    escape_controls,
+    escape_logged_text,
+    on_one_line,
+    print_line,
+    printable,
+)
 
 
 @pytest.fixture
@@ -31,6 +38,18 @@ def test_a_carriage_return_is_escaped_unless_a_newline_follows_it(off_github):
 
 def test_off_github_a_line_may_start_with_two_colons(off_github):
     assert printable("::error::x\n  ::notice::y\n##[group]z") == "::error::x\n  ::notice::y\n##[group]z"
+
+
+@pytest.mark.parametrize("value", ["false", "0"])
+def test_github_actions_set_to_false_still_escapes_workflow_commands(monkeypatch: pytest.MonkeyPatch, value: str):
+    """It turns GitHub mode off, but GitHub's runner still reads the step's log, whatever the step's environment says."""
+    monkeypatch.setenv("GITHUB_ACTIONS", value)
+
+    assert printable("::add-mask::x\n##[group]z") == "\\::add-mask::x\n##[\\group]z"
+
+
+def test_on_one_line_shows_each_line_break_escaped(off_github):
+    assert on_one_line("a\nb\r\nc\rd\te\x1b") == "a\\nb\\nc\\rd\te\\x1b"
 
 
 @pytest.mark.parametrize(

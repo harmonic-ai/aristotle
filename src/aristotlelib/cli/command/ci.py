@@ -15,14 +15,14 @@ import sys
 import tempfile
 import time
 from abc import abstractmethod
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from pathlib import Path, PurePath, PurePosixPath
 from typing import TypeVar
 
 from aristotlelib import local_file_utils
 from aristotlelib.agent_task import TERMINAL_STATUSES, BudgetFailureReason, TaskStatus, billing_wait, follow_hint
-from aristotlelib.api_request import AristotleAPIError, set_surface
-from aristotlelib.ci import console, context, github, junit, manifest, naming, results, runner, scope
+from aristotlelib.api_request import AristotleAPIError, ReadOnlyFileBudgetError, set_surface
+from aristotlelib.ci import console, context, github, junit, manifest, naming, results, runner, scope, statements
 from aristotlelib.ci.record import RunRecord
 from aristotlelib.cli import ci_setup
 from aristotlelib.cli.api_action import CI_GUIDE_URL, APIAction, project_from_reference
@@ -35,6 +35,7 @@ from aristotlelib.exit_codes import (
     EXIT_USAGE_ERROR,
     EXIT_VERIFICATION_FAILED,
 )
+from aristotlelib.printable import on_one_line
 from aristotlelib.project import Project, validate_project_name
 from aristotlelib.verilog import bundle as verilog_bundle
 from aristotlelib.verilog import filelist
@@ -48,6 +49,20 @@ MAX_TIMEOUT_MINUTES = manifest.MAX_WALL_TIME_SECONDS // 60
 DEFAULT_JUNIT_PATH = "aristotle-results.xml"
 MIN_RUN_MINUTES = 1
 """A run submitted after waiting for a slot is left a quarter of the budget, and never less than this."""
+READ_ONLY_REFUSED = (
+    "A lean property's statement goes up in the file Aristotle published it in, committed unchanged: restore the Lean "
+    "statements' files, or save them again with `aristotle ci setup --from <project>`."
+)
+"""Follows Aristotle's refusal of a run whose read-only Lean files include one it didn't publish."""
+READ_ONLY_FILES_LISTED = (
+    "The run lists each lean property's file, and the files of its folder it imports, as read-only."
+)
+"""Follows Aristotle's refusal of a run that lists more read-only Lean files than an hour's budget admits."""
+READ_ONLY_BUDGET_USED_UP = (
+    "Run the step again once the hour is out, or with fewer files listed: the run lists each lean property's file, "
+    "and the files of its folder it imports, as read-only."
+)
+"""Follows Aristotle's refusal of a run once the account's hourly budget of read-only Lean files is used up."""
 SLOT_WAIT_NOTE = "Waiting for a free slot counts toward --timeout."
 """Said wherever the time budget ends a step: --timeout is the whole step's, a wait for a slot or in the queue
 included."""
@@ -100,12 +115,17 @@ def _positive_minutes(value: str) -> float:
     return minutes
 
 
+def _project_name(value: str) -> str:
+    return naming.validate_length(validate_project_name(value))
+
+
 class Noted(argparse.Action):
-    """Store the value, or ``const`` for a flag (``nargs=0``), and add the dest to the namespace's ``given_options``."""
+    """Store the value, or ``const`` for a flag (``nargs=0``), and add the dest to the namespace's ``given_options``, in
+    the order the options are first given."""
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, self.const if self.nargs == 0 else values)
-        setattr(namespace, "given_options", {*getattr(namespace, "given_options", ()), self.dest})
+        setattr(namespace, "given_options", tuple(dict.fromkeys([*getattr(namespace, "given_options", ()), self.dest])))
 
 
 class ReviewOption(argparse.Action):
@@ -334,7 +354,7 @@ class VerifyAction(APIAction):
         self.parser.add_argument(
             "--name",
             action=Noted,
-            type=env_type("ARISTOTLE_NAME", validate_project_name),
+            type=env_type("ARISTOTLE_NAME", _project_name),
             default=os.environ.get("ARISTOTLE_NAME") or None,
             help="Name for the project the run creates.",
         )
@@ -407,12 +427,14 @@ class VerifyAction(APIAction):
         name: str,
         checked: manifest.Manifest | None = None,
         instructions: str | None = None,
+        read_only_files: Sequence[str] = (),
     ) -> int:
-        """Archive the upload as a run would, to a temporary file, and say what would go up, or why nothing could."""
+        """Archive the upload as a run would, to a temporary file, and say what would go up, or why nothing could, and
+        which files the run would be asked to leave as they are."""
         with tempfile.TemporaryDirectory() as temp_dir:
             try:
                 packaged = runner.package(
-                    root, scope_result, Path(temp_dir) / "aristotle-ci.tar.gz", checked, instructions
+                    root, scope_result, Path(temp_dir) / "aristotle-ci.tar.gz", checked, instructions, read_only_files
                 )
             except runner.UnusableUploadError as e:
                 logger.error(str(e))
@@ -426,8 +448,12 @@ class VerifyAction(APIAction):
         logger.info(f'Dry run: would name the project "{name}".')
         if scope_result.block is not None and (instruction := verilog_bundle.blackbox_instruction(scope_result.block)):
             logger.info(f"Dry run: would ask in the prompt: {instruction}")
+        if read_only_files:
+            files = ", ".join(read_only_files)
+            logger.info(f"Dry run: would ask the run to leave the Lean statements' files as committed: {files}")
         if packaged.record is not None:
-            logger.info(f"Dry run: would end the prompt with the run's record: {packaged.record.line}")
+            lines = "\n  ".join(packaged.record.lines)
+            logger.info(f"Dry run: would end the prompt with the run's record:\n  {lines}")
         return EXIT_SUCCESS
 
     def _read_block(
@@ -464,7 +490,13 @@ class VerifyAction(APIAction):
         if canonical is None:
             self._warn_untracked_filelist(root, tracked)
             return scope_result
-        if not os.path.isfile(root / canonical):
+        try:
+            is_file = stat.S_ISREG(os.stat(root / canonical).st_mode)
+        except PermissionError as e:
+            raise FilelistError(f"Can't read {canonical.as_posix()}: {e.strerror or e}") from e
+        except OSError:
+            is_file = False
+        if not is_file:
             raise FilelistError(
                 f"{canonical.as_posix()} is tracked, but the checkout has no file there, so the block it describes "
                 "can't be read."
@@ -601,8 +633,12 @@ class VerifyAction(APIAction):
         name: str,
         checked: manifest.Manifest | None = None,
         instructions: str | None = None,
+        committed: Mapping[str, str] | None = None,
     ) -> int:
-        """Run the checkout through Aristotle and report it: ``checked``'s properties, else whatever the run finds."""
+        """Run the checkout through Aristotle and report it: ``checked``'s properties, else whatever the run finds, its
+        ``lean`` ones against ``committed``, the text of their files by path, which the run is asked to leave as they
+        are."""
+        read_only_files = list(committed or {})
         started = time.monotonic()
         budget = budget_minutes * 60
         deadline = started + budget
@@ -619,6 +655,7 @@ class VerifyAction(APIAction):
                     manifest=checked,
                     name=name,
                     cancel_on_interrupt=args.on_timeout == "cancel",
+                    read_only_files=read_only_files,
                 )
             except runner.SlotTimeoutError as e:
                 logger.error(str(e))
@@ -633,11 +670,23 @@ class VerifyAction(APIAction):
             except runner.RunnerError as e:
                 logger.error(str(e))
                 return EXIT_INFRASTRUCTURE_ERROR
+            except AristotleAPIError as e:
+                if read_only_files and isinstance(e, ReadOnlyFileBudgetError):
+                    if e.retry_after is None:
+                        # No hour admits it, so it is the manifest to change, not a wait.
+                        logger.error(f"Aristotle refused the run: {e} {READ_ONLY_FILES_LISTED}")
+                        return EXIT_USAGE_ERROR
+                    logger.error(f"Aristotle refused the run: {e} {READ_ONLY_BUDGET_USED_UP}")
+                    return EXIT_RATE_LIMITED
+                if not (read_only_files and runner.refuses_read_only_files(e)):
+                    raise
+                logger.error(f"Aristotle refused the run: {e} {READ_ONLY_REFUSED}")
+                return EXIT_USAGE_ERROR
 
         logger.info(f"Run submitted: {project.web_url()}")
         if time.monotonic() - started >= 60:
             logger.info(f"{(deadline - time.monotonic()) / 60:.0f} min of the time budget is left for the run.")
-        return await self._follow(args, build, root, scope_result, project, started, deadline, checked)
+        return await self._follow(args, build, root, scope_result, project, started, deadline, checked, committed)
 
     async def _follow(
         self,
@@ -649,6 +698,7 @@ class VerifyAction(APIAction):
         started: float,
         deadline: float,
         checked: manifest.Manifest | None = None,
+        committed: Mapping[str, str] | None = None,
     ) -> int:
         """Wait for ``project``'s run until ``deadline`` and report it as _verify does, timed from ``started``."""
         try:
@@ -670,10 +720,17 @@ class VerifyAction(APIAction):
             stopped_summary = (
                 await runner.fetch_stopped_summary(project) if final_status == TaskStatus.COMPLETE_WITH_ERRORS else None
             )
-        except AristotleAPIError as e:
-            if not runner.is_transient(e):
+            # A run may have published a lean property's file, or one it imports, changed: one that finished, or one
+            # that failed or was cancelled with a refutation, the only verdict judged there.
+            finished = final_status in (TaskStatus.COMPLETE, TaskStatus.COMPLETE_WITH_ERRORS)
+            stopped = final_status in (TaskStatus.FAILED, TaskStatus.CANCELED)
+            judged = finished or (stopped and any(results.refuted(d) for d in declarations))
+            changed = await runner.changed_files(project, committed) if committed and judged else []
+        except (AristotleAPIError, OSError) as e:
+            if isinstance(e, AristotleAPIError) and not runner.is_transient(e):
                 raise
-            logger.error(f"The run finished, but its results could not be fetched: {e}")
+            reason = e if isinstance(e, AristotleAPIError) else (e.strerror or e)
+            logger.error(f"The run finished, but its results could not be fetched: {reason}")
             logger.info(f"See them at {project.web_url()}")
             return EXIT_INFRASTRUCTURE_ERROR
         run_results = results.RunResults.from_declarations(
@@ -689,6 +746,8 @@ class VerifyAction(APIAction):
             path_prefix=scope_result.prefix,
             requested=checked.properties if checked is not None else None,
             stopped_summary=stopped_summary,
+            committed=committed,
+            changed_files=changed,
         )
         registered_none = not (
             run_results.properties or run_results.never_started or run_results.cut_short or run_results.stopped_summary
@@ -715,6 +774,8 @@ class VerifyAction(APIAction):
             )
 
         self._report(run_results, args, build, root)
+        for message in _statement_failure_errors(run_results):
+            logger.error(message)
         if run_results.failed:
             logger.info(
                 "The run's files, with any reproducer its summary names, are in its project. Get them with:\n"
@@ -728,10 +789,7 @@ class VerifyAction(APIAction):
         if run_results.canceled:
             logger.error("The verification run was cancelled outside this job before it finished.")
         if run_results.cut_short:
-            # A billing stop has its own cause, so the account's languages aren't asked about.
-            unexplained = run_results.nothing_registered and run_results.budget_failure_reason is None
-            access = await _language_access(root, scope_result, checked) if unexplained else {}
-            logger.error(_cut_short_error(run_results, project.web_url(), access))
+            logger.error(_cut_short_error(run_results, project.web_url()))
         if run_results.never_started:
             logger.error(
                 f"Nothing was verified. {results.NEVER_STARTED_REASON} {SLOT_WAIT_NOTE} Raise it, or, if your other "
@@ -739,20 +797,16 @@ class VerifyAction(APIAction):
                 "its own key."
             )
         elif run_results.nothing_verified:
-            access = await _language_access(root, scope_result, checked)
             logger.error(
-                f"No property in the manifest was verified. {_causes_sentence(_likely_causes(run_results, access))} "
+                f"No property in the manifest was verified. {_causes_sentence(_likely_causes(run_results))} "
                 f"{_summary_pointer(run_results)} {project.web_url()}"
             )
         if run_results.not_registered and not (run_results.cut_short and run_results.nothing_registered):
             logger.warning(_not_registered_warning(run_results))
         if registered_none:
-            access = await _language_access(root, scope_result, checked)
-            off = _language_causes(access)
-            causes = f" {_causes_sentence(off)}" if off else ""
             logger.warning(
-                f"The run registered no properties, so nothing was verified.{causes} --fail-on no-verdict fails a "
-                f"run with no properties. {_summary_pointer(run_results)} {project.web_url()}"
+                "The run registered no properties, so nothing was verified. --fail-on no-verdict fails a run with no "
+                f"properties. {_summary_pointer(run_results)} {project.web_url()}"
             )
         if left is not None:
             logger.info(f"{left}\n{self._later_hint(project)}{follow_hint(project.project_id)}")
@@ -878,7 +932,7 @@ class CIAction(VerifyAction):
         if (code := self._check_folders(self._build, args.directory)) is not None:
             return code
         self._root = self.root(args.directory, self._build, None if args.manifest else manifest.MANIFEST_NAME)
-        given: set[str] = getattr(args, "given_options", set())
+        given: tuple[str, ...] = getattr(args, "given_options", ())
         if args.project is not None:
             source = self._project_source = "--project" if "project" in given else "ARISTOTLE_PROJECT"
             if source == "ARISTOTLE_PROJECT":
@@ -934,8 +988,11 @@ class CIAction(VerifyAction):
 
         properties = self._manifest.properties
         logger.info(f"Checking {len(properties)} {'property' if len(properties) == 1 else 'properties'} from {path}:")
-        for requested in properties:
+        listed = properties[: manifest.MAX_LISTED_PROPERTIES]
+        for requested in listed:
             logger.info(f"  {requested.id}  ({requested.kind})")
+        if len(properties) > len(listed):
+            logger.info(f"  ... and {len(properties) - len(listed):,} more")
         if not_enforced := self._manifest.not_enforced():
             logger.info(f"Accepted but not yet enforced: {', '.join(not_enforced)}.")
         return self._read_allowed(self._root, args)
@@ -969,16 +1026,29 @@ class CIAction(VerifyAction):
             project = await project_from_reference(args.project)
             try:
                 refusal = await _refusal(project, self._root, scope_result, self._manifest, self._project_source)
+            except runner.UnusableUploadError as e:
+                logger.error(str(e))
+                return EXIT_USAGE_ERROR
             except runner.RunnerError as e:
                 logger.error(str(e))
                 return EXIT_INFRASTRUCTURE_ERROR
             if refusal:
                 logger.error(refusal)
                 return EXIT_USAGE_ERROR
+            try:
+                committed = self._statements(self._root, scope_result)
+            except (statements.StatementFileError, scope.ScopeError) as e:
+                logger.error(str(e))
+                return EXIT_USAGE_ERROR
+            except OSError as e:
+                # Said as the upload's archive says it, with its exit code, as for a file another program holds open
+                # on Windows.
+                logger.error(local_file_utils.archive_error(e))
+                return EXIT_INFRASTRUCTURE_ERROR
             deadline = started + self._budget_minutes(args) * 60
             logger.info(f"Following the run: {project.web_url()}")
             return await self._follow(
-                args, self._build, self._root, scope_result, project, started, deadline, self._manifest
+                args, self._build, self._root, scope_result, project, started, deadline, self._manifest, committed
             )
 
         try:
@@ -987,15 +1057,53 @@ class CIAction(VerifyAction):
             logger.error(str(e))
             return EXIT_USAGE_ERROR
         scope.warn_held_back(self._root, scope_result)
+        try:
+            committed = self._statements(self._root, scope_result)
+        except (statements.StatementFileError, scope.ScopeError) as e:
+            logger.error(str(e))
+            return EXIT_USAGE_ERROR
+        except OSError as e:
+            logger.error(local_file_utils.archive_error(e))
+            return EXIT_INFRASTRUCTURE_ERROR
         name = args.name or naming.default_name(
             self._root, self._build, scope_result.prefix, naming.ci_run(self._root, self._manifest_path)
         )
 
         if args.dry_run:
-            return self._dry_run(self._root, scope_result, name, checked=self._manifest)
+            return self._dry_run(
+                self._root, scope_result, name, checked=self._manifest, read_only_files=list(committed)
+            )
 
         return await self._verify(
-            args, self._build, self._root, scope_result, self._budget_minutes(args), name, checked=self._manifest
+            args,
+            self._build,
+            self._root,
+            scope_result,
+            self._budget_minutes(args),
+            name,
+            checked=self._manifest,
+            committed=committed,
+        )
+
+    def _statements(self, root: Path, scope_result: scope.ScopeResult) -> dict[str, str]:
+        """The files the run is to leave as they are, by path, with their committed text, as statements.committed()
+        reads it: each ``lean`` property's file under ``root``, from ``scope_result``'s upload, and the files of the
+        upload they import, directly or not.
+
+        Raises:
+            statements.StatementFileError: one of those files won't go up as committed, as committed() says.
+            scope.ScopeError: git couldn't list the tracked files.
+            OSError: one couldn't be read otherwise, as committed() says.
+        """
+        if not statements.lean_properties(self._manifest):
+            return {}
+        held = [path for path in scope_result.held_back if path.name.endswith(manifest.LEAN_SUFFIX)]
+        return statements.committed(
+            root,
+            self._manifest,
+            scope_result.upload_files,
+            scope.tracked_paths(root),
+            local_file_utils.ignore_rules(root, held) if held else {},
         )
 
     def _budget_minutes(self, args: argparse.Namespace) -> float:
@@ -1009,6 +1117,12 @@ class CIAction(VerifyAction):
         return DEFAULT_TIMEOUT_MINUTES
 
     def _later_hint(self, project: Project) -> str:
+        if context.in_github_action():
+            # The action takes no project input, and passes its step's env on to the CLI.
+            return (
+                f"Report on it later by setting `ARISTOTLE_PROJECT` to {project.project_id} and re-running this job, if "
+                "the step's `env` reads it from a repository variable. Clear the variable once the run is reported.\n"
+            )
         return f"Report on it later by running the same command with --project {project.project_id}.\n"
 
 
@@ -1033,7 +1147,8 @@ def _checkout_record(root: Path, scope_result: scope.ScopeResult, checked: manif
     go up, so its upload isn't the checkout's files.
 
     Raises:
-        runner.RunnerError: a file of the block couldn't be archived.
+        runner.UnusableUploadError: a file of the block can't be read.
+        runner.RunnerError: a file of the block couldn't be archived otherwise.
     """
     if scope_result.block is None:
         return RunRecord.of_checkout(root, scope_result.upload_files, checked)
@@ -1301,15 +1416,16 @@ def _link_out(top: str, real_top: str, inside: Path) -> Path:
 
 
 def _folder_problem(build: context.CIContext, directory: Path | None) -> str | None:
-    """Why the step can't run: ``directory`` is reached through _checkout_link(), or, in CI, the current folder resolves
-    outside the workspace; None if neither, with a warning where the workspace isn't a folder here."""
+    """Why the step can't run: ``directory`` is reached through _checkout_link(), or, in CI, its flag set to ``false``
+    included, the current folder resolves outside the workspace; None if neither, with a warning where the workspace
+    isn't a folder here."""
     current = os.getcwd()
     if directory is not None and (link := _checkout_link(current, directory)):
         return (
             f"--directory {directory} is reached through {link}, a link in the checkout, which could lead the run out "
             "of it. Remove the link, or pass --directory a path with no link in the checkout."
         )
-    if build.system == context.CISystem.LOCAL:
+    if context.detect_system(set_to_false=True) == context.CISystem.LOCAL:
         return None
     real, workspace = os.path.realpath(current), os.path.realpath(build.workspace)
     if _holds(workspace, Path(real)):
@@ -1658,34 +1774,42 @@ async def _fetch_summary(project: Project) -> tuple[str | None, BudgetFailureRea
     return None, None
 
 
-_KIND_LANGUAGES = {manifest.Kind.SVA: "Verilog", manifest.Kind.C_FUNCTION_NO_UB: "C"}
-"""The language each kind of manifest property is about; a natural-language property can be about any."""
-
-
-async def _language_access(
-    root: Path, scope_result: scope.ScopeResult, checked: manifest.Manifest | None
-) -> dict[str, bool | None]:
-    """Whether the account may verify each language Aristotle finds in the upload that the run is about: those of the
-    files in scope, or of the manifest's kinds of property, when none is in natural language."""
-    # With the block's files, which go up even when an ignore rule holds them back, or a link at one leads to one, read
-    # from where they are: one from outside the folder isn't at its place in the upload.
-    block = [m.path for m in scope_result.block.members] if scope_result.block is not None else []
-    found = scope.gated_languages(root, scope_result.upload_files, block)
-    if checked is None:
-        about = {scope.GATED_EXTENSIONS.get(p.suffix.lower()) for p in scope_result.focus_files}
-    elif all(p.kind in _KIND_LANGUAGES for p in checked.properties):
-        about = {_KIND_LANGUAGES[p.kind] for p in checked.properties}
-    else:
-        about = set(found)
-    return await runner.language_access([language for language in found if language in about])
-
-
 def _summary_pointer(run_results: results.RunResults) -> str:
     """Where the run's summary is, before the run's URL: above, when the log printed it."""
     return "Its summary is above; the run is at" if run_results.run_summary else "See the run's summary at"
 
 
-def _cut_short_error(run_results: results.RunResults, url: str, access: dict[str, bool | None]) -> str:
+def _statement_failure_errors(run_results: results.RunResults) -> list[str]:
+    """An error naming the ``lean`` properties whose committed statements no longer build, and one naming those for
+    which the run registered another statement, each as _names() names them and saying what to do; none where there
+    are none."""
+
+    def failing(label: str) -> list[results.PropertyResult]:
+        return [p for p in run_results.failed if p.statement_failure and p.statement_failure.label == label]
+
+    errors = []
+    if unbuilt := failing(statements.STATEMENT_DOES_NOT_BUILD):
+        one = len(unbuilt) == 1
+        errors.append(
+            f"Aristotle reports that the committed {'statement' if one else 'statements'} of {_names(unbuilt)} no "
+            f"longer {'builds' if one else 'build'} against the code, so {'it fails' if one else 'they fail'}. Make "
+            f"the code fit {'it' if one else 'them'} again, or replace {'the property' if one else 'the properties'}: "
+            "in plain language, or with a statement a new run publishes for the code as it is now, which "
+            "`aristotle ci setup` saves."
+        )
+    if other := failing(statements.NOT_THE_COMMITTED_STATEMENT):
+        one = len(other) == 1
+        errors.append(
+            f"The run didn't keep to the committed {'statement' if one else 'statements'} of {_names(other)}, as "
+            f"{'its reason' if one else 'their reasons'} above {'says' if one else 'say'}, so "
+            f"{'it fails' if one else 'they fail'}: a lean property passes only on the statement its file holds, "
+            "unchanged. The run's summary may say why. Run the step again, and if it happens again, state the "
+            f"{'property' if one else 'properties'} in plain language instead."
+        )
+    return errors
+
+
+def _cut_short_error(run_results: results.RunResults, url: str) -> str:
     """The error for a run that ran out of budget or time, or that billing stopped: why its results are unchecked, or
     why it has none."""
     if (reason := run_results.budget_failure_reason) is not None:
@@ -1701,21 +1825,26 @@ def _cut_short_error(run_results: results.RunResults, url: str, access: dict[str
         advice = f" Raise --timeout.{note}" if timed_out else ""
         return f"{run_results.unchecked_reason} None of them counts as proved or refuted.{advice}"
     see = f"See how far it got at {url}" if timed_out else f"{_summary_pointer(run_results)} {url}"
-    off = _language_causes(access)
-    if not off:
-        advice = f", and raise --timeout if it needs longer.{note}" if timed_out else ""
-        return f"{run_results.unchecked_reason} {see}{advice}"
-    longer = ["the run needs longer than the time budget, so raise --timeout"] if timed_out else []
-    return f"{run_results.unchecked_reason} {_causes_sentence(off + longer)}{note} {see}"
+    advice = f", and raise --timeout if it needs longer.{note}" if timed_out else ""
+    return f"{run_results.unchecked_reason} {see}{advice}"
 
 
 def _no_verdict(run_results: results.RunResults) -> str:
     """Which properties have no verdict, and where Aristotle may say why."""
     without = run_results.without_verdict
     whose = "the manifest's" if run_results.from_manifest else "the run's"
-    ids = ", ".join(p.name for p in without)
+    properties = "property" if run_results.total == 1 else "properties"
+    have = "has" if len(without) == 1 else "have"
     why = " Aristotle's summary of the run, above, may say why." if run_results.run_summary else ""
-    return f"{len(without)} of {whose} {run_results.total} properties have no verdict: {ids}.{why}"
+    return f"{len(without)} of {whose} {run_results.total} {properties} {have} no verdict: {_names(without)}.{why}"
+
+
+def _names(properties: Sequence[results.PropertyResult]) -> str:
+    """The names of ``properties``, each kept to one line, up to manifest.MAX_LISTED_PROPERTIES of them, then how many
+    more there are."""
+    named = ", ".join(on_one_line(p.name) for p in properties[: manifest.MAX_LISTED_PROPERTIES])
+    more = len(properties) - manifest.MAX_LISTED_PROPERTIES
+    return f"{named}, and {more:,} more" if more > 0 else named
 
 
 def _without_verdict_warning(run_results: results.RunResults) -> str:
@@ -1730,7 +1859,7 @@ def _without_verdict_warning(run_results: results.RunResults) -> str:
 def _not_registered_warning(run_results: results.RunResults) -> str:
     """Which manifest ids the run has no property under, and when it stopped, if it didn't finish."""
     missing = run_results.not_registered
-    ids = f"id{'s' if len(missing) > 1 else ''} {', '.join(p.name for p in missing)}"
+    ids = f"id{'s' if len(missing) > 1 else ''} {_names(missing)}"
     them, they_are = ("them", "they are") if len(missing) > 1 else ("it", "it is")
     if stop := run_results.stop_clause:
         return (
@@ -1742,19 +1871,10 @@ def _not_registered_warning(run_results: results.RunResults) -> str:
     )
 
 
-def _language_causes(access: dict[str, bool | None]) -> list[str]:
-    """Causes in the account's languages: those Aristotle says are not enabled."""
-    return [
-        f"{language} is not enabled for this account, so Aristotle left it out"
-        for language, on in access.items()
-        if on is False
-    ]
-
-
-def _likely_causes(run_results: results.RunResults, access: dict[str, bool | None]) -> list[str]:
-    """Why a manifest run verified nothing, leaving out causes the results and the account's languages rule out."""
+def _likely_causes(run_results: results.RunResults) -> list[str]:
+    """Why a manifest run verified nothing, leaving out causes the results rule out."""
     registered = [p.declaration for p in run_results.properties if p.declaration is not None]
-    causes = _language_causes(access)
+    causes: list[str] = []
     if run_results.not_registered:
         causes.append(f"Aristotle registered nothing under {'some of ' if registered else ''}the manifest's ids")
     if any(d.status != DeclarationStatus.FAILED for d in registered):
@@ -1777,11 +1897,13 @@ def _causes_sentence(causes: list[str]) -> str:
 
 
 def _checkout_folders(build: context.CIContext, directory: Path | None) -> list[Path]:
-    """The folders besides the one a run checks that a checkout's links can be in: the CI system's workspace, and the
-    top level of the repository of the current folder and of ``directory`` as given."""
+    """The folders besides the one a run checks that a checkout's links can be in: the CI system's workspace, its flag
+    set to ``false`` included, and the top level of the repository of the current folder and of ``directory`` as
+    given."""
     starts = [Path(os.curdir), *([directory] if directory is not None else [])]
     tops = [top for start in starts if (top := scope.top_level(start)) is not None]
-    return ([] if build.system == context.CISystem.LOCAL else [build.workspace]) + tops
+    on_runner = context.detect_system(set_to_false=True) != context.CISystem.LOCAL
+    return ([build.workspace] if on_runner else []) + tops
 
 
 def _guarded(what: str, reporter: Callable[..., object], *reporter_args: object) -> bool:

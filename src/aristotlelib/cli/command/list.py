@@ -4,9 +4,9 @@ import logging
 from aristotlelib.agent_task import task_status_label
 from aristotlelib.api_request import AristotleAPIError
 from aristotlelib.cli.api_action import APIAction, print_json, raise_for_pagination_key
+from aristotlelib.cli.table import print_table, shown_ids
 from aristotlelib.date_utils import format_relative_time
-from aristotlelib.printable import print_line
-from aristotlelib.project import Project, ProjectStatus
+from aristotlelib.project import PROJECT_ID_PREFIX_MIN_LENGTH, Project, ProjectStatus
 from aristotlelib.results import ProjectPage
 
 
@@ -52,6 +52,11 @@ class ListAction(APIAction):
             action="store_true",
             help="Print the projects as JSON instead of a table.",
         )
+        self.parser.add_argument(
+            "--full-ids",
+            action="store_true",
+            help="Show each id in full.",
+        )
 
     def preflight(self, args: argparse.Namespace) -> int | None:
         if not 1 <= args.limit <= 100:
@@ -83,24 +88,25 @@ class ListAction(APIAction):
             logging.info("No archived projects found." if args.archived else "No projects found.")
             return
         else:
-            self._print_table(projects)
+            # Commands other than unarchive take an archived project only by its full id.
+            self._print_table(projects, args.full_ids or args.archived)
 
         if pagination_key:
             logging.info(f"\nPagination key for next page: {pagination_key}")
 
     @staticmethod
-    def _print_table(projects: list[Project]) -> None:
-        print(f"{'ID':<36} {'CREATED':<20} {'NAME':<30} {'STATUS':<7} {'LAST RUN':<20}")
-        print("-" * 117)
-
-        for project in projects:
-            project_id = project.project_id
-            created = format_relative_time(project.created_at)
-            name = project.description or "-"
-            if len(name) > 30:
-                name = name[:27] + "..."
-            status = project.status.name
-            # How the latest run stands or ended, which STATUS, running or idle, doesn't tell.
-            last_run = task_status_label(project.latest_run_status) if project.latest_run_status else "-"
-
-            print_line(f"{project_id:<36} {created:<20} {name:<30} {status:<7} {last_run:<20}")
+    def _print_table(projects: list[Project], full_ids: bool) -> None:
+        ids = [project.project_id for project in projects]
+        shown = shown_ids(ids, PROJECT_ID_PREFIX_MIN_LENGTH, full_ids)
+        rows = [
+            (
+                shown_id,
+                format_relative_time(project.created_at),
+                project.description or "-",
+                project.status.name,
+                # How the latest run stands or ended, which STATUS, running or idle, doesn't tell.
+                task_status_label(project.latest_run_status) if project.latest_run_status else "-",
+            )
+            for shown_id, project in zip(shown, projects)
+        ]
+        print_table(("ID", "CREATED", "NAME", "STATUS", "LAST RUN"), rows, cuttable={2})

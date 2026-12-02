@@ -31,7 +31,7 @@ from aristotlelib.declaration import (
 )
 from aristotlelib.project import ARCHIVE_FILES_HEADER, AgentQuestionsSetting, Project, ProjectStatus
 from aristotlelib.question import Question
-from tests.cli.conftest import LOOKUP_FAILURES, mockable_project
+from tests.cli.conftest import LOOKUP_FAILURES, ci_setup_line, mockable_project
 from tests.conftest import BUY_CREDITS, OBJECT_REFUSALS, OUT_OF_CREDITS, SIGNUP_GRANT_PENDING, multipart_parts
 
 
@@ -312,7 +312,7 @@ async def test_a_files_path_that_is_not_a_file_is_refused_before_any_request(tmp
     ("kind", "expected"),
     [
         ("too long", "is not a file"),
-        ("in a folder that can't be entered", "is not a file"),
+        ("in a folder that can't be entered", "can't be read"),
         ("unreadable", "can't be read"),
     ],
 )
@@ -900,6 +900,27 @@ async def test_continue_wait_ends_with_the_property_counts_and_how_to_get_the_fi
         "See each property with:\n  aristotle properties project-123",
     ]
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("argv", "directory"),
+    [([], None), (["--files", "rtl/fifo.v", "--project-dir", "rtl"], "rtl")],
+    ids=["the current folder", "the folder its files went from"],
+)
+async def test_at_a_terminal_a_complete_continue_wait_ends_with_the_ci_setup_hint_for_its_folder(
+    checkout, watched, properties, caplog, argv, directory
+):
+    caplog.set_level(logging.INFO)
+    (checkout / "rtl" / "fifo.v").write_text("module fifo; endmodule\n")
+    properties.return_value = [_property("Spec.Holds", DeclarationStatus.PROVED)]
+
+    code, _ = await _continue_and_wait(argv, TaskStatus.COMPLETE)
+
+    assert code == 0
+    assert caplog.messages[-2:] == [
+        "See each property with:\n  aristotle properties project-123",
+        ci_setup_line("project-123", directory),
+    ]
 
 
 async def test_continue_wait_counts_the_proofs_a_task_out_of_budget_left_unchecked(properties, caplog):

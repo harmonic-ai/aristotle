@@ -32,7 +32,9 @@ simulator reads a filelist, so the one your flow writes usually works as it is:
   stops the command, as does `--ignore-unknown-modules`: Aristotle needs a source for every module
   the design instantiates, so name each one it should treat as a black box instead, such as a
   foundry cell, with `--blackbox <module>` (see below).
-- A file or filelist it names that isn't there stops the command before anything is sent.
+- A file or filelist it names that isn't there, or that it can't read, stops the command before anything is sent,
+  and so does an `-I` or `+incdir+` folder in a folder it can't enter. A missing `-I` folder is only listed, and so is
+  a pattern for one that matches no folder, unless its search met a folder it can't read.
 - An `aristotle.f` that names no source file, itself or through the filelists it names, such as one
   holding only `--blackbox` lines, stops the command before anything is sent, naming it: Aristotle
   would elaborate an empty design from it. On `submit`'s command line, a `-f` or `-F` that names the

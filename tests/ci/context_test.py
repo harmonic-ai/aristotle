@@ -61,6 +61,7 @@ CI_ENV_VARS = [
     "SYSTEM_PULLREQUEST_TARGETBRANCH",
     "RUNNER_TEMP",
     "AGENT_TEMPDIRECTORY",
+    "GITHUB_ACTION_REPOSITORY",
 ]
 
 
@@ -94,6 +95,39 @@ def test_github_pull_request(monkeypatch: pytest.MonkeyPatch):
     assert build.base_ref == "origin/main"
     assert build.is_pull_request
     assert build.build_url == "https://github.com/acme/chip/actions/runs/999"
+
+
+@pytest.mark.parametrize("value", ["false", "FALSE", "0", ""])
+@pytest.mark.parametrize("variable", ["GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE", "CIRCLECI", "TF_BUILD"])
+def test_a_ci_systems_flag_set_to_false_names_no_system(monkeypatch: pytest.MonkeyPatch, variable: str, value: str):
+    monkeypatch.setenv(variable, value)
+
+    assert context.detect_system() == context.CISystem.LOCAL
+
+
+def test_a_flag_set_to_false_leaves_the_next_system_named(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    monkeypatch.setenv("GITLAB_CI", "true")
+
+    assert context.detect_system() == context.CISystem.GITLAB
+
+
+@pytest.mark.parametrize(
+    ("environment", "expected"),
+    [
+        ({"GITHUB_ACTIONS": "true", "GITHUB_ACTION_REPOSITORY": "harmonic-ai/aristotle"}, True),
+        ({"GITHUB_ACTIONS": "true", "GITHUB_ACTION_REPOSITORY": ""}, False),
+        ({"GITHUB_ACTIONS": "false", "GITHUB_ACTION_REPOSITORY": "harmonic-ai/aristotle"}, False),
+    ],
+    ids=["an action", "a run step", "not GitHub"],
+)
+def test_a_step_runs_in_a_github_action_when_github_names_its_repository(
+    monkeypatch: pytest.MonkeyPatch, environment: dict[str, str], expected: bool
+):
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+
+    assert context.in_github_action() is expected
 
 
 def test_github_push_has_no_pull_request(monkeypatch: pytest.MonkeyPatch):
@@ -142,6 +176,50 @@ def test_a_github_event_without_a_usable_before_has_none(
     _github_event(monkeypatch, tmp_path, name, payload)
 
     assert context.detect().push_before is None
+
+
+HEAD = "fedcba9876543210fedcba9876543210fedcba98"
+
+
+def test_a_github_pull_request_event_reports_the_pull_requests_head(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    _github_event(monkeypatch, tmp_path, "pull_request", f'{{"pull_request": {{"head": {{"sha": "{HEAD}"}}}}}}')
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/3/merge")
+
+    assert context.detect().pull_request_head == HEAD
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/main", ""], ids=["closed", "no ref"])
+def test_a_pull_request_event_that_checks_out_no_merge_of_it_reports_no_head(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ref: str
+):
+    """A pull request closed or merged runs on its base branch, whose commit is no merge of the head."""
+    payload = f'{{"action": "closed", "pull_request": {{"merged": true, "head": {{"sha": "{HEAD}"}}}}}}'
+    _github_event(monkeypatch, tmp_path, "pull_request", payload)
+    monkeypatch.setenv("GITHUB_REF", ref)
+
+    assert context.detect().pull_request_head is None
+
+
+@pytest.mark.parametrize(
+    ("name", "payload"),
+    [
+        ("pull_request_target", f'{{"pull_request": {{"head": {{"sha": "{HEAD}"}}}}}}'),
+        ("push", f'{{"pull_request": {{"head": {{"sha": "{HEAD}"}}}}}}'),
+        ("pull_request", '{"pull_request": {"head": {"sha": "--upload-pack=evil"}}}'),
+        ("pull_request", '{"pull_request": {"head": "main"}}'),
+        ("pull_request", '{"pull_request": []}'),
+        ("pull_request", "not json"),
+    ],
+    ids=["pull-request-target", "not-a-pull-request", "not-a-sha", "head-not-an-object", "not-an-object", "unreadable"],
+)
+def test_a_github_event_without_a_usable_pull_request_head_has_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str, payload: str
+):
+    """pull_request_target checks out the base branch, not GitHub's merge of the pull request."""
+    _github_event(monkeypatch, tmp_path, name, payload)
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/3/merge")
+
+    assert context.detect().pull_request_head is None
 
 
 @pytest.mark.parametrize(("value", "expected"), [(BEFORE, BEFORE), ("0" * 40, None), ("", None)])
@@ -243,6 +321,17 @@ def test_describe_mentions_the_repository_and_commit(monkeypatch: pytest.MonkeyP
     assert "#3" in description
 
 
+def test_describe_says_which_head_githubs_merge_of_a_pull_request_merges(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """The project's name gives that head, so the log's two commits read as one pull request."""
+    _github_event(monkeypatch, tmp_path, "pull_request", f'{{"pull_request": {{"head": {{"sha": "{HEAD}"}}}}}}')
+    monkeypatch.setenv("GITHUB_SHA", BEFORE)
+    monkeypatch.setenv("GITHUB_REF", "refs/pull/3/merge")
+
+    assert f"commit: {BEFORE[:12]}, GitHub's merge of {HEAD[:12]}, pull request: #3" in context.detect().describe()
+
+
 def test_a_jenkins_docker_agent_is_still_jenkins(clean_env, monkeypatch, tmp_path):
     """Neither JENKINS_URL nor JENKINS_HOME reaches a docker agent."""
     monkeypatch.setenv("JENKINS_NODE_COOKIE", "991f2b7a")
@@ -300,6 +389,44 @@ def test_the_folder_of_a_jobs_credential_files_is_the_ci_systems(
     monkeypatch.setenv(variable, str(tmp_path / "job"))
 
     assert context.credential_folders() == [tmp_path / f"job{suffix}"]
+
+
+@pytest.mark.parametrize(
+    ("variable", "folder", "suffix"),
+    [
+        ("GITHUB_ACTIONS", "RUNNER_TEMP", ""),
+        ("TF_BUILD", "AGENT_TEMPDIRECTORY", ""),
+        ("GITLAB_CI", "CI_PROJECT_DIR", ".tmp"),
+    ],
+    ids=["GitHub", "Azure", "GitLab"],
+)
+def test_a_ci_systems_flag_set_to_false_still_names_the_folder_of_its_jobs_credential_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, variable: str, folder: str, suffix: str
+):
+    """It turns the system's reports off, but its runner keeps the job's credential files there all the same."""
+    (tmp_path / f"job{suffix}").mkdir()
+    monkeypatch.setenv(variable, "false")
+    monkeypatch.setenv(folder, str(tmp_path / "job"))
+
+    assert context.detect_system() == context.CISystem.LOCAL
+    assert context.credential_folders() == [tmp_path / f"job{suffix}"]
+
+
+@pytest.mark.parametrize(
+    ("system", "variable", "suffix"),
+    [("GITLAB_CI", "CI_PROJECT_DIR", ".tmp"), ("JENKINS_URL", "WORKSPACE", "@tmp")],
+    ids=["GitLab", "Jenkins"],
+)
+def test_another_systems_flag_set_to_false_hides_no_folder_of_the_ci_system_in_use(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, system: str, variable: str, suffix: str
+):
+    """As where a GitLab or Jenkins job sets GITHUB_ACTIONS=false for a tool that would read it."""
+    (tmp_path / f"job{suffix}").mkdir()
+    monkeypatch.setenv("GITHUB_ACTIONS", "false")
+    monkeypatch.setenv(system, "true")
+    monkeypatch.setenv(variable, str(tmp_path / "job"))
+
+    assert tmp_path / f"job{suffix}" in context.credential_folders()
 
 
 def test_no_folder_of_credential_files_outside_its_ci_system_or_when_it_is_missing(

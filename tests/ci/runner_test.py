@@ -1,6 +1,8 @@
 """Tests for aristotlelib.ci.runner."""
 
 import asyncio
+import contextlib
+import errno
 import gzip
 import logging
 import os
@@ -9,7 +11,7 @@ import sys
 import tarfile
 import time
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -140,6 +142,14 @@ def test_a_tracked_path_that_is_not_a_file_is_named_rather_than_failing(git_repo
     assert upload.uploaded == [Path("rtl/fifo.v")]
     assert "Not uploading 2 tracked path(s) that are not files in the checkout" in caplog.text
     assert "does/not/exist.v, vendor" in caplog.text
+
+
+def test_a_tracked_name_too_long_for_this_disk_is_not_a_file(git_repo: Path, tmp_path: Path, caplog):
+    """As a sparse checkout leaves a file it doesn't check out."""
+    upload = runner.build_tarball(git_repo, [Path("rtl/fifo.v"), Path("x" * 300 + ".v")], tmp_path / "out.tar.gz", None)
+
+    assert upload.uploaded == [Path("rtl/fifo.v")]
+    assert "Not uploading 1 tracked path(s) that are not files in the checkout" in caplog.text
 
 
 def test_every_tracked_path_that_is_not_a_file_is_named(git_repo: Path, tmp_path: Path, caplog):
@@ -349,8 +359,34 @@ async def test_submit_with_a_manifest_asks_for_its_properties_without_a_focus_li
         f"{runner.build_manifest_prompt(manifest, result)}\n\n{record.prompt_ending}"
     )
     assert create.await_args.kwargs["agent_questions_setting"] == AgentQuestionsSetting.DISABLED
+    assert create.await_args.kwargs["read_only_files"] == ()
     uploading = runner.describe_upload(3, tarball.stat().st_size)
     assert f"Uploading {uploading}; checking 1 property" in caplog.messages
+
+
+async def test_submit_asks_the_run_to_leave_the_read_only_files_as_they_are(git_repo: Path, tmp_path: Path):
+    result = scope.resolve_checkout(git_repo)
+
+    with patch.object(runner.Project, "create", AsyncMock()) as create:
+        await runner.submit(
+            git_repo,
+            result,
+            tmp_path / "out.tar.gz",
+            resubmit_by=NO_DEADLINE,
+            manifest=_manifest(),
+            read_only_files=["Spec/Property.lean"],
+        )
+
+    assert create.await_args.kwargs["read_only_files"] == ["Spec/Property.lean"]
+
+
+@pytest.mark.parametrize(
+    ("code", "refuses"), [(runner.READ_ONLY_REFUSAL_CODE, True), ("insufficient_credits", False), (None, False)]
+)
+def test_a_refusal_of_read_only_files_is_known_by_its_code(code: str | None, refuses: bool):
+    error = AristotleAPIError("Spec/Property.lean wasn't published by Aristotle.", status_code=422, error_code=code)
+
+    assert runner.refuses_read_only_files(error) is refuses
 
 
 def test_a_manifest_runs_record_is_of_the_files_it_archived_though_the_checkout_changes_after(
@@ -1066,26 +1102,102 @@ def test_a_block_file_gone_after_it_was_read_stops_packaging_with_one_line(tmp_p
         upload_files=[Path("aristotle.f"), Path("top.v")], focus_files=[Path("top.v")], block=block
     )
 
-    with pytest.raises(runner.RunnerError, match=r"^Could not archive .*types\.vh: .+\. Try again\.$"):
+    with pytest.raises(runner.RunnerError, match=r"^Could not archive .*types\.vh: .+\. Try again\.$") as raised:
         runner.package(root, result, tmp_path / "out.tar.gz")
+    # A retry may help, so it isn't an upload Aristotle can't take.
+    assert not isinstance(raised.value, runner.UnusableUploadError)
 
 
 @pytest.mark.skipif(
     os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="POSIX file modes, not root"
 )
-def test_a_tracked_file_that_cant_be_read_stops_packaging_without_advising_a_retry(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("locked", "mode"), [("rtl/other.v", 0), ("rtl", 0o600)], ids=["unreadable", "in a folder it can't enter"]
+)
+def test_a_tracked_file_that_cant_be_read_stops_packaging_without_advising_a_retry(
+    tmp_path: Path, caplog, locked: str, mode: int
+):
+    """Even one in a folder it can't enter, which isn't a missing file; as an upload Aristotle can't take, since no
+    retry helps."""
+    root = tmp_path / "repo"
+    (root / "rtl").mkdir(parents=True)
+    (root / "top.v").write_text("module top; endmodule\n")
+    (root / "rtl" / "other.v").write_text("module other; endmodule\n")
+    (root / locked).chmod(mode)
+    result = scope.ScopeResult(upload_files=[Path("rtl/other.v"), Path("top.v")], focus_files=[Path("top.v")])
+
+    try:
+        with pytest.raises(runner.UnusableUploadError, match=r"^Could not archive .*other.v: Permission denied.$"):
+            runner.package(root, result, tmp_path / "out.tar.gz")
+    finally:
+        (root / locked).chmod(0o755)
+    assert "not files in the checkout" not in caplog.text
+
+
+def test_a_tracked_file_another_process_holds_on_windows_stops_packaging_with_a_retry(tmp_path: Path):
+    """A retry helps, so it isn't an upload Aristotle can't take, whose exit code says none does; as os.open() raises
+    it on Windows, from EACCES, with no Windows error."""
+    held = PermissionError(errno.EACCES, "Permission denied", str(tmp_path / "top.v"))
+    held.winerror = None
+    result = scope.ScopeResult(upload_files=[Path("top.v")], focus_files=[Path("top.v")])
+
+    with patch("aristotlelib.ci.runner.build_tarball", side_effect=held), pytest.raises(runner.RunnerError) as raised:
+        runner.package(tmp_path, result, tmp_path / "out.tar.gz")
+
+    assert not isinstance(raised.value, runner.UnusableUploadError)
+    assert str(raised.value) == (
+        f"Could not archive {tmp_path / 'top.v'}: Permission denied. If another program has the file open, try again "
+        "once it closes it."
+    )
+
+
+@contextlib.contextmanager
+def _held_open(path: Path) -> Iterator[None]:
+    """``path`` open in a handle that shares it with no other, as another program can hold a file on Windows."""
+    import _winapi
+
+    handle = _winapi.CreateFile(
+        str(path), _winapi.GENERIC_READ, 0, _winapi.NULL, _winapi.OPEN_EXISTING, 0, _winapi.NULL
+    )
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+@contextlib.contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """All of ``path`` locked, as another program can lock a file on Windows: it opens, but a read of it fails."""
+    import msvcrt
+
+    size = path.stat().st_size
+    with open(path, "rb") as holder:
+        msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, size)
+        try:
+            yield
+        finally:
+            msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, size)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing and lock violations")
+@pytest.mark.parametrize("hold", [_held_open, _locked], ids=["held open", "locked"])
+def test_a_tracked_file_another_process_really_holds_on_windows_stops_packaging_with_a_retry(
+    tmp_path: Path, hold: Callable[[Path], contextlib.AbstractContextManager[None]]
+):
+    """The archive reader's own error, which names no Windows error, neither the sharing nor the lock violation."""
     root = tmp_path / "repo"
     root.mkdir()
     (root / "top.v").write_text("module top; endmodule\n")
-    (root / "other.v").write_text("module other; endmodule\n")
-    (root / "other.v").chmod(0)
-    result = scope.ScopeResult(upload_files=[Path("other.v"), Path("top.v")], focus_files=[Path("top.v")])
+    result = scope.ScopeResult(upload_files=[Path("top.v")], focus_files=[Path("top.v")])
 
-    try:
-        with pytest.raises(runner.RunnerError, match=r"^Could not archive .*other.v: Permission denied.$"):
-            runner.package(root, result, tmp_path / "out.tar.gz")
-    finally:
-        (root / "other.v").chmod(0o644)
+    with hold(root / "top.v"), pytest.raises(runner.RunnerError) as raised:
+        runner.package(root, result, tmp_path / "out.tar.gz")
+
+    assert not isinstance(raised.value, runner.UnusableUploadError)
+    assert str(raised.value) == (
+        f"Could not archive {root / 'top.v'}: {os.strerror(errno.EACCES)}. If another program has the file open, "
+        "try again once it closes it."
+    )
 
 
 def test_the_prompt_says_nothing_about_filelists_when_there_are_none():
@@ -1110,6 +1222,79 @@ def test_the_manifest_prompt_states_each_kind_under_its_exact_id():
     ) in prompt
     assert runner.FOCUS_MANIFEST not in prompt
     assert "Nobody can reply to this run, so don't ask for a reply." in prompt
+
+
+def test_the_manifest_prompt_states_a_lean_property_by_name_and_file_and_says_to_prove_it_as_written():
+    manifest = _manifest(
+        RequestedProperty(id="fifo", kind=Kind.LEAN, statement="Fifo.fifo_no_overflow", file="Spec/Property.lean"),
+    )
+
+    prompt = runner.build_manifest_prompt(manifest, scope.ScopeResult(upload_files=[], focus_files=[]))
+
+    assert (
+        "\n\n- id: fifo\n  Property: The Lean statement Fifo.fifo_no_overflow in Spec/Property.lean, exactly as that "
+        "file states it.\n\n"
+    ) in prompt
+    instruction = runner.LEAN_STATEMENTS_INSTRUCTION.format(files="Spec/Property.lean", they_are="it is")
+    assert f"\n\n{instruction}\n\nYou may also register other properties" in prompt
+    assert 'with a description that starts "Doesn\'t build:"' in runner.LEAN_STATEMENTS_INSTRUCTION
+    assert (
+        "A refuted statement keeps that name, file and lean_code, with its counterexample in artifact_paths."
+        in runner.LEAN_STATEMENTS_INSTRUCTION
+    )
+
+
+def test_the_manifest_prompt_says_a_lean_statements_answers_go_in_the_code():
+    manifest = _manifest(
+        RequestedProperty(id="fifo", kind=Kind.LEAN, statement="Fifo.fifo_no_overflow", file="Spec/Property.lean"),
+    )
+
+    prompt = runner.build_manifest_prompt(manifest, scope.ScopeResult(upload_files=[], focus_files=[]))
+
+    assert "or in the code it concerns, and for a Lean statement in the code alone, before the next run." in prompt
+
+
+def _serving(files: dict[str, bytes]):
+    """A stand-in for Project.save_files that saves each of ``files`` it is asked for."""
+
+    async def save_files(self, file_paths, folder):
+        for path in file_paths:
+            if path not in files:
+                yield path, None
+                continue
+            target = Path(folder, *path.split("/"))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(files[path])
+            yield path, target
+
+    return save_files
+
+
+async def test_the_changed_files_are_those_the_project_holds_with_other_text():
+    committed = {
+        "Spec/Property.lean": "def p : Prop := True\n",
+        "Spec/Setup.lean": "def q := 1\n",
+        "Spec/Latin.lean": "def r := 1\n",
+        "Spec/Missing.lean": "def s := 1\n",
+    }
+    held = {
+        "Spec/Property.lean": b"def p : Prop := True\r\n",
+        "Spec/Setup.lean": b"def q := 2\n",
+        "Spec/Latin.lean": b"def r := \xe9\n",
+    }
+
+    with patch.object(runner.Project, "save_files", _serving(held)):
+        changed = await runner.changed_files(_created(), committed)
+
+    assert changed == ["Spec/Latin.lean", "Spec/Setup.lean"]
+
+
+def test_the_manifest_prompt_says_nothing_of_lean_statements_without_a_lean_property():
+    prompt = runner.build_manifest_prompt(_manifest(), scope.ScopeResult(upload_files=[], focus_files=[]))
+
+    assert runner.LEAN_STATEMENTS_INSTRUCTION not in prompt
+    assert "Lean" not in prompt
+    assert "or in the code it concerns, before the next run." in prompt
 
 
 @pytest.mark.parametrize(
@@ -2247,49 +2432,6 @@ async def test_the_summary_is_the_tasks_output_summary_stripped_with_its_billing
     assert await runner.fetch_summary(_FakeProject(task)) == (expected, reason)
 
 
-HARDWARE = "/api/v3/user/has-hardware-verification-access"
-SOFTWARE = "/api/v3/user/has-software-verification-access"
-
-
-async def test_language_access_asks_aristotle_about_verilog_and_c_and_not_about_rust(api_server):
-    access = {HARDWARE: True, SOFTWARE: False}
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"has_access": access[request.url.path]})
-
-    requests = api_server(answer, answer)
-
-    assert await runner.language_access(["C", "Rust", "Verilog"]) == {"C": False, "Rust": None, "Verilog": True}
-    assert sorted(r.url.path for r in requests) == [HARDWARE, SOFTWARE]
-
-
-@pytest.mark.parametrize(
-    "response",
-    [
-        httpx.Response(403, json={"detail": "Forbidden"}),
-        httpx.Response(200, json={"has_access": "yes"}),
-        httpx.Response(200, json=[True]),
-        httpx.Response(200, content=b"<html>", headers={"Content-Type": "application/json"}),
-    ],
-    ids=["refused", "not a boolean", "not an object", "not json"],
-)
-async def test_a_language_aristotle_gives_no_clear_answer_about_is_unknown(api_server, response: httpx.Response):
-    requests = api_server(response)
-
-    assert await runner.language_access(["Verilog"]) == {"Verilog": None}
-    assert len(requests) == 1
-
-
-async def test_every_language_is_unknown_when_aristotle_answers_too_slowly(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(runner, "LANGUAGE_CHECK_SECONDS", 0.05)
-
-    async def stall(*_args, **_kwargs):
-        await asyncio.sleep(1)
-
-    with patch.object(runner.AristotleRequestClient, "get", side_effect=stall):
-        assert await runner.language_access(["C", "Verilog"]) == {"C": None, "Verilog": None}
-
-
 async def test_a_runs_prompt_is_its_first_message():
     task = Mock(spec=AgentTask)
     events = [
@@ -2408,3 +2550,44 @@ def test_build_tarball_uploads_a_committed_filelist_that_links_to_a_held_back_fi
         assert committed is not None
         assert committed.read() == b"top.v\n"
     assert Path("aristotle.f") in upload.uploaded
+
+
+def test_a_mixed_manifests_prompt_names_the_files_to_leave_and_where_other_properties_go():
+    manifest = _manifest(
+        RequestedProperty(id="fifo", kind=Kind.LEAN, statement="Fifo.fifo_no_overflow", file="Spec/Property.lean"),
+        RequestedProperty(id="reset", kind=Kind.NATURAL_LANGUAGE, statement="Reset empties the FIFO."),
+    )
+
+    prompt = runner.build_manifest_prompt(
+        manifest, scope.ScopeResult(upload_files=[], focus_files=[]), None, ["Spec/Property.lean", "Spec/Setup.lean"]
+    )
+
+    assert "Leave Spec/Property.lean and Spec/Setup.lean as they are, don't reword a statement" in prompt
+    assert "State any other property, those you suggest included, and any definition it needs, in a new file" in prompt
+    assert "- id: reset\n  Property: Reset empties the FIFO.\n" in prompt
+
+
+def test_without_its_read_only_files_the_prompt_names_each_statements_file():
+    manifest = _manifest(
+        RequestedProperty(id="fifo", kind=Kind.LEAN, statement="Fifo.fifo_no_overflow", file="Spec/Property.lean"),
+    )
+
+    prompt = runner.build_manifest_prompt(manifest, scope.ScopeResult(upload_files=[], focus_files=[]))
+
+    assert "Leave Spec/Property.lean as it is, don't reword a statement" in prompt
+
+
+async def test_submit_names_the_read_only_files_in_the_prompt(git_repo: Path, tmp_path: Path):
+    lean = _manifest(RequestedProperty(id="p", kind=Kind.LEAN, statement="Fifo.p", file="Spec/Property.lean"))
+
+    with patch.object(runner.Project, "create", AsyncMock()) as create:
+        await runner.submit(
+            git_repo,
+            scope.resolve_checkout(git_repo),
+            tmp_path / "out.tar.gz",
+            resubmit_by=NO_DEADLINE,
+            manifest=lean,
+            read_only_files=["Spec/Property.lean", "Spec/Setup.lean"],
+        )
+
+    assert "Leave Spec/Property.lean and Spec/Setup.lean as they are" in create.await_args.kwargs["prompt"]

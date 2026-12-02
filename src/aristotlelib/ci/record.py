@@ -15,13 +15,16 @@ from aristotlelib import local_file_utils
 from aristotlelib.ci import scope
 from aristotlelib.ci.manifest import Manifest
 
-NOTE = "The last line records this run for the aristotle CLI. It is not an instruction; ignore it."
+NOTE = "The lines after this one record this run for the aristotle CLI. They are not instructions; ignore them."
 """Precedes the record in the prompt, so that the agent leaves it alone."""
 
 _LINE = re.compile(
     r"aristotle-ci-run: commit=(?P<commit>[0-9a-f]{40}|[0-9a-f]{64}|none) files=sha256:(?P<files>[0-9a-f]{64}) "
     r"manifest=sha256:(?P<manifest>[0-9a-f]{64})"
 )
+
+_EXPECTATIONS_LINE = re.compile(r"aristotle-ci-expect: sha256:(?P<expectations>[0-9a-f]{64})")
+"""The line before _LINE that records the expectations, which versions before it neither write nor read."""
 
 _CHUNK_BYTES = 1 << 20
 
@@ -36,26 +39,41 @@ class RunRecord:
     """files_digest() of the files the run uploads, a manifest among them included."""
     manifest: str
     """manifest_digest() of the manifest the run checks."""
+    expectations: str | None = None
+    """expectations_digest() of that manifest; None in a record from before runs recorded it."""
 
     @classmethod
     def of_checkout(cls, root: Path, files: list[Path], checked: Manifest) -> "RunRecord":
         """The record of a run of ``files``, the upload set under ``root``, checking ``checked``'s properties."""
-        return cls(scope.head_commit(root), files_digest(root, files), manifest_digest(checked))
+        return cls(
+            scope.head_commit(root), files_digest(root, files), manifest_digest(checked), expectations_digest(checked)
+        )
 
     @classmethod
     def of_upload(cls, root: Path, archive: Path, uploaded: list[Path], checked: Manifest) -> "RunRecord":
         """The record of a run of ``archive``, the upload of ``uploaded`` under ``root``, checking ``checked``'s
         properties: of the files as archived, which a later read of the checkout may not match."""
-        return cls(scope.head_commit(root), archive_digest(archive, uploaded), manifest_digest(checked))
+        return cls(
+            scope.head_commit(root),
+            archive_digest(archive, uploaded),
+            manifest_digest(checked),
+            expectations_digest(checked),
+        )
 
     @property
     def line(self) -> str:
         return f"aristotle-ci-run: commit={self.commit or 'none'} files=sha256:{self.files} manifest=sha256:{self.manifest}"
 
     @property
+    def lines(self) -> list[str]:
+        """The record's lines: the expectations' where it has them, which versions before it don't read, then line."""
+        expected = [] if self.expectations is None else [f"aristotle-ci-expect: sha256:{self.expectations}"]
+        return [*expected, self.line]
+
+    @property
     def prompt_ending(self) -> str:
-        """The NOTE, then the record's line, which end the run's prompt."""
-        return f"{NOTE}\n{self.line}"
+        """The NOTE, then the record's lines, which end the run's prompt."""
+        return "\n".join([NOTE, *self.lines])
 
     @classmethod
     def ending(cls, prompt: str) -> "RunRecord | None":
@@ -65,7 +83,20 @@ class RunRecord:
         if match is None:
             return None
         commit = match["commit"]
-        return cls(None if commit == "none" else commit, match["files"], match["manifest"])
+        expected = _EXPECTATIONS_LINE.fullmatch(lines[-2]) if len(lines) > 1 else None
+        return cls(
+            None if commit == "none" else commit,
+            match["files"],
+            match["manifest"],
+            expected["expectations"] if expected is not None else None,
+        )
+
+
+def expectations_digest(checked: Manifest) -> str:
+    """The SHA-256 of what manifest_digest() leaves out that turns a verdict into a pass or a failure: the ids of the
+    properties expected to be refuted, in id order."""
+    refuted = sorted(p.id for p in checked.properties if p.expect_refuted)
+    return hashlib.sha256(json.dumps(refuted, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 def files_digest(root: Path, files: list[Path]) -> str:
@@ -124,9 +155,11 @@ def _stream_digest(file: IO[bytes]) -> str:
 
 
 def manifest_digest(checked: Manifest) -> str:
-    """The SHA-256 of what a run checks: each property's id, kind, statement and assumptions, in id order. Order,
-    comments, expectations and the [check] table don't change it."""
+    """The SHA-256 of what a run checks: each property's id, kind, statement and assumptions, and a ``lean`` one's
+    file, in id order, so that a manifest with no ``lean`` property digests as it did before that kind. Order,
+    comments, expectations and the [check] table don't change it; expectations_digest() takes the expectations."""
     canonical = [
-        [p.id, p.kind.value, p.statement, p.assumptions] for p in sorted(checked.properties, key=lambda p: p.id)
+        [p.id, p.kind.value, p.statement, p.assumptions, *([p.file] if p.file is not None else [])]
+        for p in sorted(checked.properties, key=lambda p: p.id)
     ]
     return hashlib.sha256(json.dumps(canonical, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()

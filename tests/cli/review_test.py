@@ -15,6 +15,7 @@ import pytest
 from aristotlelib import local_file_utils
 from aristotlelib.agent_task import TaskStatus
 from aristotlelib.ci import results, runner
+from aristotlelib.cli.api_action import ci_setup_hint
 from aristotlelib.cli.command.review import ReviewAction
 from aristotlelib.declaration import DeclarationEvidence, DeclarationStatus
 from aristotlelib.exit_codes import (
@@ -105,27 +106,19 @@ async def _run(
     declarations,
     final_status: TaskStatus | None = TaskStatus.COMPLETE,
     stopped_summary: str | None = None,
-    access: dict[str, bool | None] | None = None,
     summary: str | None = None,
     preflight: bool = False,
 ) -> tuple[int, AsyncMock]:
     """Run the command, after its preflight if ``preflight``, with everything that would talk to the network patched
-    out.
-
-    ``access`` is what the account's language check answers; by default every language it asks about is enabled.
-    """
+    out."""
     args = action.parser.parse_args(argv)
     if preflight and (code := action.preflight(args)) is not None:
         return code, AsyncMock()
-    language_access = AsyncMock(
-        side_effect=lambda languages: dict.fromkeys(languages, True) if access is None else access
-    )
     with (
         patch("aristotlelib.ci.runner.submit", AsyncMock(return_value=_project())) as submit,
         patch("aristotlelib.ci.runner.wait_for_completion", AsyncMock(return_value=final_status)),
         patch("aristotlelib.ci.runner.fetch_stopped_summary", AsyncMock(return_value=stopped_summary)),
         patch("aristotlelib.ci.runner.fetch_summary", AsyncMock(return_value=(summary, None))),
-        patch("aristotlelib.ci.runner.language_access", language_access),
         patch.object(Project, "get_declarations", AsyncMock(return_value=declarations)),
     ):
         code = await action.run_action(args)
@@ -169,6 +162,24 @@ async def test_a_clean_run_succeeds(action: ReviewAction, repo: Path, tmp_path: 
 
     assert code == EXIT_SUCCESS
     submit.assert_awaited_once()
+
+
+async def test_a_complete_review_at_a_terminal_suggests_no_ci_setup(
+    action: ReviewAction, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog, watched
+):
+    """Where a wait that saw a run complete would suggest `aristotle ci setup`, a review doesn't."""
+    monkeypatch.chdir(repo)
+    assert ci_setup_hint("test-123", Path()) is not None
+
+    with caplog.at_level(logging.INFO):
+        code, _ = await _run(
+            action,
+            ["--scope", "all", "--junit", str(tmp_path / "out.xml")],
+            [make_declaration("Spec.A", DeclarationStatus.PROVED)],
+        )
+
+    assert code == EXIT_SUCCESS
+    assert "aristotle ci setup" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -252,7 +263,7 @@ async def test_a_cut_short_review_reports_its_proofs_as_unchecked_and_gates_only
 
 
 @pytest.mark.parametrize("final_status", [TaskStatus.OUT_OF_BUDGET, None], ids=["out of budget", "out of time"])
-async def test_a_cut_short_review_with_no_properties_does_not_blame_the_accounts_languages(
+async def test_a_cut_short_review_with_no_properties_says_so_once(
     action: ReviewAction, repo: Path, caplog, final_status: TaskStatus | None
 ):
     with caplog.at_level(logging.WARNING, logger="aristotle"):
@@ -600,6 +611,26 @@ async def test_the_project_is_named_after_the_repository_the_scope_and_the_commi
 
     expected = f"{repo.name}: {run} @ {_revision(repo)}" if run else "audit"
     assert submit.await_args.kwargs["name"] == expected
+
+
+async def test_a_review_with_long_globs_lists_fewer_in_its_projects_name(action: ReviewAction, repo: Path):
+    """Aristotle takes at most 200 characters, so the name lists the one glob that fits and counts the others."""
+    globs = [f"{'**/' * 31}{pattern}" for pattern in ("fifo.v", "*.v", "f*.v", "fi*.v", "fif*.v")]
+    argv = ["--scope", "paths", "--directory", str(repo), "--no-junit"]
+    for glob in globs:
+        argv += ["--path", glob]
+
+    _, submit = await _run(action, argv, [make_declaration("Spec.A")])
+
+    assert submit.await_args.kwargs["name"] == f"{repo.name}: review paths {globs[0]} and 4 more @ {_revision(repo)}"
+
+
+def test_a_name_over_200_characters_is_a_usage_error(action: ReviewAction, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        action.parser.parse_args(["--name", "é" * 201])
+
+    assert exit_info.value.code == EXIT_USAGE_ERROR
+    assert "Project name can have at most 200 characters; this one has 201" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -1194,6 +1225,26 @@ async def test_a_root_filelist_the_checkout_lost_stops_the_step(action: ReviewAc
     assert "Using the Verilog filelist" not in caplog.text
 
 
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permission bits, which root bypasses")
+async def test_a_root_filelist_linked_into_a_folder_it_cant_enter_is_one_it_cant_read(
+    action: ReviewAction, repo: Path, caplog
+):
+    """Not one the checkout lost."""
+    _commit(repo, "rtl/files.f", "fifo.v\n")
+    (repo / "aristotle.f").symlink_to("rtl/files.f")
+    git(repo, "add", "aristotle.f")
+    git(repo, "commit", "-qm", "aristotle.f")
+    (repo / "rtl").chmod(0o600)
+    try:
+        with caplog.at_level(logging.INFO, logger="aristotle"):
+            code, _ = await _run(action, ["--scope", "all", "--directory", str(repo), "--dry-run"], [])
+    finally:
+        (repo / "rtl").chmod(0o755)
+
+    assert code == EXIT_USAGE_ERROR
+    assert caplog.messages[-1] == "Can't read aristotle.f: Permission denied"
+
+
 async def test_a_manifest_variable_is_ignored_with_a_warning(action: ReviewAction, repo: Path, monkeypatch, caplog):
     monkeypatch.setenv("ARISTOTLE_MANIFEST", "hw/aristotle.toml")
 
@@ -1246,26 +1297,25 @@ async def test_a_dry_run_leaves_out_database_cloud_cluster_and_terraform_credent
     assert re.search(r"Dry run: would upload 1 file \(\d+ bytes\); verifying 1\.", caplog.text)
 
 
-@pytest.mark.parametrize(
-    ("access", "causes"),
-    [
-        ({"Verilog": True}, ""),
-        ({"Verilog": False}, " Likely cause: Verilog is not enabled for this account, so Aristotle left it out."),
-        ({"Verilog": None}, ""),
-    ],
-    ids=["on", "off", "unknown"],
-)
-async def test_a_run_with_no_properties_warns_naming_a_language_only_where_aristotle_says_it_is_off(
-    action: ReviewAction, repo: Path, caplog, access: dict[str, bool | None], causes: str
-):
+async def test_a_run_with_no_properties_warns_that_nothing_was_verified(action: ReviewAction, repo: Path, caplog):
     with caplog.at_level(logging.WARNING, logger="aristotle"):
-        code, _ = await _run(action, ["--scope", "all", "--directory", str(repo), "--no-junit"], [], access=access)
+        code, _ = await _run(action, ["--scope", "all", "--directory", str(repo), "--no-junit"], [])
 
     assert code == EXIT_SUCCESS
     assert caplog.messages == [
-        f"The run registered no properties, so nothing was verified.{causes} --fail-on no-verdict fails a run with "
-        f"no properties. See the run's summary at {_project().web_url()}"
+        "The run registered no properties, so nothing was verified. --fail-on no-verdict fails a run with no "
+        f"properties. See the run's summary at {_project().web_url()}"
     ]
+
+
+async def test_a_run_with_no_properties_asks_aristotle_nothing_about_the_accounts_languages(
+    action: ReviewAction, repo: Path, api_server
+):
+    requests = api_server()
+
+    await _run(action, ["--scope", "all", "--directory", str(repo), "--no-junit"], [])
+
+    assert requests == []
 
 
 async def test_submit_receives_the_instructions_and_no_manifest(action: ReviewAction, repo: Path):
@@ -1286,10 +1336,6 @@ async def test_the_time_budget_is_sixty_minutes_when_unset(action: ReviewAction,
     with (
         patch("aristotlelib.ci.runner.submit", AsyncMock(return_value=_project())),
         patch("aristotlelib.ci.runner.wait_for_completion", AsyncMock(return_value=TaskStatus.COMPLETE)) as wait,
-        patch(
-            "aristotlelib.ci.runner.language_access",
-            AsyncMock(side_effect=lambda languages: dict.fromkeys(languages, True)),
-        ),
         patch.object(Project, "get_declarations", AsyncMock(return_value=[])),
     ):
         await action.run_action(args)
@@ -1473,26 +1519,6 @@ async def test_a_dry_run_whose_files_to_verify_cannot_be_uploaded_is_a_usage_err
 
     assert code == EXIT_USAGE_ERROR
     assert caplog.messages == ["None of the files to verify could be uploaded; the warnings above say why."]
-
-
-async def test_a_review_of_headers_asks_about_the_language_aristotle_finds_in_the_rest_of_the_upload(
-    action: ReviewAction, repo: Path
-):
-    _commit(repo, "fifo.c", "int push(void) { return 0; }\n")
-    _commit(repo, "fifo.h", "int push(void);\n")
-    language_access = AsyncMock(return_value={"C": False})
-    args = action.parser.parse_args(["--directory", str(repo), "--no-junit"])
-
-    with (
-        patch("aristotlelib.ci.runner.submit", AsyncMock(return_value=_project())),
-        patch("aristotlelib.ci.runner.wait_for_completion", AsyncMock(return_value=TaskStatus.COMPLETE)),
-        patch("aristotlelib.ci.runner.fetch_stopped_summary", AsyncMock(return_value=None)),
-        patch("aristotlelib.ci.runner.language_access", language_access),
-        patch.object(Project, "get_declarations", AsyncMock(return_value=[])),
-    ):
-        await action.run_action(args)
-
-    language_access.assert_awaited_once_with(["C"])
 
 
 def _subproject(repo: Path) -> None:

@@ -33,23 +33,44 @@ def _first_env(*names: str) -> str | None:
     return None
 
 
-def detect_system() -> CISystem:
-    """The CI system the environment names, from its variables alone."""
+def _turned_on(name: str) -> bool:
+    """Whether the variable ``name`` is set to anything but ``0`` or ``false``, the latter in any letter case: each CI
+    system sets its own to ``true``."""
+    return os.environ.get(name, "").lower() not in ("", "0", "false")
+
+
+def _set(name: str) -> bool:
+    return bool(os.environ.get(name))
+
+
+_JENKINS_VARIABLES = ("JENKINS_URL", "JENKINS_HOME", "JENKINS_NODE_COOKIE", "HUDSON_HOME", "HUDSON_COOKIE")
+"""Any of these names Jenkins: JENKINS_URL and JENKINS_HOME do not reach a docker agent; the per-build variables do."""
+
+
+def detect_system(*, set_to_false: bool = False) -> CISystem:
+    """The CI system the environment names, from its variables alone; with ``set_to_false``, also one whose own
+    variable is set to ``0`` or ``false``, which turns its reports off but not its runner."""
+    named = _set if set_to_false else _turned_on
     # Checked most-specific first: several systems also set the generic CI variable.
-    if os.environ.get("GITHUB_ACTIONS"):
+    if named("GITHUB_ACTIONS"):
         return CISystem.GITHUB
-    if os.environ.get("GITLAB_CI"):
+    if named("GITLAB_CI"):
         return CISystem.GITLAB
-    if os.environ.get("BUILDKITE"):
+    if named("BUILDKITE"):
         return CISystem.BUILDKITE
-    if os.environ.get("CIRCLECI"):
+    if named("CIRCLECI"):
         return CISystem.CIRCLECI
-    if os.environ.get("TF_BUILD"):
+    if named("TF_BUILD"):
         return CISystem.AZURE
-    # JENKINS_URL and JENKINS_HOME do not reach a docker agent; the per-build variables do.
-    if _first_env("JENKINS_URL", "JENKINS_HOME", "JENKINS_NODE_COOKIE", "HUDSON_HOME", "HUDSON_COOKIE"):
+    if _first_env(*_JENKINS_VARIABLES):
         return CISystem.JENKINS
     return CISystem.LOCAL
+
+
+def in_github_action() -> bool:
+    """Whether the step runs on GitHub Actions as an action, as Aristotle's runs the CLI, rather than as a ``run:``
+    step: GitHub names the repository of the action a step runs."""
+    return detect_system() == CISystem.GITHUB and bool(os.environ.get("GITHUB_ACTION_REPOSITORY"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -67,6 +88,9 @@ class CIContext:
     build_url: str | None = None
     push_before: str | None = None
     """The commit the branch pointed at before the push being built, when the CI system reports one."""
+    pull_request_head: str | None = None
+    """On a GitHub pull_request event, the head commit of the pull request, which GitHub's merge of it into the base
+    branch, ``commit_sha``, stands in for."""
 
     @property
     def is_pull_request(self) -> bool:
@@ -76,7 +100,9 @@ class CIContext:
         parts = [f"CI system: {self.system}"]
         if self.repo_slug:
             parts.append(f"repository: {self.repo_slug}")
-        if self.commit_sha:
+        if self.commit_sha and self.pull_request_head:
+            parts.append(f"commit: {self.commit_sha[:12]}, GitHub's merge of {self.pull_request_head[:12]}")
+        elif self.commit_sha:
             parts.append(f"commit: {self.commit_sha[:12]}")
         if self.pr_number:
             parts.append(f"pull request: #{self.pr_number}")
@@ -104,21 +130,36 @@ def _real_commit(sha: str | None) -> str | None:
     return sha
 
 
-def _github_push_before() -> str | None:
-    # Only push events carry "before"; the payload is the webhook body, saved to a file.
-    if os.environ.get("GITHUB_EVENT_NAME") != "push":
-        return None
+def _github_event(name: str) -> dict[str, object]:
+    """The payload of the event that started the workflow, the webhook body GitHub saves to a file, if it is a ``name``
+    event; empty for any other, or one that can't be read."""
     event_path = os.environ.get("GITHUB_EVENT_PATH")
-    if not event_path:
-        return None
+    if os.environ.get("GITHUB_EVENT_NAME") != name or not event_path:
+        return {}
     try:
         with open(event_path, encoding="utf-8") as f:
             event = json.load(f)
     except (OSError, ValueError) as e:
         logger.debug(f"Could not read the GitHub event payload: {e}")
-        return None
-    before = event.get("before") if isinstance(event, dict) else None
+        return {}
+    return event if isinstance(event, dict) else {}
+
+
+def _github_push_before() -> str | None:
+    # Only push events carry "before".
+    before = _github_event("push").get("before")
     return _real_commit(before) if isinstance(before, str) else None
+
+
+def _github_pull_request_head() -> str | None:
+    """The head commit of the pull request whose merge a pull_request event checks out, GITHUB_REF naming it; None
+    for any other event, and for a pull request closed or merged, whose GITHUB_REF is its base branch."""
+    if not re.fullmatch(r"refs/pull/\d+/merge", os.environ.get("GITHUB_REF", "")):
+        return None
+    pull_request = _github_event("pull_request").get("pull_request")
+    head = pull_request.get("head") if isinstance(pull_request, dict) else None
+    sha = head.get("sha") if isinstance(head, dict) else None
+    return _real_commit(sha) if isinstance(sha, str) else None
 
 
 def _gitlab_base_ref() -> str | None:
@@ -161,6 +202,7 @@ def detect() -> CIContext:
             pr_number=_github_pr_number(),
             build_url=f"{server}/{repo}/actions/runs/{run_id}" if repo and run_id else None,
             push_before=_github_push_before(),
+            pull_request_head=_github_pull_request_head(),
         )
     elif system == CISystem.GITLAB:
         context = CIContext(
@@ -237,20 +279,19 @@ _DEEPEN_CHECKOUT_HINTS = {
 
 
 def credential_folders() -> list[Path]:
-    """The folders, those that exist, where the CI system the environment names keeps a job's credential files beside
-    its checkout: GitHub's RUNNER_TEMP, where actions/checkout keeps the job's token, and its mount in a container
-    action, Azure's AGENT_TEMPDIRECTORY, GitLab's ``<project>.tmp`` for file variables, and Jenkins' ``<workspace>@tmp``
-    for secret files."""
-    system = detect_system()
+    """The folders, those that exist, where each CI system whose variable is set, ``false`` included, keeps a job's
+    credential files beside its checkout: GitHub's RUNNER_TEMP, where actions/checkout keeps the job's token, and its
+    mount in a container action, Azure's AGENT_TEMPDIRECTORY, GitLab's ``<project>.tmp`` for file variables, and
+    Jenkins' ``<workspace>@tmp`` for secret files."""
     folders: list[str | None] = []
-    if system == CISystem.GITHUB:
-        folders = [os.environ.get("RUNNER_TEMP"), "/github/runner_temp"]
-    elif system == CISystem.AZURE:
-        folders = [os.environ.get("AGENT_TEMPDIRECTORY")]
-    elif system == CISystem.GITLAB and (project := os.environ.get("CI_PROJECT_DIR")):
-        folders = [f"{os.path.normpath(project)}.tmp"]
-    elif system == CISystem.JENKINS and (workspace := os.environ.get("WORKSPACE")):
-        folders = [f"{os.path.normpath(workspace)}@tmp"]
+    if _set("GITHUB_ACTIONS"):
+        folders += [os.environ.get("RUNNER_TEMP"), "/github/runner_temp"]
+    if _set("TF_BUILD"):
+        folders.append(os.environ.get("AGENT_TEMPDIRECTORY"))
+    if _set("GITLAB_CI") and (project := os.environ.get("CI_PROJECT_DIR")):
+        folders.append(f"{os.path.normpath(project)}.tmp")
+    if _first_env(*_JENKINS_VARIABLES) and (workspace := os.environ.get("WORKSPACE")):
+        folders.append(f"{os.path.normpath(workspace)}@tmp")
     return [Path(folder) for folder in folders if folder and os.path.isdir(folder)]
 
 

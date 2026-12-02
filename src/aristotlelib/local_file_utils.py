@@ -171,17 +171,27 @@ def load_gitignore_spec(project_dir: Path) -> pathspec.PathSpec | None:
 
     Returns:
         A PathSpec object for matching gitignore patterns, or None if no .gitignore exists.
+
+    Raises:
+        LeanProjectError: the .gitignore can't be read, as when it links into a folder that can't be entered.
     """
     gitignore_path = project_dir / ".gitignore"
-    if not gitignore_path.is_file():
-        return None
-
     try:
+        # Not pathlib's is_file(), which raises PermissionError before 3.14 and takes the file for absent on 3.14.
+        if not stat.S_ISREG(os.stat(gitignore_path).st_mode):
+            return None
         with open(gitignore_path, "r") as f:
             lines = f.readlines()
         # Append exemption patterns at the end so they take precedence
         lines.extend(GITIGNORE_EXEMPT_PATTERNS)
         return pathspec.PathSpec.from_lines("gitwildmatch", lines)
+    except OSError as e:
+        # A broken link, or a link loop, names no file; winerror 1921 is a Windows link to itself.
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) or getattr(e, "winerror", None) == 1921:
+            return None
+        raise LeanProjectError(
+            f"Can't read {gitignore_path}, which holds the folder's ignore rules: {e.strerror or e}."
+        ) from e
     except Exception as e:
         logger.warning(f"Failed to read .gitignore file: {e}")
         return None
@@ -445,19 +455,22 @@ INCLUDE_IGNORED_HINT = (
 """The clause naming --include-ignored as the way to upload what an ignore rule keeps out of submit's folder."""
 
 
+LET_THROUGH_ADVICE = (
+    "add a line after its rule: `!/` and its path from the folder of the rule's .gitignore, with a backslash before "
+    "any *, ?, [ or \\ in it. If the rule matches a folder above the file, first let each folder through and ignore "
+    "its contents again, a level at a time: for build/gen/keep.h and a `build/` rule, the lines are `!/build/`, "
+    "`/build/*`, `!/build/gen/`, `/build/gen/*`, then `!/build/gen/keep.h`."
+)
+"""How to let a tracked file an ignore rule matches into the upload, after words such as "To upload one,"."""
+
+
 def held_back_warning(rules: dict[Path, str], include_ignored: bool = False) -> str:
     """One warning naming each tracked file an ignore rule keeps out of the upload, with its rule if known, and how to
     upload it, by INCLUDE_IGNORED_HINT too if ``include_ignored``."""
     count = len(rules)
     lines = [f"Not uploading {count} tracked {'file' if count == 1 else 'files'} that an ignore rule matches:"]
     lines += [f"  {path.as_posix()}" + (f"  ({rule})" if rule else "") for path, rule in sorted(rules.items())]
-    lines.append(
-        "To upload one, add a line after its rule: `!/` and its path from the folder of the rule's .gitignore, with a "
-        "backslash before any *, ?, [ or \\ in it. If the rule matches a folder above the file, first let each "
-        "folder through and ignore its contents again, a level at a time: for build/gen/keep.h and a `build/` rule, "
-        "the lines are `!/build/`, `/build/*`, `!/build/gen/`, `/build/gen/*`, then `!/build/gen/keep.h`."
-        + (f" Or {INCLUDE_IGNORED_HINT}." if include_ignored else "")
-    )
+    lines.append(f"To upload one, {LET_THROUGH_ADVICE}" + (f" Or {INCLUDE_IGNORED_HINT}." if include_ignored else ""))
     return "\n".join(lines)
 
 
@@ -649,7 +662,8 @@ def _git_ignored(project_dir: Path, candidates: list[Path], kept: frozenset[Path
     files; None if ``project_dir`` is outside a work tree.
 
     Raises:
-        LeanProjectError: git could not say which files it ignores.
+        LeanProjectError: git could not say which files it ignores, or the top-level .gitignore, where it alone
+            applies, can't be read.
     """
     if enclosing_repository(project_dir) is None:
         return None
@@ -783,7 +797,8 @@ def gitignored_files(project_dir: Path, candidates: list[Path], kept: frozenset[
     back but a .lean file, with INCLUDE_IGNORED_HINT, except those in ``kept``, which go up regardless.
 
     Raises:
-        LeanProjectError: git could not say which files it ignores.
+        LeanProjectError: git could not say which files it ignores, or the top-level .gitignore, where it alone
+            applies, can't be read.
     """
     checked = [p for p in candidates if ".lake" not in p.parts and p.name not in LEAN_BUILD_FILES]
     ignored = _git_ignored(project_dir, checked, kept)
@@ -873,6 +888,17 @@ def _file_member(arcname: str, file_stat: os.stat_result) -> tarfile.TarInfo:
     return info
 
 
+def _add_opened(tar: tarfile.TarFile, f: BinaryIO, path: Path | str, arcname: str) -> None:
+    """Archive ``f``, opened from ``path``, as the file member ``arcname``; a PermissionError while it is copied that
+    names no file, as a read raises it, names ``path``: Windows raises one for a file another process has locked."""
+    try:
+        tar.addfile(_file_member(arcname, os.fstat(f.fileno())), f)
+    except PermissionError as e:
+        if e.filename is None:
+            e.filename = os.fspath(path)
+        raise
+
+
 def add_file(tar: tarfile.TarFile, path: Path | str, arcname: str, checked: os.stat_result) -> None:
     """Archive the regular file at ``path`` as the file member ``arcname``, read from a handle opened without following
     a link at ``path``, or, where the platform can't open that way, from one whose device and inode are those of
@@ -894,7 +920,7 @@ def add_file(tar: tarfile.TarFile, path: Path | str, arcname: str, checked: os.s
     if f is None:
         raise changed
     with f:
-        tar.addfile(_file_member(arcname, os.fstat(f.fileno())), f)
+        _add_opened(tar, f, path, arcname)
 
 
 def add_symlinked_file(
@@ -922,7 +948,7 @@ def add_symlinked_file(
     if f is None:
         raise SkippedSymlinkError("target not uploaded")
     with f:
-        tar.addfile(_file_member(arcname, os.fstat(f.fileno())), f)
+        _add_opened(tar, f, link, arcname)
     return identity
 
 
@@ -1087,9 +1113,33 @@ def check_lake_manifest_references_local_deps(project_dir: Path) -> None:
                 raise LeanProjectError(error_msg)
 
 
+_WINDOWS_LOCKED = (32, 33)
+"""The Windows errors for a file another process holds open, or has locked part of, which Python raises as
+PermissionError."""
+
+
+def _held_on_windows(error: OSError) -> bool:
+    """Whether ``error`` is a PermissionError Windows raises for a file another process may hold: a sharing or lock
+    violation, or one with no Windows error, as os.open() and reads raise from the C library's EACCES, which such a file
+    and one its permissions keep from being read both give. Only Windows gives an OSError a winerror."""
+    if not isinstance(error, PermissionError) or not hasattr(error, "winerror"):
+        return False
+    return getattr(error, "winerror", None) in (None, *_WINDOWS_LOCKED)
+
+
+def is_unreadable(error: OSError) -> bool:
+    """Whether ``error`` says a file can't be read as its permissions stand, which no retry changes: a PermissionError
+    that isn't _held_on_windows()."""
+    return isinstance(error, PermissionError) and not _held_on_windows(error)
+
+
 def archive_error(error: OSError) -> str:
     """One line saying a file couldn't be archived, which advises a retry when the file went away or changed while being
-    read."""
-    retry = isinstance(error, FileChangedError) or error.errno in (errno.ENOENT, errno.ESTALE)
-    gone = " Try again." if retry else ""
-    return f"Could not archive {error.filename or 'the upload'}: {error.strerror or error}.{gone}"
+    read, or, for one _held_on_windows(), once no other program has it open."""
+    if isinstance(error, FileChangedError) or error.errno in (errno.ENOENT, errno.ESTALE):
+        advice = " Try again."
+    elif _held_on_windows(error):
+        advice = " If another program has the file open, try again once it closes it."
+    else:
+        advice = ""
+    return f"Could not archive {error.filename or 'the upload'}: {error.strerror or error}.{advice}"

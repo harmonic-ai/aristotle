@@ -83,6 +83,7 @@ class DeclarationFailureReason(SafeIntEnum):
     PROOF_CHECK_FAILED = 3  # Marked proved, but at the run's end its proof was missing, didn't build or used `sorry`.
     INCOMPLETE = 4  # Still in progress when its run ended COMPLETE_WITH_ERRORS.
     CANCELED = 5  # Still in progress when its run was cancelled.
+    STATEMENT_CHECK_FAILED = 7  # Its Lean statement didn't build when its run ended; failure_message has the error.
 
 
 class Declaration(pydantic.BaseModel):
@@ -96,6 +97,9 @@ class Declaration(pydantic.BaseModel):
     status: DeclarationStatus
     failure_reason: DeclarationFailureReason | None = None
     """Set only when :attr:`status` is ``FAILED``; null otherwise."""
+    failure_message: str | None = None
+    """The error that comes with :attr:`failure_reason`, such as Lean's for a statement that doesn't build; null when
+    there is none, and from a server that doesn't send one."""
     evidence: DeclarationEvidence | None = None
     """Required for REFUTED; nullable for other statuses."""
     evidence_message: str | None = None

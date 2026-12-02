@@ -10,7 +10,7 @@ from aristotlelib.ci import github, results
 from aristotlelib.ci.manifest import Kind, RequestedProperty
 from aristotlelib.ci.results import RunResults
 from aristotlelib.declaration import DeclarationEvidence, DeclarationFailureReason, DeclarationStatus
-from tests.ci.conftest import expecting_refuted, make_declaration
+from tests.ci.conftest import expecting_refuted, make_declaration, restated_lean_property
 
 NO_OVERFLOW = RequestedProperty("no_overflow", Kind.NATURAL_LANGUAGE, "The FIFO never overflows.")
 
@@ -254,6 +254,24 @@ def test_a_property_whose_proof_no_longer_checks_is_a_notice_that_says_so(capsys
     assert "Spec.Broken unresolved (the proof no longer checks; re-run to re-prove)" in out
 
 
+def test_the_job_summary_gives_lean_s_errors_for_a_statement_that_does_not_build_a_line_each():
+    unbuilt = make_declaration(
+        "Spec.NoOverflow", DeclarationStatus.FAILED, failure_reason=DeclarationFailureReason.STATEMENT_CHECK_FAILED
+    ).model_copy(
+        update={
+            "failure_message": "Spec/Property.lean:5:31: unknown identifier 'count'\n\n"
+            "Spec/Setup.lean:3:4: unknown identifier 'count'"
+        }
+    )
+
+    summary = github.build_summary(RunResults.from_declarations([unbuilt], duration_seconds=1.0))
+
+    assert (
+        "| unresolved (its statement doesn't build) | Spec/Property.lean:5:31: unknown identifier 'count'<br>"
+        "Spec/Setup.lean:3:4: unknown identifier 'count'<br>"
+    ) in summary
+
+
 def test_the_summary_of_a_failed_run_says_its_proofs_are_unchecked():
     results = RunResults.from_declarations([make_declaration("Spec.Done")], duration_seconds=1.0, task_failed=True)
 
@@ -453,7 +471,6 @@ def test_the_summary_cautions_that_a_cut_short_runs_results_are_unchecked(cut: d
         f"> [!CAUTION]\n> {reason} Properties below are those it reached, unchecked: none counts as proved or refuted.\n"
     ) in summary
     assert "| ⬜ | `no_overflow` | proved, unchecked | Holds. |" in summary
-    assert "language enabled" not in summary
 
 
 def test_the_summary_says_when_a_run_was_cut_short_before_it_registered_a_property():
@@ -496,7 +513,6 @@ def test_the_summary_says_a_run_that_never_left_the_queue_never_started():
     summary = github.build_summary(results)
 
     assert "The run never started: it was still queued" in summary
-    assert "language enabled" not in summary
     assert "time budget. Properties" not in summary
 
 
@@ -668,7 +684,7 @@ def test_an_open_ended_summary_never_says_nothing_was_verified():
     assert "was verified" not in github.build_summary(results)
 
 
-def test_a_failed_manifest_run_does_not_also_blame_the_accounts_languages():
+def test_a_failed_manifest_run_does_not_also_say_nothing_was_verified():
     results = RunResults.from_declarations([], duration_seconds=1.0, requested=[NO_OVERFLOW], task_failed=True)
 
     assert "was verified" not in github.build_summary(results)
@@ -1066,8 +1082,77 @@ def test_a_refuted_propertys_annotation_names_its_artifacts_and_the_download_com
     )
 
 
+def test_a_refuted_propertys_annotation_keeps_each_artifact_path_on_its_line(capsys, tmp_path: Path):
+    """Its line break shows as \\n, as in the log, rather than as a line of the annotation of its own."""
+    github.write_annotations(_linked_failure(["sim/cex\n.vcd"]), tmp_path)
+
+    [annotation] = capsys.readouterr().out.strip().splitlines()
+    assert annotation.endswith("::Overflows.%0AArtifacts:%0A  sim/cex\\n.vcd")
+
+
 def test_a_refuted_propertys_annotation_without_artifacts_reads_as_it_did(capsys, tmp_path: Path):
     github.write_annotations(_linked_failure([]), tmp_path)
 
     [annotation] = capsys.readouterr().out.strip().splitlines()
     assert annotation.endswith("::Overflows.")
+
+
+def _lean_results(declaration, run_summary: str | None = None) -> RunResults:
+    requested = RequestedProperty("fifo_no_overflow", Kind.LEAN, "Fifo.fifo_no_overflow", file="Spec/Property.lean")
+    committed = {"Spec/Property.lean": "def fifo_no_overflow : Prop := NoOverflow\n"}
+    results = RunResults.from_declarations(
+        [declaration.model_copy(update={"declaration_id": "fifo_no_overflow"})],
+        duration_seconds=1.0,
+        requested=[requested],
+        committed=committed,
+    )
+    return dataclasses.replace(results, run_summary=run_summary)
+
+
+def test_each_line_of_a_statements_build_errors_keeps_its_own_line_in_the_job_summary():
+    errors = "Spec/Property.lean:1:31: unknown identifier 'NoOverflow'\nSpec/Setup.lean:2:4: unknown identifier 'count'"
+    declaration = make_declaration(
+        "Fifo.fifo_no_overflow",
+        DeclarationStatus.FAILED,
+        description=None,
+        lean_code="def fifo_no_overflow : Prop := NoOverflow",
+        failure_reason=DeclarationFailureReason.STATEMENT_CHECK_FAILED,
+    ).model_copy(update={"failure_message": errors})
+
+    summary = github.build_summary(_lean_results(declaration))
+
+    assert (
+        "| statement doesn't build | Aristotle reports that the committed statement no longer builds against the "
+        "code:<br>Spec/Property.lean:1:31: unknown identifier 'NoOverflow'<br>Spec/Setup.lean:2:4: unknown identifier "
+        "'count'<br>"
+    ) in summary
+
+
+def test_a_refutation_of_another_statement_points_at_no_counterexample(capsys, tmp_path: Path):
+    declaration = make_declaration(
+        "Fifo.fifo_no_overflow",
+        DeclarationStatus.REFUTED,
+        lean_code="def fifo_no_overflow : Prop := True",
+        evidence=DeclarationEvidence.COUNTEREXAMPLE,
+    )
+
+    github.write_annotations(_lean_results(declaration, run_summary="It overflows at cycle 12."), tmp_path)
+
+    [annotation] = capsys.readouterr().out.strip().splitlines()
+    assert annotation.endswith(
+        "not the committed statement: The statement Aristotle registered for it isn't the one Spec/Property.lean holds."
+    )
+    assert github.SUMMARY_POINTER not in annotation
+
+
+def test_a_lean_property_with_another_statement_is_an_error_saying_why(capsys, tmp_path: Path):
+    results = restated_lean_property()
+
+    github.write_annotations(results, tmp_path)
+    summary = github.build_summary(results)
+
+    reason = "The statement Aristotle registered for it isn't the one Spec/Property.lean holds."
+    assert capsys.readouterr().out.startswith(
+        f"::error title=Aristotle%3A fifo_no_overflow::fifo_no_overflow not the committed statement: {reason}"
+    )
+    assert f"| ❌ | `fifo_no_overflow` | not the committed statement | {reason}<br>" in summary

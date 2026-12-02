@@ -343,6 +343,20 @@ def test_a_run_left_incomplete_or_cancelled_is_its_own_failure_reason(code: int,
     assert declaration.model_dump(mode="json")["failure_reason"] == code
 
 
+def test_a_statement_that_does_not_build_is_its_own_failure_reason_with_lean_s_error():
+    declaration = Declaration.model_validate(
+        {**SAMPLE_DECLARATION, "status": 6, "failure_reason": 7, "failure_message": "unknown identifier 'count'"}
+    )
+
+    assert declaration.failure_reason == DeclarationFailureReason.STATEMENT_CHECK_FAILED
+    assert declaration.failure_reason_name == "STATEMENT_CHECK_FAILED"
+    assert declaration.failure_message == "unknown identifier 'count'"
+
+
+def test_a_declaration_from_a_server_that_sends_no_failure_message_has_none():
+    assert Declaration.model_validate({**SAMPLE_DECLARATION, "status": 6, "failure_reason": 7}).failure_message is None
+
+
 def test_an_unrecognized_failure_reason_degrades_to_unknown():
     declaration = Declaration.model_validate({**SAMPLE_DECLARATION, "status": 6, "failure_reason": 42})
 

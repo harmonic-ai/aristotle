@@ -103,12 +103,46 @@ async def test_questions_table_output(capsys, caplog):
     assert "Active low" in lines[2]
     assert lines[3].startswith("PENDING")
     assert lines[4].startswith("IGNORED")
-    assert "Question number 2, which is long enough to need..." in lines[3]
-    assert "clipping" not in lines[3]
+    # Piped, each question is printed in full.
+    assert lines[3].endswith("Question number 2, which is long enough to need clipping in the table? -")
     assert (
         "1 question pending. Answer at a terminal with: aristotle questions project-123\n"
         "or from a script with: aristotle questions project-123 --answer <question-id>=<answer>"
     ) in caplog.messages
+
+
+async def test_a_terminal_cuts_questions_and_answers_to_fit_its_width(capsys):
+    answered = _question(1, response="Active low, synchronous to the clock, as the testbench drives it")
+
+    with (
+        patch("aristotlelib.cli.command.questions.Project.from_id", return_value=_project_with(_latest_task())),
+        patch("aristotlelib.cli.command.questions.Question.list_for_task", new=_listed(answered, _question(2))),
+        patch("aristotlelib.cli.command.questions.can_prompt", return_value=False),
+        patch("aristotlelib.cli.table.terminal_width", return_value=80),
+        _never_prompt(),
+    ):
+        await _action().run_action(_action().parser.parse_args(["project-123"]))
+
+    lines = capsys.readouterr().out.splitlines()
+    assert max(map(len, lines)) < 80
+    answer = lines[0].index("ANSWER")
+    assert lines[2][answer:].startswith("Active low") and lines[2].endswith("...")
+    assert lines[3][: answer - 1].rstrip().endswith("...") and lines[3].endswith(" -")
+
+
+async def test_a_question_over_several_lines_stays_on_its_row(capsys):
+    question = _question(2).model_copy(update={"content": "Which reset?\n\n  rst_n, or\tthe POR?"})
+
+    with (
+        patch("aristotlelib.cli.command.questions.Project.from_id", return_value=_project_with(_latest_task())),
+        patch("aristotlelib.cli.command.questions.Question.list_for_task", new=_listed(question)),
+        patch("aristotlelib.cli.command.questions.can_prompt", return_value=False),
+        _never_prompt(),
+    ):
+        await _action().run_action(_action().parser.parse_args(["project-123"]))
+
+    [row] = capsys.readouterr().out.splitlines()[2:]
+    assert row.startswith("PENDING") and row.endswith("Which reset? rst_n, or the POR? -")
 
 
 async def test_questions_json_output(capsys):

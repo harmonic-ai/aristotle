@@ -26,7 +26,7 @@ class CancelAction(APIAction):
             "project_or_task_id",
             type=str,
             nargs="?",
-            help=f"A task id, or a project: {PROJECT_REFERENCE_HELP}",
+            help=f"A full task id, or a project: {PROJECT_REFERENCE_HELP}",
         )
         # Hidden, and still taken: the positional argument takes a project or a task.
         self.parser.add_argument("--task-id", type=str, help=argparse.SUPPRESS)

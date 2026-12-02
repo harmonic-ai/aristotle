@@ -1,5 +1,6 @@
 """Tests for aristotlelib.ci.manifest."""
 
+import codecs
 import math
 from pathlib import Path
 from typing import Any
@@ -95,6 +96,17 @@ def test_load_reads_every_key_and_keeps_the_file_order(tmp_path: Path):
     assert isinstance(loaded.max_cost_dollars, float)
 
 
+LEAN = {"kind": "lean", "file": "Spec/Property.lean", "identifier": "Fifo.fifo_no_overflow"}
+
+
+def test_a_lean_property_names_its_statement_and_the_file_it_is_in():
+    loaded = manifest.parse(with_property({**LEAN, "expect": "refuted"}), Path("aristotle.toml"))
+
+    assert loaded.properties == [
+        RequestedProperty("p", Kind.LEAN, "Fifo.fifo_no_overflow", expect_refuted=True, file="Spec/Property.lean")
+    ]
+
+
 def test_load_minimal_manifest_leaves_every_optional_key_unset(tmp_path: Path):
     loaded = manifest.load(write(tmp_path, MINIMAL))
 
@@ -131,7 +143,7 @@ def test_max_wall_time_seconds_accepts_the_bounds(seconds: int):
 
 WALL_TIME = "check.max_wall_time_seconds: must be a whole number of seconds from 1 to 604800"
 COST = "check.max_cost_dollars: must be a positive number"
-KINDS = "natural_language, sva, c_function_no_ub"
+KINDS = "natural_language, sva, c_function_no_ub, lean"
 
 
 @pytest.mark.parametrize(
@@ -149,9 +161,20 @@ KINDS = "natural_language, sva, c_function_no_ub"
         ),
         pytest.param(
             with_property({**NL, "description": "x"}),
-            "requested_properties.p.description: unknown key; expected one of kind, property, identifier, "
+            "requested_properties.p.description: unknown key; expected one of kind, property, identifier, file, "
             "assumptions, expect, property_result_id",
             id="unknown-property-key",
+        ),
+        pytest.param(
+            with_property(NL, **{"a b": 1}),
+            "'a b': unknown key; expected one of repo_id, check, requested_properties",
+            id="unknown-top-level-key-outside-bare-key-characters",
+        ),
+        pytest.param(
+            with_property({**NL, "check.timeout": 1}),
+            "requested_properties.p.'check.timeout': unknown key; expected one of kind, property, identifier, "
+            "file, assumptions, expect, property_result_id",
+            id="unknown-property-key-with-a-dot",
         ),
         pytest.param(
             with_property({**NL, "assumptions": " "}),
@@ -210,6 +233,17 @@ KINDS = "natural_language, sva, c_function_no_ub"
             id="kind-unknown",
         ),
         pytest.param(
+            with_property({"kind": "SVA", "identifier": "x"}),
+            f"requested_properties.p.kind: 'SVA' is not one of {KINDS}: kinds are lower case, as in kind = \"sva\"",
+            id="kind-in-upper-case",
+        ),
+        pytest.param(
+            with_property({"kind": "Natural_Language", "property": "It holds."}),
+            f"requested_properties.p.kind: 'Natural_Language' is not one of {KINDS}: kinds are lower case, as in "
+            'kind = "natural_language"',
+            id="kind-in-mixed-case",
+        ),
+        pytest.param(
             with_property({"kind": 1, "identifier": "x"}),
             f"requested_properties.p.kind: 1 is not one of {KINDS}",
             id="kind-integer",
@@ -261,6 +295,92 @@ KINDS = "natural_language, sva, c_function_no_ub"
             with_property({"kind": "c_function_no_ub", "identifier": "parse header"}),
             "requested_properties.p.identifier: must be a single name, with no spaces",
             id="identifier-with-space",
+        ),
+        pytest.param(
+            with_property({"kind": "lean", "identifier": "Fifo.p"}),
+            "requested_properties.p.file: missing; kind lean needs the path Aristotle published its statement at",
+            id="lean-without-file",
+        ),
+        pytest.param(
+            with_property({"kind": "lean", "file": "Spec/Property.lean"}),
+            "requested_properties.p.identifier: missing; kind lean needs it",
+            id="lean-without-identifier",
+        ),
+        pytest.param(
+            with_property({**LEAN, "property": "It holds."}),
+            "requested_properties.p.property: not used by kind lean; state it under identifier",
+            id="lean-with-property",
+        ),
+        pytest.param(
+            with_property({**LEAN, "assumptions": "rst is high."}),
+            "requested_properties.p.assumptions: not used by kind lean, whose statement states its own",
+            id="lean-with-assumptions",
+        ),
+        pytest.param(
+            with_property({"kind": "sva", "identifier": "x", "file": "Spec/Property.lean"}),
+            "requested_properties.p.file: not used by kind sva; only a lean property names a file",
+            id="sva-with-file",
+        ),
+        pytest.param(
+            with_property({**LEAN, "identifier": "Fifo.no overflow"}),
+            "requested_properties.p.identifier: must be a single name, with no spaces",
+            id="lean-identifier-with-space",
+        ),
+        *(
+            pytest.param(
+                with_property({**LEAN, "file": value}),
+                "requested_properties.p.file: must be a path under the folder `aristotle ci` checks, with / between "
+                "folders and no . or .. part, as Aristotle published it, such as Spec/Property.lean",
+                id=f"lean-file-{name}",
+            )
+            for name, value in [
+                ("climbing-out", "../Spec/Property.lean"),
+                ("absolute", "/Spec/Property.lean"),
+                ("backslash", "Spec\\Property.lean"),
+                ("drive", "C:/Spec/Property.lean"),
+                ("empty-part", "Spec//Property.lean"),
+                ("dot-part", "./Spec/Property.lean"),
+                ("spaces-around", " Spec/Property.lean"),
+                ("folder", "Spec/"),
+                ("one-character-drive", "1:Property.lean"),
+                ("git-folder", "Spec/.git/Property.lean"),
+                ("git-folder-with-dots", "Spec/.GIT. /Property.lean"),
+                ("control-character", "Spec/\x07.lean"),
+            ]
+        ),
+        *(
+            pytest.param(
+                with_property({**LEAN, "file": value}),
+                "requested_properties.p.file: names a file Aristotle generates from the code, which every run builds "
+                "again; name the file in Spec/ that holds the statement",
+                id=f"lean-file-{name}",
+            )
+            for name, value in [
+                ("generated-interface", "AristotleHWOut/Public/fifo.lean"),
+                ("older-generated-interface", "VeriLeanOut/Public/fifo.lean"),
+                ("rust", "Spec/Rust.lean"),
+                ("mir-root-module", "Mir.lean"),
+            ]
+        ),
+        *(
+            pytest.param(
+                with_property({**LEAN, "file": value}),
+                "requested_properties.p.file: must name a .lean file, such as Spec/Property.lean",
+                id=f"lean-file-{name}",
+            )
+            for name, value in [
+                ("other-suffix", "Spec/Property.v"),
+                ("suffix-alone", "Spec/.lean"),
+                ("dots-before-suffix", "Spec/..lean"),
+            ]
+        ),
+        *(
+            pytest.param(
+                with_property({**LEAN, "file": value}),
+                "requested_properties.p.file: must be a non-empty string",
+                id=f"lean-file-{name}",
+            )
+            for name, value in [("empty", ""), ("blank", "  "), ("not-a-string", ["Spec/Property.lean"])]
         ),
         pytest.param(
             with_property({"kind": "sva", "identifier": "fifo\tok"}),
@@ -326,6 +446,19 @@ def test_invalid_manifest_names_the_problem_under_its_dotted_key(document: dict[
     assert f"\n  {problem}" in message
 
 
+def test_an_unknown_key_with_a_line_break_is_shown_escaped_on_its_problem_s_line(tmp_path: Path):
+    path = write(tmp_path, MINIMAL + '"wrong\\nkey" = 1\n')
+
+    with pytest.raises(ManifestError) as e:
+        manifest.load(path)
+
+    assert str(e.value).splitlines() == [
+        f"{path} is not valid:",
+        "  requested_properties.acks.'wrong\\nkey': unknown key; expected one of kind, property, identifier, "
+        "file, assumptions, expect, property_result_id",
+    ]
+
+
 @pytest.mark.parametrize("property_id", ["fifo full", "a.b", ""])
 def test_quoted_id_outside_bare_key_characters_is_rejected(tmp_path: Path, property_id: str):
     path = write(tmp_path, MINIMAL.replace("[requested_properties.acks]", f'[requested_properties."{property_id}"]'))
@@ -352,8 +485,8 @@ def test_every_problem_is_reported_in_one_error(tmp_path: Path):
         f"{path} is not valid:\n"
         "  extra: unknown key; expected one of repo_id, check, requested_properties\n"
         f"  {WALL_TIME}\n"
-        "  requested_properties.a.note: unknown key; expected one of kind, property, identifier, assumptions, expect, "
-        "property_result_id\n"
+        "  requested_properties.a.note: unknown key; expected one of kind, property, identifier, file, assumptions, "
+        "expect, property_result_id\n"
         f"  requested_properties.a.kind: missing; expected one of {KINDS}\n"
         "  requested_properties.b.identifier: must be a single name, with no spaces"
     )
@@ -370,8 +503,16 @@ def test_every_problem_is_reported_in_one_error(tmp_path: Path):
             {"identifier": "fifo ok"},
             [f"kind: missing; expected one of {KINDS}", "identifier: must be a single name, with no spaces"],
         ),
+        (
+            {"kind": "ltl", "file": "../Property.lean"},
+            [
+                f"kind: 'ltl' is not one of {KINDS}",
+                "file: must be a path under the folder `aristotle ci` checks, with / between folders and no . or .. "
+                "part, as Aristotle published it, such as Spec/Property.lean",
+            ],
+        ),
     ],
-    ids=["unknown kind", "missing kind"],
+    ids=["unknown kind", "missing kind", "unknown kind with a file"],
 )
 def test_a_kind_that_is_missing_or_unknown_hides_no_problem_with_the_statement(
     entry: dict[str, Any], problems: list[str]
@@ -391,7 +532,7 @@ def test_an_id_that_is_not_valid_hides_no_problem_with_its_entry(tmp_path: Path)
     assert str(e.value) == (
         f"{path} is not valid:\n"
         "  requested_properties.'fifo full': an id may use only letters, digits, _ and -\n"
-        "  requested_properties.'fifo full'.note: unknown key; expected one of kind, property, identifier, "
+        "  requested_properties.'fifo full'.note: unknown key; expected one of kind, property, identifier, file, "
         "assumptions, expect, property_result_id\n"
         f"  requested_properties.'fifo full'.kind: 'ltl' is not one of {KINDS}"
     )
@@ -460,14 +601,41 @@ def test_toml_1_1_is_rejected_on_every_python_as_the_image_rejects_it(tmp_path: 
     assert str(e.value).startswith(f"{path} is not valid TOML: ")
 
 
-def test_bytes_that_are_not_utf8_are_rejected(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("data", "line"),
+    [
+        (b'repo_id = "caf\xe9"\n' + MINIMAL.encode(), 1),
+        (MINIMAL.encode() + b'repo_id = "caf\xe9"\n', 4),
+        # Counted from the start of the file, the byte-order mark's three bytes included.
+        (b"\xef\xbb\xbf" + MINIMAL.encode() + b'repo_id = "caf\xe9"\n', 4),
+    ],
+    ids=["first-line", "later-line", "after-a-utf8-byte-order-mark"],
+)
+def test_bytes_that_are_not_utf8_are_rejected_at_the_first_such_byte(tmp_path: Path, data: bytes, line: int):
     path = tmp_path / manifest.MANIFEST_NAME
-    path.write_bytes(b'repo_id = "caf\xe9"\n' + MINIMAL.encode())
+    path.write_bytes(data)
 
     with pytest.raises(ManifestError) as e:
         manifest.load(path)
 
-    assert str(e.value) == f"{path} is not UTF-8 text."
+    offset = data.index(b"\xe9")
+    assert str(e.value) == f"{path} is not UTF-8 text: byte 0xe9, at offset {offset} on line {line}, isn't UTF-8."
+
+
+@pytest.mark.parametrize(
+    "data",
+    [codecs.BOM_UTF16_LE + MINIMAL.encode("utf-16-le"), codecs.BOM_UTF16_BE + MINIMAL.encode("utf-16-be")],
+    ids=["little-endian", "big-endian"],
+)
+def test_a_utf16_manifest_is_named_as_such(tmp_path: Path, data: bytes):
+    """As Windows Notepad saves "Unicode" text: with a byte-order mark."""
+    path = tmp_path / manifest.MANIFEST_NAME
+    path.write_bytes(data)
+
+    with pytest.raises(ManifestError) as e:
+        manifest.load(path)
+
+    assert str(e.value) == f'{path} is UTF-16 text, as Windows Notepad saves "Unicode". Save it as UTF-8.'
 
 
 def test_utf8_byte_order_mark_is_accepted(tmp_path: Path):
@@ -487,6 +655,14 @@ def test_directory_raises_manifest_error(tmp_path: Path):
 def test_missing_file_raises_file_not_found(tmp_path: Path):
     with pytest.raises(FileNotFoundError):
         manifest.load(tmp_path / manifest.MANIFEST_NAME)
+
+
+def test_a_file_on_the_way_raises_file_not_found(tmp_path: Path):
+    """As a missing folder does: there is no manifest there."""
+    (tmp_path / "rtl.v").write_text("module rtl; endmodule\n")
+
+    with pytest.raises(FileNotFoundError):
+        manifest.load(tmp_path / "rtl.v" / manifest.MANIFEST_NAME)
 
 
 def test_not_enforced_lists_the_accepted_keys_aristotle_ignores(tmp_path: Path):
@@ -553,11 +729,30 @@ def test_every_kind_is_written_under_its_own_key():
         RequestedProperty("push", Kind.C_FUNCTION_NO_UB, "fifo_push", property_result_id="r-1"),
         RequestedProperty("assumed", Kind.SVA, "top.assert_ack", assumptions='rst is "active high"\nfor one cycle'),
         RequestedProperty("demo", Kind.NATURAL_LANGUAGE, "The FIFO drops a write when full.", expect_refuted=True),
+        RequestedProperty("stated", Kind.LEAN, "Fifo.fifo_no_overflow", expect_refuted=True, file="Spec/Property.lean"),
     ]
 
     parsed = _round_trip(manifest.render(properties, header=[]))
 
     assert parsed.properties == properties
+
+
+def test_a_lean_property_is_written_with_its_file_before_its_identifier():
+    text = manifest.render(
+        [RequestedProperty("p", Kind.LEAN, "Fifo.fifo_no_overflow", file="Spec/Property.lean")], header=[]
+    )
+
+    assert text == (
+        '\n[requested_properties.p]\nkind = "lean"\nfile = "Spec/Property.lean"\nidentifier = "Fifo.fifo_no_overflow"\n'
+    )
+
+
+@pytest.mark.parametrize(
+    ("file", "valid"),
+    [("Spec/Property.lean", True), ("Property.lean", True), ("../Property.lean", False), ("Spec/Property", False)],
+)
+def test_is_valid_file(file: str, valid: bool):
+    assert manifest.is_valid_file(file) is valid
 
 
 def test_header_notes_and_check_are_comments_and_a_table():

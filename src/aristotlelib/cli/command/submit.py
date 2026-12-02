@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 from aristotlelib import local_file_utils
-from aristotlelib.agent_task import follow_hint
+from aristotlelib.agent_task import TERMINAL_STATUSES, follow_hint
 from aristotlelib.api_request import (
     AristotleAPIError,
     AristotleOutcomeUnknownError,
@@ -24,6 +24,7 @@ from aristotlelib.cli.api_action import (
     download_hint,
     fetch_properties_and_tasks,
     interrupted_save_hint,
+    interrupts_land_at_waits,
     judge_properties,
     log_next_steps,
     log_unjudged,
@@ -216,7 +217,7 @@ class SubmitAction(APIAction):
         self.parser.add_argument(
             "--project-dir",
             type=project_dir_argument,
-            help="The folder of Verilog, C, or Rust code to verify.",
+            help="The folder that holds the code to verify.",
         )
 
         self.parser.add_argument(
@@ -450,17 +451,22 @@ class SubmitAction(APIAction):
             # Whether an interrupt now would leave the finished task's files unsaved.
             unsaved = False
             try:
-                questions = await task.wait_for_completion(
-                    interactive=not args.json,
-                    stop_on_questions=args.non_interactive,
-                    title=project.description,
-                    carry_on=carry_on_hint(
-                        task, args.destination, non_interactive=args.non_interactive, json=args.json
-                    ),
-                    resume=resume_commands(
-                        task, args.destination, non_interactive=args.non_interactive, json=args.json
-                    ),
-                )
+                try:
+                    questions = await task.wait_for_completion(
+                        interactive=not args.json,
+                        stop_on_questions=args.non_interactive,
+                        title=project.description,
+                        carry_on=carry_on_hint(
+                            task, args.destination, non_interactive=args.non_interactive, json=args.json
+                        ),
+                        resume=resume_commands(
+                            task, args.destination, non_interactive=args.non_interactive, json=args.json
+                        ),
+                    )
+                except (KeyboardInterrupt, asyncio.CancelledError):
+                    # A refresh saw the task end before the wait could say so.
+                    unsaved = task.status in TERMINAL_STATUSES
+                    raise
                 if not questions:
                     unsaved = not task.live
                     properties = None
@@ -474,38 +480,41 @@ class SubmitAction(APIAction):
                         await project.refresh()
                     except AristotleAPIError as e:
                         refresh_error = e
-                    if task.live:
-                        # The wait ended early; the project's files are a snapshot of a run still in progress.
-                        logging.info(
-                            "Nothing was downloaded, since the task has not finished. "
-                            + shell_hint(
-                                "Once it has, get its files with",
-                                download_command(project.project_id, args.destination),
+                    # Saved and noted with nothing between them for an interrupt to land on.
+                    with interrupts_land_at_waits():
+                        if task.live:
+                            # The wait ended early; the project's files are a snapshot of a run still in progress.
+                            logging.info(
+                                "Nothing was downloaded, since the task has not finished. "
+                                + shell_hint(
+                                    "Once it has, get its files with",
+                                    download_command(project.project_id, args.destination),
+                                )
                             )
-                        )
-                    elif refresh_error is not None:
-                        logging.error(
-                            f"The project's files were not saved, since the project could not be refreshed: {refresh_error}\n"
-                            + download_hint(project.project_id, args.destination)
-                        )
-                        save_failed = True
-                    elif project.has_files:
-                        try:
-                            result_path = await project.get_files(destination=args.destination)
-                        except (OSError, AristotleAPIError) as e:
+                        elif refresh_error is not None:
                             logging.error(
-                                f"The project's files were not saved: {e}\n"
+                                f"The project's files were not saved, since the project could not be refreshed: {refresh_error}\n"
                                 + download_hint(project.project_id, args.destination)
                             )
                             save_failed = True
-                        else:
-                            logging.info(f"Saved the project's files to {result_path}")
-                    unsaved = False
+                        elif project.has_files:
+                            try:
+                                result_path = await project.get_files(destination=args.destination)
+                            except (OSError, AristotleAPIError) as e:
+                                logging.error(
+                                    f"The project's files were not saved: {e}\n"
+                                    + download_hint(project.project_id, args.destination)
+                                )
+                                save_failed = True
+                            else:
+                                logging.info(f"Saved the project's files to {result_path}")
+                        unsaved = False
                     # Fetched before anything is printed, so the JSON is printed once however the command is cut short.
                     if args.json:
                         judged = await judge_properties(project.project_id, task)
                     elif not task.live:
-                        log_next_steps(task, bool(properties))
+                        # A block's files are read from the current folder; a prompt alone came from none.
+                        log_next_steps(task, properties, None if prompt_only else args.project_dir or Path())
             except (KeyboardInterrupt, asyncio.CancelledError):
                 if unsaved:
                     logging.warning(interrupted_save_hint(project.project_id, args.destination))

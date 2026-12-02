@@ -4,6 +4,7 @@ import dataclasses
 import functools
 import os
 import re
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from pathlib import Path
@@ -60,7 +61,10 @@ def never_read(path: str) -> str | None:
 
 
 def _refuse_unread(value: str, origin: Origin, named: str) -> None:
-    """Stops on ``value``, the ``named`` file or folder as written, if never_read() refuses it."""
+    """Stops on ``value``, the ``named`` file or folder as written, if never_read() refuses it or it holds a NUL
+    character, which no path can."""
+    if "\0" in value:
+        raise FilelistError(f"{origin}: the {named} named holds a NUL character, which no path can")
     if why := never_read(value):
         raise FilelistError(f"{origin}: the {named} named is {why}")
 
@@ -532,8 +536,13 @@ class Reader:
 
     def _include_dir(self, name: str, value: str, origin: Origin, base: _Base) -> None:
         _refuse_unread(value, origin, "folder")
-        found = self._glob(value, base, folders=True, literal=origin.file is None)
+        literal = origin.file is None
+        denied: list[OSError] = []
+        found = self._glob(value, base, folders=True, literal=literal, denied=denied)
         if not found:
+            _refuse_unsearched(denied, origin)
+            if literal or not _has_wildcards(value):
+                _refuse_denied(*_resolve(base, value), origin)
             self._ignore(name, origin, "no such folder" if name.endswith(value) else f"{value}: no such folder")
         for path, real in found:
             self._add(Kind.INCLUDE_DIR, path, real, origin)
@@ -645,19 +654,16 @@ class Reader:
             FilelistError: it names none, or one it lacks the permission to look up, which is named as unreadable.
         """
         literal = origin is None or origin.file is None
-        found = self._glob(value, base, folders=folders, literal=literal)
+        denied: list[OSError] = []
+        found = self._glob(value, base, folders=folders, literal=literal, denied=denied)
         if found:
             return found
+        _refuse_unsearched(denied, origin)
         what = "folder" if folders else "file"
         if _has_wildcards(value) and not literal:
             raise FilelistError(f"{_at(origin)}{value} matches no {what}")
         path, real = _resolve(base, value)
-        try:
-            os.stat(real)
-        except PermissionError as e:
-            raise _cant_read(path, origin, e) from e
-        except OSError:
-            pass
+        _refuse_denied(path, real, origin)
         if os.path.lexists(real):
             if not folders and value.endswith(("/", os.sep)) and os.path.isfile(real):
                 raise FilelistError(f"{_at(origin)}{value}: {shown(Path(path))} is a file; drop the trailing slash")
@@ -670,9 +676,11 @@ class Reader:
             )
         raise FilelistError(f"{_at(origin)}{shown(Path(path))}: no such {what}")
 
-    def _glob(self, value: str, base: _Base, *, folders: bool, literal: bool) -> list[tuple[str, str]]:
+    def _glob(
+        self, value: str, base: _Base, *, folders: bool, literal: bool, denied: list[OSError]
+    ) -> list[tuple[str, str]]:
         """What ``value`` names, as written if ``literal``, else as slang's svGlob expands it: each match as named and
-        resolved, sorted."""
+        resolved, sorted. A pattern adds each folder it lacks the permission to list or search to ``denied``."""
         pattern = os.path.normpath(value) + (os.sep if value.endswith(("/", os.sep)) and not folders else "")
         if literal or (not _has_wildcards(pattern) and not pattern.endswith(os.sep)):
             path, real = _resolve(base, pattern)
@@ -683,7 +691,7 @@ class Reader:
         if os.path.isabs(pattern):
             drive, rest = os.path.splitdrive(pattern)
             root, relative = _Base.of(Path(drive + os.sep)), rest.lstrip(os.sep)
-        matches = sorted(_glob_relative(root.real, relative.split(os.sep), folders))
+        matches = sorted(_glob_relative(root.real, relative.split(os.sep), folders, denied))
         return [_resolve(root, m) for m in matches]
 
     def _tokenize(self, text: str, file: Path, out: _Tokens, *, expand: bool, at: Origin | None) -> None:
@@ -790,11 +798,37 @@ def _has_wildcards(pattern: str) -> bool:
     return "*" in pattern or "?" in pattern or "..." in pattern
 
 
+def _refuse_denied(path: str, real: str, origin: Origin | None) -> None:
+    """Stops on ``path``, resolved to ``real``, if it lacks the permission to look it up."""
+    try:
+        os.stat(real)
+    except PermissionError as e:
+        raise _cant_read(path, origin, e) from e
+    except OSError:
+        pass
+
+
+def _refuse_unsearched(denied: list[OSError], origin: Origin | None) -> None:
+    """Stops on the first by name of ``denied``, the paths a pattern lacked the permission to look into, if any."""
+    if denied:
+        first = min(denied, key=lambda e: str(e.filename))
+        raise _cant_read(str(first.filename), origin, first) from first
+
+
 def _resolve(base: _Base, value: str) -> tuple[str, str]:
     """``value`` joined to ``base``: as named, normalized, and as reached, where a ``..`` after a link leads."""
-    real = os.path.realpath(os.path.join(base.real, os.path.normpath(value)))
+    real = _realpath(os.path.join(base.real, os.path.normpath(value)))
     path = os.path.normpath(os.path.join(base.named, value))
-    return (path if os.path.realpath(path) == real else real), real
+    return (path if _realpath(path) == real else real), real
+
+
+def _realpath(path: str) -> str:
+    """os.path.realpath(), but ``path`` made absolute when a link on the way can't be read, which 3.10 to 3.12 raise
+    for, as for a ``/proc/<pid>/cwd`` of another user's process."""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return os.path.abspath(path)
 
 
 def _matches(name: str, pattern: str) -> bool:
@@ -808,53 +842,75 @@ def _steps(pattern: str) -> tuple[wildcard.Run | re.Pattern[str], ...]:
     return wildcard.steps([wildcard.Run.ANY if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pattern])
 
 
-def _listdir(folder: str) -> list[str]:
+def _listdir(folder: str, denied: list[OSError]) -> list[str]:
+    """The names in ``folder``; none if it can't be listed, and the folder goes in ``denied`` when permission is why."""
     try:
         return os.listdir(folder)
+    except PermissionError as e:
+        denied.append(e)
+        return []
     except OSError:
         return []
 
 
-def _glob_relative(folder: str, segments: list[str], folders: bool) -> list[str]:
-    """Paths under ``folder``, relative to it, matching ``segments``; an empty last segment means every file there."""
+def _is_kind(path: str, folders: bool, denied: list[OSError]) -> bool:
+    """Whether ``path`` is a folder if ``folders``, else a file, links followed; when the lookup is refused, the link
+    it can't follow goes in ``denied``, or else the folder it leads into."""
+    try:
+        mode = os.stat(path).st_mode
+    except PermissionError as e:
+        real = _realpath(path)
+        denied.append(PermissionError(e.errno, e.strerror, real if os.path.islink(real) else os.path.dirname(real)))
+        return False
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISDIR(mode) if folders else stat.S_ISREG(mode)
+
+
+def _glob_relative(folder: str, segments: list[str], folders: bool, denied: list[OSError]) -> list[str]:
+    """Paths under ``folder``, relative to it, matching ``segments``; an empty last segment means every file there.
+    Each folder it lacks the permission to list or search goes in ``denied``."""
     head, rest = segments[0], segments[1:]
     if head.startswith("..."):
         found: list[str] = []
-        for sub in ["", *_subfolders(folder)]:
+        for sub in ["", *_subfolders(folder, denied)]:
             tail = [head[3:].lstrip(os.sep), *rest] if head[3:] else rest or [""]
-            for match in _glob_relative(os.path.join(folder, sub), tail, folders):
+            for match in _glob_relative(os.path.join(folder, sub), tail, folders, denied):
                 found.append(os.path.join(sub, match) if sub else match)
         return found
     if not rest:
         if head == "":
             if folders:
-                return [""] if os.path.isdir(folder) else []
-            return [name for name in _listdir(folder) if os.path.isfile(os.path.join(folder, name))]
+                return [""] if _is_kind(folder, True, denied) else []
+            return [name for name in _listdir(folder, denied) if _is_kind(os.path.join(folder, name), False, denied)]
         if not _has_wildcards(head):
-            target = os.path.join(folder, head)
-            return [head] if (os.path.isdir(target) if folders else os.path.isfile(target)) else []
-        is_kind = os.path.isdir if folders else os.path.isfile
-        return [name for name in _listdir(folder) if _matches(name, head) and is_kind(os.path.join(folder, name))]
+            return [head] if _is_kind(os.path.join(folder, head), folders, denied) else []
+        return [
+            name
+            for name in _listdir(folder, denied)
+            if _matches(name, head) and _is_kind(os.path.join(folder, name), folders, denied)
+        ]
     if not _has_wildcards(head):
-        return [os.path.join(head, m) for m in _glob_relative(os.path.join(folder, head), rest, folders)]
+        return [os.path.join(head, m) for m in _glob_relative(os.path.join(folder, head), rest, folders, denied)]
     found = []
-    for name in _listdir(folder):
-        if _matches(name, head) and os.path.isdir(os.path.join(folder, name)):
-            found += [os.path.join(name, m) for m in _glob_relative(os.path.join(folder, name), rest, folders)]
+    for name in _listdir(folder, denied):
+        if _matches(name, head) and _is_kind(os.path.join(folder, name), True, denied):
+            found += [os.path.join(name, m) for m in _glob_relative(os.path.join(folder, name), rest, folders, denied)]
     return found
 
 
-def _subfolders(folder: str) -> list[str]:
-    """Every folder below ``folder``, relative to it, each real folder once."""
+def _subfolders(folder: str, denied: list[OSError]) -> list[str]:
+    """Every folder below ``folder``, relative to it, each real folder once; each folder it lacks the permission to
+    list or search goes in ``denied``."""
     found: list[str] = []
-    visited = {os.path.realpath(folder)}
+    visited = {_realpath(folder)}
     stack = [""]
     while stack:
         current = stack.pop()
-        for name in sorted(_listdir(os.path.join(folder, current))):
+        for name in sorted(_listdir(os.path.join(folder, current), denied)):
             relative = os.path.join(current, name)
-            real = os.path.realpath(os.path.join(folder, relative))
-            if os.path.isdir(real) and real not in visited:
+            real = _realpath(os.path.join(folder, relative))
+            if _is_kind(real, True, denied) and real not in visited:
                 visited.add(real)
                 found.append(relative)
                 stack.append(relative)

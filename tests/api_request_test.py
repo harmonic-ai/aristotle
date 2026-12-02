@@ -4014,3 +4014,70 @@ async def test_a_post_has_the_timeouts_it_is_given_or_else_the_clients(api_serve
         {"connect": 5, "read": 60, "write": 5, "pool": 5},
         {"connect": 10, "read": 30, "write": 30, "pool": 30},
     ]
+
+
+BUDGET_USED_UP = (
+    "This request lists 3 read-only .lean files, and this account's hourly budget of 100 read-only .lean files to "
+    "check has 1 left, so Aristotle doesn't check them. The hour ends in 37 minutes."
+)
+
+
+async def test_the_hourly_budget_of_read_only_files_is_not_waited_out_and_keeps_its_code_and_message(api_server):
+    refusal = httpx.Response(
+        429,
+        json={"detail": {"code": api_request.READ_ONLY_FILE_BUDGET, "message": BUDGET_USED_UP}},
+        headers={"Retry-After": "2220", "X-Aristotle-Error-Code": "RATE_LIMITED"},
+    )
+    requests = api_server(refusal)
+
+    async with AristotleRequestClient() as client:
+        with pytest.raises(AristotleAPIError) as info:
+            await client.post("/project")
+
+    assert len(requests) == 1
+    assert str(info.value) == BUDGET_USED_UP
+    assert (info.value.status_code, info.value.error_code) == (429, api_request.READ_ONLY_FILE_BUDGET)
+    assert isinstance(info.value, api_request.ReadOnlyFileBudgetError) and info.value.retry_after == 2220
+    assert client.rate_limit_refusals == 0
+
+
+async def test_a_request_listing_more_files_than_the_hourly_budget_is_refused_with_no_wait(api_server):
+    message = (
+        "This request lists 101 read-only .lean files, more than the 100 an account can have checked in an hour, so "
+        "Aristotle doesn't check them. List fewer."
+    )
+    refusal = httpx.Response(429, json={"detail": {"code": api_request.READ_ONLY_FILE_BUDGET, "message": message}})
+    requests = api_server(refusal)
+
+    async with AristotleRequestClient() as client:
+        with pytest.raises(api_request.ReadOnlyFileBudgetError) as info:
+            await client.post("/project")
+
+    assert len(requests) == 1
+    assert (str(info.value), info.value.retry_after) == (message, None)
+
+
+async def test_the_hourly_budget_of_read_only_files_without_a_message_is_not_waited_out_either(api_server):
+    refusal = httpx.Response(
+        429, json={"detail": {"code": api_request.READ_ONLY_FILE_BUDGET}}, headers={"Retry-After": "2220"}
+    )
+    requests = api_server(refusal)
+
+    async with AristotleRequestClient() as client:
+        with pytest.raises(AristotleAPIError) as info:
+            await client.post("/project")
+
+    assert len(requests) == 1
+    assert str(info.value) == api_request.READ_ONLY_FILE_BUDGET_FALLBACK
+    assert (info.value.status_code, info.value.error_code) == (429, api_request.READ_ONLY_FILE_BUDGET)
+
+
+async def test_a_request_over_the_whole_budget_without_a_message_says_so(api_server):
+    requests = api_server(httpx.Response(429, json={"detail": {"code": api_request.READ_ONLY_FILE_BUDGET}}))
+
+    async with AristotleRequestClient() as client:
+        with pytest.raises(api_request.ReadOnlyFileBudgetError) as info:
+            await client.post("/project")
+
+    assert len(requests) == 1
+    assert str(info.value) == api_request.READ_ONLY_FILE_BUDGET_EXCEEDED_FALLBACK
