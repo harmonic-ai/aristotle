@@ -3,6 +3,7 @@ import logging
 
 from aristotlelib.agent_task import AgentTask
 from aristotlelib.api_request import AristotleNotFoundError
+from aristotlelib.cli import conversation
 from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, print_json, project_from_reference
 from aristotlelib.exit_codes import EXIT_NOT_FOUND
 from aristotlelib.project import Project, validate_project_id
@@ -71,7 +72,9 @@ class CancelAction(APIAction):
                     except AristotleNotFoundError as e:
                         raise AristotleNotFoundError("project or task", args.project_or_task_id, e.status_code) from e
 
-        if project is not None:
+        if project is not None and project.conversation:
+            task, _ = await conversation.read(project.project_id)
+        elif project is not None:
             tasks, _ = await project.get_tasks(limit=1)
             task = tasks[0] if tasks else None
 

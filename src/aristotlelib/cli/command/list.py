@@ -3,6 +3,7 @@ import logging
 
 from aristotlelib.agent_task import task_status_label
 from aristotlelib.api_request import AristotleAPIError
+from aristotlelib.cli import conversation
 from aristotlelib.cli.api_action import APIAction, print_json, raise_for_pagination_key
 from aristotlelib.cli.table import print_table, shown_ids
 from aristotlelib.date_utils import format_relative_time
@@ -73,11 +74,8 @@ class ListAction(APIAction):
                 return
 
         try:
-            projects, pagination_key = await Project.list_projects(
-                pagination_key=args.pagination_key,
-                limit=args.limit,
-                status=status_filter,
-                archived=args.archived,
+            projects, pagination_key = await conversation.list_projects(
+                args.pagination_key, args.limit, status_filter, args.archived
             )
         except AristotleAPIError as e:
             raise_for_pagination_key(self.parser, e, args.pagination_key)
@@ -88,8 +86,8 @@ class ListAction(APIAction):
             logging.info("No archived projects found." if args.archived else "No projects found.")
             return
         else:
-            # Commands other than unarchive take an archived project only by its full id.
-            self._print_table(projects, args.full_ids or args.archived)
+            # Commands other than unarchive take an archived project only by its full id, and a conversation too.
+            self._print_table(projects, args.full_ids or args.archived or any(p.conversation for p in projects))
 
         if pagination_key:
             logging.info(f"\nPagination key for next page: {pagination_key}")

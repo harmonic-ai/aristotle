@@ -38,7 +38,7 @@ aristotle properties <project-id>
 
 ## Install
 
-The CLI needs Python 3.10 or later. Install it with [uv](https://docs.astral.sh/uv/):
+The CLI needs Python 3.11 or later. Install it with [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv tool install "aristotlelib>=3"
@@ -135,7 +135,6 @@ reference.
 | `REFUTED` | Aristotle refuted it. The `EVIDENCE` column says whether by a counterexample, a proof of the negation, or both. |
 | `IN PROGRESS` | No verdict yet. |
 | `UNRESOLVED` | The run stopped without a verdict on it, or its proof no longer checks. The reason follows. |
-| `(unchecked)` after a status | A proof or refutation that Aristotle never checked, because the run ended first. It isn't a verdict yet. |
 
 To summarize or look up results, use `show`, `properties`, `property`, or `download`. None of them starts a run.
 Don't send a `continue` only to ask about results: on an idle project, it starts a new run, which spends credits.
@@ -384,7 +383,7 @@ the full documentation, go to [aristotle.harmonic.fun](https://aristotle.harmoni
 - **Run:** one piece of work on a project. `submit` starts one, and so does a `continue` to an idle project. The CLI
   calls a run a *task*.
 - **Property:** a claim Aristotle proves or refutes. In JSON, a property is a *declaration*.
-- **Verdict:** proved or refuted. A property without one is in progress, unresolved, or unchecked.
+- **Verdict:** proved or refuted. A property without one is in progress or unresolved.
 - **Manifest:** `aristotle.toml`, which lists the properties `aristotle ci` checks.
 
 ## License

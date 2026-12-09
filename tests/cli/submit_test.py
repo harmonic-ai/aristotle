@@ -28,6 +28,7 @@ from aristotlelib.cli.command.submit import PROMPT_ONLY_REMINDER, PROMPT_ONLY_WA
 from aristotlelib.cli.controller import main
 from aristotlelib.declaration import (
     Declaration,
+    DeclarationCoverage,
     DeclarationEvidence,
     DeclarationSource,
     DeclarationStatus,
@@ -467,7 +468,7 @@ async def test_submit_action_with_wait():
 
     args = action.parser.parse_args(["Test prompt", "--wait"])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "test-789"
     mock_project.has_files = True
 
@@ -502,7 +503,7 @@ async def test_submit_wait_exits_on_how_the_task_ended(status: TaskStatus, code:
     action = SubmitAction(parser.add_subparsers())
     action.add_action_arguments()
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "test-789"
     mock_project.has_files = True
     mock_task = _real_task(status)
@@ -647,7 +648,7 @@ async def test_submit_action_with_wait_and_destination():
     destination = "/tmp/output.tar.gz"
     args = action.parser.parse_args(["Test prompt", "--wait", "--destination", destination])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "test-dest"
     mock_project.has_files = True
 
@@ -676,7 +677,7 @@ async def test_submit_action_without_wait():
 
     args = action.parser.parse_args(["Test prompt"])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "test-nowait"
     mock_project.get_tasks = AsyncMock()
 
@@ -1138,7 +1139,7 @@ async def test_submit_still_waits_when_naming_fails():
 
     args = action.parser.parse_args(["Test prompt", "--name", "solana proj", "--wait"])
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = PROJECT_ID
     mock_project.has_files = False
     # A server that doesn't take a name on create names the project after the prompt.
@@ -1227,16 +1228,8 @@ async def test_submit_json_prints_the_project_and_its_task(properties, capsys):
     assert result["properties"] == []
 
 
-@pytest.mark.parametrize(
-    ("status", "code", "counts"),
-    [
-        (TaskStatus.COMPLETE, 0, {"proved": 1, "refuted": 1, "unchecked": 0}),
-        (TaskStatus.OUT_OF_BUDGET, 1, {"proved": 0, "refuted": 0, "unchecked": 2}),
-    ],
-)
-async def test_submit_wait_json_waits_quietly_and_prints_the_finished_run(
-    status, code, counts, properties, tmp_path, capsys
-):
+@pytest.mark.parametrize(("status", "code"), [(TaskStatus.COMPLETE, 0), (TaskStatus.OUT_OF_BUDGET, 1)])
+async def test_submit_wait_json_waits_quietly_and_prints_the_finished_run(status, code, properties, tmp_path, capsys):
     parser = argparse.ArgumentParser()
     action = SubmitAction(parser.add_subparsers())
     action.add_action_arguments()
@@ -1262,7 +1255,8 @@ async def test_submit_wait_json_waits_quietly_and_prints_the_finished_run(
         fails = _property(
             "Spec.Fails", DeclarationStatus.REFUTED, evidence=DeclarationEvidence.NEGATION_PROVED
         ).model_copy(update={"artifact_paths": ["sim/cex.vcd"]})
-        return [_property("Spec.Holds", DeclarationStatus.PROVED), fails]
+        measured = DeclarationCoverage(percentage=100, possibly_lower=False)
+        return [_property("Spec.Holds", DeclarationStatus.PROVED).model_copy(update={"coverage": measured}), fails]
 
     properties.side_effect = listed
     with (
@@ -1288,12 +1282,7 @@ async def test_submit_wait_json_waits_quietly_and_prints_the_finished_run(
     result = json.loads(capsys.readouterr().out)
     assert result["task"]["status"] == status.value
     assert result["result_path"] == str(archive)
-    assert result["property_counts"] == {
-        "in_progress": 0,
-        "unresolved": 0,
-        **counts,
-    }
-    checked = counts["unchecked"] == 0
+    assert result["property_counts"] == {"proved": 1, "in_progress": 0, "unresolved": 0, "refuted": 1}
     assert result["properties"] == [
         {
             "declaration_id": "id-Spec.Holds",
@@ -1302,13 +1291,13 @@ async def test_submit_wait_json_waits_quietly_and_prints_the_finished_run(
             "failure_reason": None,
             "evidence": None,
             "evidence_message": None,
-            "unchecked": not checked,
             "status_name": "PROVED",
             "failure_reason_name": None,
             "source": 2,
             "source_name": "USER",
             "artifact_paths": [],
-            "outcome": "proved" if checked else "unchecked",
+            "coverage": {"percentage": 100.0, "possibly_lower": False, "uncovered": None},
+            "outcome": "proved",
         },
         {
             "declaration_id": "id-Spec.Fails",
@@ -1317,13 +1306,13 @@ async def test_submit_wait_json_waits_quietly_and_prints_the_finished_run(
             "failure_reason": None,
             "evidence": 2,
             "evidence_message": None,
-            "unchecked": not checked,
             "status_name": "REFUTED",
             "failure_reason_name": None,
             "source": 2,
             "source_name": "USER",
             "artifact_paths": ["sim/cex.vcd"],
-            "outcome": "refuted" if checked else "unchecked",
+            "coverage": None,
+            "outcome": "refuted",
         },
     ]
 
@@ -2514,53 +2503,6 @@ def test_an_interrupt_just_after_submit_wait_saves_the_files_says_they_were_save
     assert [m for m in caplog.messages if m.startswith(NOT_SAVED)] == []
     if "--json" in flags:
         assert json.loads(capsys.readouterr().out)["result_path"] == str(Path(SPACED))
-
-
-async def test_submit_wait_json_nulls_the_counts_and_exits_3_when_the_tasks_cannot_be_listed(
-    properties, capsys, caplog
-):
-    caplog.set_level(logging.INFO)
-    parser = argparse.ArgumentParser()
-    action = SubmitAction(parser.add_subparsers())
-    action.add_action_arguments()
-    project = _project("Test prompt")
-    task = _real_task(TaskStatus.QUEUED)
-    earlier = _property("Spec.Holds", DeclarationStatus.PROVED).model_copy(
-        update={"last_updated": datetime(2026, 9, 1, 11, 0)}
-    )
-    properties.return_value = [earlier]
-
-    async def finish(
-        num_events: int = 3,
-        interactive: bool = True,
-        stop_on_questions: bool = False,
-        title=None,
-        carry_on=None,
-        resume=None,
-    ) -> None:
-        task.status = TaskStatus.COMPLETE
-
-    async def tasks(limit: int, **kwargs):
-        if limit == 1:
-            return [task], None
-        raise AristotleAPIError("Service unavailable", status_code=503)
-
-    with (
-        patch("aristotlelib.cli.command.submit.Project.create", return_value=project),
-        patch.object(Project, "get_tasks", AsyncMock(side_effect=tasks)),
-        patch.object(Project, "from_id", AsyncMock(return_value=project)),
-        patch.object(Project, "refresh", AsyncMock()),
-        patch.object(AgentTask, "wait_for_completion", AsyncMock(side_effect=finish)),
-    ):
-        code = await action.run_action(action.parser.parse_args(["Test prompt", "--wait", "--json"]))
-
-    assert code == 3
-    result = json.loads(capsys.readouterr().out)
-    assert result["task"]["status"] == "COMPLETE"
-    # Every count and the properties are null; the rest of the result stands.
-    assert (result["property_counts"], result["requested_counts"], result["properties"]) == (None, None, None)
-    assert result["project"]["project_id"] == PROJECT_ID
-    assert f"aristotle show {PROJECT_ID} --json" in caplog.text
 
 
 def _submit_and_capture(project_dir: Path, monkeypatch) -> tuple[int | None, dict[str, bytes], Mock]:

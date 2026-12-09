@@ -23,6 +23,7 @@ from aristotlelib.cli.command.continue_ import ContinueAction
 from aristotlelib.cli.controller import main
 from aristotlelib.declaration import (
     Declaration,
+    DeclarationCoverage,
     DeclarationEvidence,
     DeclarationFailureReason,
     DeclarationSource,
@@ -74,7 +75,7 @@ async def test_continue_action_basic():
 
     args = action.parser.parse_args(["project-123", "Continue with the proof"])
 
-    mock_project = Mock(spec=Project, description=None, status=ProjectStatus.IDLE)
+    mock_project = Mock(spec=Project, conversation=False, description=None, status=ProjectStatus.IDLE)
     mock_project.project_id = "project-123"
 
     mock_task = AgentTask(
@@ -117,7 +118,7 @@ async def test_continue_action_with_different_prompt():
 
     args = action.parser.parse_args(["proj-abc", "Try a different approach using induction"])
 
-    mock_project = Mock(spec=Project, description=None, status=ProjectStatus.IDLE)
+    mock_project = Mock(spec=Project, conversation=False, description=None, status=ProjectStatus.IDLE)
     mock_project.project_id = "proj-abc"
     mock_project.ask = AsyncMock()
 
@@ -141,7 +142,7 @@ async def test_continue_asks_with_the_prompt_from_stdin(monkeypatch):
     action.add_action_arguments()
     stdin = Mock(isatty=Mock(return_value=False), buffer=io.BytesIO(b"Try induction on the length.\n"))
     monkeypatch.setattr(sys, "stdin", stdin)
-    project = Mock(spec=Project, status=ProjectStatus.IDLE)
+    project = Mock(spec=Project, conversation=False, status=ProjectStatus.IDLE)
     project.project_id = "proj-abc"
     project.ask = AsyncMock()
 
@@ -263,7 +264,7 @@ async def test_continue_wait_exits_on_how_the_task_ended(status: TaskStatus, cod
         mock_task.status = status
 
     mock_task.wait_for_completion = AsyncMock(side_effect=run_to)
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.ask = AsyncMock(return_value=mock_task)
 
     with patch("aristotlelib.cli.command.continue_.Project.from_id", return_value=mock_project):
@@ -279,7 +280,7 @@ async def test_continue_without_wait_exits_0_whatever_the_task_status():
 
     mock_task = Mock(spec=AgentTask, agent_task_id="task-456", project_id="project-123")
     mock_task.status = TaskStatus.QUEUED
-    mock_project = Mock(spec=Project, description=None, status=ProjectStatus.IDLE)
+    mock_project = Mock(spec=Project, conversation=False, description=None, status=ProjectStatus.IDLE)
     mock_project.ask = AsyncMock(return_value=mock_task)
 
     with patch("aristotlelib.cli.command.continue_.Project.from_id", return_value=mock_project):
@@ -399,7 +400,7 @@ async def test_a_files_name_that_can_go_up_is_not_refused_whatever_the_locale(
     (tmp_path / name).write_text("theorem t : True := trivial\n")
     as_decoded = tmp_path / as_decoded
     monkeypatch.setattr("aristotlelib.local_file_utils.sys.getfilesystemencoding", lambda: encoding)
-    project = Mock(status=ProjectStatus.IDLE, project_id="project-123")
+    project = Mock(status=ProjectStatus.IDLE, project_id="project-123", conversation=False)
     project.ask = AsyncMock(return_value=Mock(spec=AgentTask, agent_task_id="task-456", project_id="project-123"))
 
     with patch("aristotlelib.cli.command.continue_.Project.from_id", return_value=project):
@@ -665,8 +666,11 @@ def _queued_task() -> AgentTask:
 
 
 async def test_continue_json_prints_the_task_and_the_projects_properties(properties, capsys):
+    measured = DeclarationCoverage(percentage=62.5, possibly_lower=False)
     properties.return_value = [
-        _property("Spec.Holds", DeclarationStatus.PROVED).model_copy(update={"artifact_paths": ["sim/holds.vcd"]}),
+        _property("Spec.Holds", DeclarationStatus.PROVED).model_copy(
+            update={"artifact_paths": ["sim/holds.vcd"], "coverage": measured}
+        ),
         _property("Spec.Unfinished", DeclarationStatus.FAILED, DeclarationFailureReason.OUT_OF_BUDGET),
     ]
     parser = argparse.ArgumentParser()
@@ -704,12 +708,12 @@ async def test_continue_json_prints_the_task_and_the_projects_properties(propert
             "failure_reason": None,
             "evidence": None,
             "evidence_message": None,
-            "unchecked": False,
             "status_name": "PROVED",
             "failure_reason_name": None,
             "source": 2,
             "source_name": "USER",
             "artifact_paths": ["sim/holds.vcd"],
+            "coverage": {"percentage": 62.5, "possibly_lower": False, "uncovered": None},
             "outcome": "proved",
         },
         {
@@ -719,12 +723,12 @@ async def test_continue_json_prints_the_task_and_the_projects_properties(propert
             "failure_reason": 1,
             "evidence": None,
             "evidence_message": None,
-            "unchecked": False,
             "status_name": "FAILED",
             "failure_reason_name": "OUT_OF_BUDGET",
             "source": 2,
             "source_name": "USER",
             "artifact_paths": [],
+            "coverage": None,
             "outcome": "unresolved",
         },
     ]
@@ -802,7 +806,7 @@ async def test_non_interactive_continue_stops_for_questions_and_exits_10(propert
         created_at=datetime(2026, 9, 1, 12, 1),
         updated_at=datetime(2026, 9, 1, 12, 1),
     )
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.ask = AsyncMock(return_value=task)
 
     with (
@@ -923,14 +927,14 @@ async def test_at_a_terminal_a_complete_continue_wait_ends_with_the_ci_setup_hin
     ]
 
 
-async def test_continue_wait_counts_the_proofs_a_task_out_of_budget_left_unchecked(properties, caplog):
+async def test_continue_wait_counts_the_proofs_of_a_task_out_of_budget_as_reported(properties, caplog):
     caplog.set_level(logging.INFO)
     properties.return_value = [_property("Spec.Holds", DeclarationStatus.PROVED)]
 
     code, _ = await _continue_and_wait([], TaskStatus.OUT_OF_BUDGET)
 
     assert code == 1
-    assert "Properties: 0 proved · 0 refuted · 0 in progress · 1 unchecked" in caplog.messages
+    assert "Properties: 1 proved · 0 refuted · 0 in progress" in caplog.messages
 
 
 @pytest.mark.parametrize(
@@ -1159,7 +1163,7 @@ async def test_no_questions_holds_for_a_waited_continue_too():
     action = ContinueAction(parser.add_subparsers())
     action.add_action_arguments()
     task = _queued_task()
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.status = ProjectStatus.IDLE
     mock_project.ask = AsyncMock(return_value=task)
 
@@ -1176,7 +1180,7 @@ async def test_no_questions_on_a_running_project_warns_that_the_running_task_kee
     parser = argparse.ArgumentParser()
     action = ContinueAction(parser.add_subparsers())
     action.add_action_arguments()
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.status = ProjectStatus.RUNNING
     mock_project.ask = AsyncMock(return_value=_queued_task())
 
@@ -1319,63 +1323,6 @@ async def test_a_project_that_cant_be_refreshed_after_the_prompt_still_has_its_r
     result = json.loads(capsys.readouterr().out)
     # Not idle with the run before's status beside the task the prompt started.
     assert (result["project"]["status_name"], result["project"]["latest_run_status"]) == ("RUNNING", "QUEUED")
-
-
-@pytest.mark.parametrize("status_code", [503, 429], ids=["server error", "rate limited"])
-async def test_continue_wait_json_nulls_the_counts_and_exits_3_when_the_tasks_cannot_be_listed(
-    status_code, properties, capsys, caplog
-):
-    # Exit 3 even for a 429: the task has finished, and exit 6 says to retry, which would send the prompt again.
-    caplog.set_level(logging.INFO)
-    parser = argparse.ArgumentParser()
-    action = ContinueAction(parser.add_subparsers())
-    action.add_action_arguments()
-    properties.return_value = [
-        _property("Spec.Holds", DeclarationStatus.PROVED).model_copy(
-            update={"last_updated": datetime(2026, 9, 1, 11, 0)}
-        )
-    ]
-    project = mockable_project(has_files=False)
-    project.get_tasks = AsyncMock(side_effect=AristotleAPIError("Service unavailable", status_code=status_code))
-    found, waited = _waited_on(project, _queued_task(), TaskStatus.COMPLETE)
-
-    with found, waited:
-        code = await action.run_action(action.parser.parse_args(["project-123", "Go on", "--wait", "--json"]))
-
-    assert code == 3
-    result = json.loads(capsys.readouterr().out)
-    assert result["task"]["status"] == "COMPLETE"
-    # Every count and the properties are null; the rest of the result stands.
-    assert (result["property_counts"], result["requested_counts"], result["properties"]) == (None, None, None)
-    assert result["project"]["project_id"] == "project-123"
-    assert "aristotle show project-123 --json" in caplog.text
-
-
-async def test_continue_json_without_wait_nulls_properties_it_cannot_judge_and_still_exits_0(
-    properties, capsys, caplog
-):
-    caplog.set_level(logging.INFO)
-    parser = argparse.ArgumentParser()
-    action = ContinueAction(parser.add_subparsers())
-    action.add_action_arguments()
-    properties.return_value = [
-        _property("Spec.Holds", DeclarationStatus.PROVED).model_copy(
-            update={"last_updated": datetime(2026, 9, 1, 11, 0)}
-        )
-    ]
-    project = mockable_project()
-    project.ask = AsyncMock(return_value=_queued_task())
-    project.get_tasks = AsyncMock(side_effect=AristotleAPIError("Service unavailable", status_code=503))
-
-    with patch("aristotlelib.cli.command.continue_.Project.from_id", return_value=project):
-        code = await action.run_action(action.parser.parse_args(["project-123", "Go on", "--json"]))
-
-    assert code is None
-    result = json.loads(capsys.readouterr().out)
-    assert (result["property_counts"], result["requested_counts"], result["properties"]) == (None, None, None)
-    assert any(
-        r.levelno == logging.WARNING and "aristotle show project-123 --json" in r.getMessage() for r in caplog.records
-    )
 
 
 @pytest.mark.parametrize("argv", [["--files", "lemma.lean", "Prove it"], ["--wait", "--files", "Prove it"]])

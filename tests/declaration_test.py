@@ -83,6 +83,72 @@ def test_artifact_paths_are_read_and_an_absent_or_null_list_is_empty(given: dict
     assert declaration.model_dump(mode="json")["artifact_paths"] == read
 
 
+UNCOVERED = "The `rd_ptr` wrap in [fifo.v](rtl/fifo.v#L40-L44) &amp; its reset."
+
+
+@pytest.mark.parametrize(
+    ("given", "read"),
+    [
+        ({}, None),
+        ({"coverage": None}, None),
+        (
+            {"coverage": {"percentage": 85.4, "possibly_lower": True, "uncovered": UNCOVERED}},
+            {"percentage": 85.4, "possibly_lower": True, "uncovered": UNCOVERED},
+        ),
+        (
+            {"coverage": {"percentage": 100, "possibly_lower": False}},
+            {"percentage": 100.0, "possibly_lower": False, "uncovered": None},
+        ),
+    ],
+    ids=["absent", "null", "described", "not described"],
+)
+async def test_coverage_is_read_as_the_api_gives_it_and_null_from_a_server_without_it(given: dict, read: dict | None):
+    client = _mock_client({"declarations": [{**SAMPLE_DECLARATION, **given}], "pagination_key": None})
+
+    with patched_client(client):
+        [declaration], _ = await Declaration.list_for_project(PROJECT_ID)
+
+    # The Markdown stays as it came, its escapes too: unlike the description, it isn't HTML-decoded.
+    assert declaration.model_dump(mode="json")["coverage"] == read
+
+
+@pytest.mark.parametrize(
+    "coverage",
+    [
+        {"percentage": None, "possibly_lower": False},
+        {"possibly_lower": True},
+        {"percentage": "high", "possibly_lower": False},
+        {"percentage": 85.4},
+        "85.4%",
+        [85.4, True],
+    ],
+    ids=["null figure", "no figure", "a figure that isn't a number", "no possibly_lower", "a string", "a list"],
+)
+async def test_a_coverage_this_version_cant_read_is_none_and_the_listing_still_reads(coverage: object):
+    unreadable = {**SAMPLE_DECLARATION, "declaration_id": "unreadable", "coverage": coverage}
+    client = _mock_client({"declarations": [unreadable, SAMPLE_DECLARATION], "pagination_key": None})
+
+    with patched_client(client):
+        declarations, _ = await Declaration.list_for_project(PROJECT_ID)
+
+    assert [(d.declaration_id, d.status, d.coverage) for d in declarations] == [
+        ("unreadable", DeclarationStatus.PROVED, None),
+        ("pcpi-div-ready-single-cycle", DeclarationStatus.PROVED, None),
+    ]
+
+
+def test_a_coverage_with_fields_this_version_doesnt_know_reads_without_them():
+    coverage = {"percentage": 62.5, "possibly_lower": False, "covered": 5, "total": 8}
+
+    declaration = Declaration.model_validate({**SAMPLE_DECLARATION, "coverage": coverage})
+
+    assert declaration.model_dump(mode="json")["coverage"] == {
+        "percentage": 62.5,
+        "possibly_lower": False,
+        "uncovered": None,
+    }
+
+
 @pytest.mark.parametrize(
     ("fields", "evidence"),
     [
@@ -182,7 +248,7 @@ async def test_mixed_api_pages_preserve_every_refutation_in_counts():
         declarations = await Declaration.list_all_for_project(PROJECT_ID)
 
     assert [d.declaration_id for d in declarations] == [str(i) for i in range(8)]
-    assert PropertyCounts.from_declarations(declarations, []) == PropertyCounts(proved=1, refuted=6, unresolved=1)
+    assert PropertyCounts.from_declarations(declarations) == PropertyCounts(proved=1, refuted=6, unresolved=1)
     assert [d.evidence for d in declarations[:6]] == [
         DeclarationEvidence.COUNTEREXAMPLE,
         DeclarationEvidence.NEGATION_PROVED,

@@ -94,7 +94,7 @@ identifier = "Fifo.fifo_no_underflow"
 | `[requested_properties.<id>]` | One property; at least one is required. The id uses letters, digits, `_` and `-`. It names the test that reports the property and stays the same from run to run, so GitLab and Jenkins keep a history per property. |
 | `kind` | Required: `natural_language`, `sva`, `c_function_no_ub` or `lean`. |
 | `property` | The property in plain language. `natural_language` only. |
-| `identifier` | One name, with no spaces: the labelled concurrent SystemVerilog assertion that must hold (`sva`), or the C function that must have no undefined behavior (`c_function_no_ub`). An `sva` property names an assertion written `<label>: assert property (...)`, by its label, optionally after its module (`fifo.a_no_overflow`). An immediate assertion (`assert (...)`, `assert #0`, `assert final`) or an unlabelled one can't be named: state it as `natural_language`. For `lean`, the name of a Lean statement Aristotle published, as `aristotle property` shows it (`Fifo.fifo_no_underflow`). |
+| `identifier` | One name, with no spaces: the labelled concurrent SystemVerilog assertion that must hold (`sva`), or the C function that must have no undefined behavior (`c_function_no_ub`). An `sva` property names an assertion written `<label>: assert property (...)`, by its label, optionally after its module (`fifo.a_no_overflow`). An immediate assertion (`assert (...)`, `assert #0`, `assert final`) or an unlabelled one can't be named: state it as `natural_language`. For `lean`, the name of a Lean statement Aristotle published, as `aristotle ci setup` writes it (`Fifo.fifo_no_underflow`). |
 | `file` | `lean` only, and required: the file Aristotle published the statement in, by its path from the folder the step checks, with `/` between folders (`Spec/Property.lean`). See [Lean statements](#lean-statements). |
 | `assumptions` | Optional. What the property is checked under, in plain language, such as an answer to one of Aristotle's questions. It goes to the run with the property, and the log, the JUnit report and the job summary show it with the verdict, as "holds, assuming …" for an ordinary pass. It's the only place for such answers on an `sva` property, whose statement is the assertion's name. Not for `lean`, whose statement states its own. |
 | `check.max_wall_time_seconds` | The time budget in whole seconds, from 1 to 604800 (a week). It applies when the `timeout` input, `--timeout` and `ARISTOTLE_TIMEOUT` are all unset; when this is unset too, the budget is 60 minutes. |
@@ -143,11 +143,8 @@ Aristotle expects it to be refuted, and the command warns about both: `aristotle
 refuted property as it stands, and on one Aristotle expects to be refuted only if a run refutes
 it or, with `--fail-on no-verdict`, leaves it without a verdict. A property Aristotle says shows its
 counterexample on purpose, as a demonstration does,
-is written with `expect = "refuted"` instead, unless a checked proof settles it, and the command
-names it so you can make sure it is deliberate. A verdict the run never checked is noted as unchecked instead: any from a setup run that
-ran out of budget, and a proof from one that failed or was cancelled. A refutation noted so draws
-no warning unless Aristotle also expects the property to be refuted, or calls it a deliberate
-counterexample. A property with both sentences isn't marked. Review and edit the file, check it
+is written with `expect = "refuted"` instead, unless a proof settles it, and the command
+names it so you can make sure it is deliberate. A property with both sentences isn't marked. Review and edit the file, check it
 with `aristotle ci --dry-run`, which starts no run, then commit it. When it saved Lean statements'
 files, stage them with the file before the dry run, as [Lean statements](#lean-statements) says:
 
@@ -280,7 +277,7 @@ it makes without publishing it goes unseen.
 
 The GitLab and Jenkins recipes below pull the image `ghcr.io/harmonic-ai/aristotle:3`, which
 each release publishes. The GitHub Action runs the same image at its own release's version, so
-`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.5.0` stays on 3.5.0. The image is
+`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.7.0` stays on 3.7.0. The image is
 built for x86-64 (`linux/amd64`) only, so a runner on Arm needs x86-64 emulation to run it.
 
 Until Aristotle can re-check results it has already established, every `aristotle ci` run is a
@@ -613,6 +610,16 @@ appears when the run records where in your code the property lives; otherwise th
 the property alone. On GitHub, the failure is also an annotation, on that line of the diff when
 there is one. On GitLab and Jenkins, it lands in the native test report with full history, so
 you can see which commit turned a property red.
+
+Proof coverage isn't in the log, the JUnit report or the job summary. On a Verilog design, for an account with
+proof coverage turned on, `aristotle properties <project-id>` shows how much of the design each proved property's
+proofs use, and its `--json` gives each declaration's `coverage`, for a later step to read
+([Proof coverage](cli-reference.md#proof-coverage)). The run's project id ends the log's `Full run:` link, and the
+JUnit report's `aristotle.project_url` property.
+
+```bash
+aristotle properties <project-id> --json | jq '.declarations[] | select(.coverage) | {name, coverage}'
+```
 
 ### Exit codes
 

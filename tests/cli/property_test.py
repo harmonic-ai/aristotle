@@ -4,36 +4,34 @@ import argparse
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from aristotlelib.agent_task import TaskStatus
 from aristotlelib.api_request import AristotleAPIError
-from aristotlelib.cli.api_action import fetch_tasks
 from aristotlelib.cli.command.properties import name_text, shown_names
 from aristotlelib.cli.command.property import PropertyAction, find_by_name
 from aristotlelib.cli.controller import main
 from aristotlelib.declaration import (
     Declaration,
+    DeclarationCoverage,
     DeclarationEvidence,
     DeclarationFailureReason,
     DeclarationSource,
     DeclarationStatus,
     DeclarationType,
 )
-from aristotlelib.project import Project
 from aristotlelib.results import DeclarationRecord
-from tests.cli.conftest import UNKNOWN_EVIDENCE_NAME, unknown_evidence_page
+from tests.cli.conftest import UNKNOWN_EVIDENCE_NAME, mockable_project, unknown_evidence_page
 
 LIST_ALL = "aristotlelib.cli.command.property.Declaration.list_all_for_project"
 
 
 @pytest.fixture(autouse=True)
-def tasks():
-    """Patch the fetch of the project's tasks; none, as for a project without one, unless a test sets them."""
-    with patch("aristotlelib.cli.command.property.fetch_tasks", AsyncMock(return_value=[])) as mock:
-        yield mock
+def project():
+    """Patch the read of the project to one under the id it is asked for by."""
+    with patch("aristotlelib.cli.command.property.project_from_reference", AsyncMock(side_effect=mockable_project)):
+        yield
 
 
 def _action() -> PropertyAction:
@@ -312,6 +310,37 @@ async def test_missing_optional_fields_show_as_dashes(capsys):
     assert out.endswith("Artifacts:     -\n")
 
 
+UNCOVERED = "The `rd_ptr` wrap in [fifo.v](rtl/fifo.v#L40-L44)."
+
+
+@pytest.mark.parametrize(
+    ("coverage", "shown"),
+    [
+        (DeclarationCoverage(percentage=100, possibly_lower=False), "100% of the source"),
+        (DeclarationCoverage(percentage=62.5, possibly_lower=False, uncovered=UNCOVERED), "62.5% of the source"),
+        (DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered=UNCOVERED), "at most 85.4% of the source"),
+        (DeclarationCoverage(percentage=0, possibly_lower=False, uncovered=UNCOVERED), "0% of the source"),
+    ],
+    ids=["all", "part", "an upper estimate", "none"],
+)
+async def test_the_coverage_follows_the_status_and_what_isnt_covered_the_description(coverage, shown, capsys):
+    await _run(["project-123", "Spec.Arbiter.NoDoubleGrant"], [_declaration(coverage=coverage)])
+
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert lines[lines.index("Status:        PROVED") + 1] == f"Coverage:      {shown}"
+    described = f"Description:\n  The arbiter never grants two requesters at once.\n\nNot covered:\n  {UNCOVERED}\n\n"
+    assert (described in out) == (coverage.uncovered is not None)
+    assert ("Not covered:" in out) == (coverage.uncovered is not None)
+
+
+async def test_a_property_without_a_coverage_figure_shows_no_coverage(capsys):
+    await _run(["project-123", "Spec.Arbiter.NoDoubleGrant"], [_declaration()])
+
+    out = capsys.readouterr().out
+    assert "Coverage" not in out and "Not covered" not in out and "%" not in out
+
+
 async def test_definitions_and_failures_are_described_too(capsys):
     definition = _declaration(
         "Spec.Width",
@@ -346,64 +375,10 @@ async def test_definitions_and_failures_are_described_too(capsys):
     )
 
 
-@pytest.mark.parametrize(
-    ("setter", "status"),
-    [
-        (TaskStatus.CANCELED, "PROVED (unchecked: the task that last updated it ended before Aristotle checked it)"),
-        (TaskStatus.COMPLETE, "PROVED"),
-    ],
-    ids=["set by a cancelled task", "set by a task that finished"],
-)
-async def test_a_proof_is_unchecked_only_if_the_task_that_set_it_ended_before_checking_it(
-    capsys, tasks, setter: TaskStatus, status: str
-):
-    # The proof was updated an hour ago, by the task before a cancelled follow-up.
-    now = datetime.now(timezone.utc)
-    tasks.return_value = [
-        Mock(status=TaskStatus.CANCELED, created_at=now - timedelta(minutes=30)),
-        Mock(status=setter, created_at=now - timedelta(hours=2)),
-    ]
-    declaration = _declaration()
-
-    await _run(["project-123", "NoDoubleGrant"], [declaration])
-
-    assert f"Status:        {status}" in capsys.readouterr().out.splitlines()
-    tasks.assert_awaited_once_with("project-123", [declaration], strict=False)
-
-
-@pytest.mark.parametrize(("setter", "unchecked"), [(TaskStatus.CANCELED, True), (TaskStatus.COMPLETE, False)])
-async def test_json_says_whether_aristotle_checked_the_proof(capsys, tasks, setter: TaskStatus, unchecked: bool):
-    now = datetime.now(timezone.utc)
-    tasks.return_value = [
-        Mock(status=TaskStatus.CANCELED, created_at=now - timedelta(minutes=30)),
-        Mock(status=setter, created_at=now - timedelta(hours=2)),
-    ]
-
-    await _run(["project-123", "NoDoubleGrant", "--json"], [_declaration()])
-
-    record = json.loads(capsys.readouterr().out)
-    assert (record["status"], record["unchecked"]) == (3, unchecked)
-
-
-async def test_json_fails_rather_than_call_a_proof_checked_when_the_tasks_cannot_be_listed(capsys, tasks):
-    # The record still prints without --json, as before; the JSON would state `unchecked` without knowing.
-    tasks.side_effect = fetch_tasks
-    down = AristotleAPIError("down", status_code=503)
-
-    with patch.object(Project, "from_id", AsyncMock(side_effect=down)):
-        assert (await _run(["project-123", "NoDoubleGrant"], [_declaration()])).exit_code == 0
-        assert "Status:        PROVED" in capsys.readouterr().out.splitlines()
-        with pytest.raises(AristotleAPIError):
-            await _run(["project-123", "NoDoubleGrant", "--json"], [_declaration()])
-
-    assert capsys.readouterr().out == ""
-
-
-async def test_a_definition_does_not_fetch_the_tasks(capsys, tasks):
+async def test_a_definition_has_no_status(capsys):
     await _run(["project-123", "Spec.Def"], [_declaration("Spec.Def", declaration_type=DeclarationType.DEFINITION)])
 
     assert "Status:        -" in capsys.readouterr().out.splitlines()
-    tasks.assert_not_awaited()
 
 
 async def test_description_entities_read_as_on_the_web(capsys):
@@ -634,3 +609,20 @@ async def test_json_carries_the_artifact_paths(capsys):
     assert record["artifact_paths"] == ["sim/cex.vcd"]
     assert record["evidence"] == DeclarationEvidence.COUNTEREXAMPLE
     assert record["evidence_message"] == message
+
+
+@pytest.mark.parametrize(
+    ("coverage", "carried"),
+    [
+        (None, None),
+        (
+            DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered=UNCOVERED),
+            {"percentage": 85.4, "possibly_lower": True, "uncovered": UNCOVERED},
+        ),
+    ],
+    ids=["none", "measured"],
+)
+async def test_json_carries_the_coverage_and_null_without_a_figure(coverage, carried, capsys):
+    await _run(["project-123", "Spec.Arbiter.NoDoubleGrant", "--json"], [_declaration(coverage=coverage)])
+
+    assert json.loads(capsys.readouterr().out)["coverage"] == carried

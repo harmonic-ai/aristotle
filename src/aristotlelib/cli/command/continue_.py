@@ -9,17 +9,16 @@ from aristotlelib import local_file_utils
 from aristotlelib.agent_task import AgentTask
 from aristotlelib.api_request import AristotleProjectLimitError, before_sending, quietly
 from aristotlelib.ci.runner import describe_upload
+from aristotlelib.cli import conversation
 from aristotlelib.cli.api_action import (
     NON_INTERACTIVE_HELP,
     PROJECT_REFERENCE_HELP,
     APIAction,
     add_prompt_arguments,
     carry_on_hint,
-    fetch_properties_and_tasks,
-    judge_properties,
+    fetch_properties,
     log_download_hint,
     log_next_steps,
-    log_unjudged,
     print_json,
     print_questions_pending,
     read_prompt,
@@ -49,7 +48,7 @@ from aristotlelib.project import (
     validate_prompt,
 )
 from aristotlelib.question import Question
-from aristotlelib.results import NO_SUMMARY, ContinueResult, PropertySummary
+from aristotlelib.results import NO_SUMMARY, ContinueResult, PropertySummary, summarize_properties
 from aristotlelib.verilog import bundle as verilog_bundle
 from aristotlelib.verilog.filelist import FilelistError
 
@@ -194,10 +193,16 @@ class ContinueAction(APIAction):
             sending = "--files"
         else:
             sending = "--send-folder" if folder is not None else ""
-        if sending and project.status != ProjectStatus.IDLE:
+        # A conversation takes files while Aristotle works, and reads them at its next step.
+        if sending and not project.conversation and project.status != ProjectStatus.IDLE:
             self.parser.error(files_refused_while_running(args.project_id, sending, without=_left_out(sending, args)))
-        no_questions_ignored = args.no_questions and project.status != ProjectStatus.IDLE
-        if no_questions_ignored:
+        no_questions_ignored = args.no_questions and (project.conversation or project.status != ProjectStatus.IDLE)
+        if no_questions_ignored and project.conversation:
+            logging.warning(
+                "WARNING: --no-questions applies only when a project is created, as in `aristotle submit "
+                f"--no-questions`; project {args.project_id} keeps the setting it was created with."
+            )
+        elif no_questions_ignored:
             logging.warning(
                 "WARNING: --no-questions applies only when the prompt starts a new task; the task running on "
                 f"project {args.project_id} keeps the setting it started with."
@@ -218,6 +223,16 @@ class ContinueAction(APIAction):
         size = sum(os.path.getsize(path) for path in args.files or [])
         not_applied = None
         try:
+            if project.conversation:
+                await conversation.send(
+                    project, args.prompt, uploads, folder, block, include_ignored=args.include_ignored
+                )
+                logging.info(f"Prompt submitted to project {args.project_id}, task {args.project_id}")
+                if args.files:
+                    logging.info(_uploaded([name for _, name in uploads], size))
+                return await conversation.report(
+                    self.parser, project, args, ContinueResult, follow=args.wait, save=False
+                )
             task = await project.ask(
                 args.prompt,
                 files=args.files,
@@ -249,7 +264,7 @@ class ContinueAction(APIAction):
             # The prompt was sent: no wait, and 3, not the exit code of a refusal to retry, which would send it again.
             logging.error(str(not_applied))
             if args.json:
-                summary, _ = await judge_properties(task.project_id, task)
+                summary = summarize_properties(await fetch_properties(task.project_id), task)
                 await refresh_quietly(project, task)
                 print_json(_result(project, task, summary))
             return EXIT_INFRASTRUCTURE_ERROR
@@ -267,8 +282,12 @@ class ContinueAction(APIAction):
                     resume=resume_commands(task, None, non_interactive=args.non_interactive, json=args.json),
                 )
                 # Fetched before anything is printed, so the JSON is printed once however the command is cut short.
-                judged = await judge_properties(task.project_id, task) if args.json and not questions else None
-                if judged is not None:
+                summary = (
+                    summarize_properties(await fetch_properties(task.project_id), task)
+                    if args.json and not questions
+                    else None
+                )
+                if summary is not None:
                     # It ran while the wait went on; the result says how it stands now.
                     await refresh_quietly(project, task)
             except (KeyboardInterrupt, asyncio.CancelledError):
@@ -278,34 +297,25 @@ class ContinueAction(APIAction):
                 raise
             if questions:
                 return print_questions_pending(task, questions)
-            unjudged = None
             properties = None
-            if judged is not None:
-                summary, unjudged = judged
+            if summary is not None:
                 print_json(_result(project, task, summary))
             else:
-                properties, judged_by = await fetch_properties_and_tasks(args.project_id, task)
-                log_property_counts(properties, judged_by)
+                properties = await fetch_properties(args.project_id)
+                log_property_counts(properties)
             if not task.live:
                 await log_download_hint(args.project_id)
                 if not args.json:
                     # --project-dir, which --files and --send-folder send from, else the current folder.
                     log_next_steps(task, properties, Path(args.project_dir or "."))
-            if unjudged is not None:
-                # The prompt was sent: 3, not the exit code of a refusal to retry, which would send it again.
-                log_unjudged(task.project_id, unjudged)
-                return EXIT_INFRASTRUCTURE_ERROR
             return task_exit_code(task.status)
         if not args.no_questions or no_questions_ignored:
             logging.info(await _answer_hint(args.project_id, task, running=project.status == ProjectStatus.RUNNING))
         if args.json:
-            summary, unjudged = await judge_properties(task.project_id, task)
+            summary = summarize_properties(await fetch_properties(task.project_id), task)
             # It stood idle or running when the prompt went in, which may have started a task since.
             await refresh_quietly(project, task)
             print_json(_result(project, task, summary))
-            if unjudged is not None:
-                # The follow-up was sent: a failing exit code would invite sending it again.
-                log_unjudged(task.project_id, unjudged, level=logging.WARNING)
         return None
 
     def _dry_run(self, args: argparse.Namespace) -> int:

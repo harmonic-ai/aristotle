@@ -4,13 +4,11 @@ import argparse
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from aristotlelib.agent_task import TaskStatus
 from aristotlelib.api_request import AristotleAPIError
-from aristotlelib.cli.api_action import fetch_tasks
 from aristotlelib.cli.command.properties import (
     PropertiesAction,
     name_text,
@@ -21,17 +19,18 @@ from aristotlelib.cli.command.properties import (
     truncate_middle,
 )
 from aristotlelib.cli.controller import main
+from aristotlelib.cli.table import display_width
 from aristotlelib.declaration import (
     Declaration,
+    DeclarationCoverage,
     DeclarationEvidence,
     DeclarationFailureReason,
     DeclarationSource,
     DeclarationStatus,
     DeclarationType,
 )
-from aristotlelib.project import Project
 from aristotlelib.results import DeclarationPage, DeclarationRecord
-from tests.cli.conftest import UNKNOWN_EVIDENCE_NAME, unknown_evidence_page
+from tests.cli.conftest import UNKNOWN_EVIDENCE_NAME, mockable_project, unknown_evidence_page
 
 LIST_ALL = "aristotlelib.cli.command.properties.Declaration.list_all_for_project"
 TERMINAL_WIDTH = "aristotlelib.cli.command.properties.terminal_width"
@@ -41,10 +40,10 @@ NOW = datetime.now(timezone.utc)
 
 
 @pytest.fixture(autouse=True)
-def tasks():
-    """Patch the fetch of the project's tasks; none, as for a project without one, unless a test sets them."""
-    with patch("aristotlelib.cli.command.properties.fetch_tasks", AsyncMock(return_value=[])) as mock:
-        yield mock
+def project():
+    """Patch the read of the project to one under the id it is asked for by."""
+    with patch("aristotlelib.cli.command.properties.project_from_reference", AsyncMock(side_effect=mockable_project)):
+        yield
 
 
 def _action() -> PropertiesAction:
@@ -207,6 +206,229 @@ async def test_refutation_rows_show_evidence_separately_without_printing_the_mes
     assert labels == ["REFUTED", "REFUTED", "REFUTED", "PROVED"]
     evidence = [row[header.index("EVIDENCE") : header.index("CREATED BY")].strip() for row in _rows(out)]
     assert evidence == ["COUNTEREXAMPLE", "NEGATION_PROVED", "BOTH", "-"]
+
+
+EXACT = DeclarationCoverage(percentage=100, possibly_lower=False)
+UPPER = DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered="The `rd_ptr` wrap in fifo.v.")
+LEFT_OUT = "The terminal is too narrow for the COVERAGE column"
+
+
+async def test_a_coverage_column_beside_the_status_shows_each_figure_and_a_dash_without_one(capsys):
+    everything = [
+        _declaration("Spec.Exact", coverage=EXACT),
+        _declaration("Spec.Upper", coverage=UPPER),
+        _declaration("Spec.Zero", coverage=DeclarationCoverage(percentage=0, possibly_lower=False)),
+        _declaration("Spec.Unmeasured"),
+        _declaration("Spec.Refuted", status=DeclarationStatus.REFUTED),
+    ]
+
+    with patch(TERMINAL_WIDTH, return_value=None):
+        await _run(["project-123", "--sort", "name"], everything=everything)
+
+    out = capsys.readouterr().out
+    header = out.splitlines()[0]
+    assert header.split() == ["NAME", "STATUS", "COVERAGE", "EVIDENCE", "CREATED", "BY", "UPDATED", "LOCATION"]
+    figures = {row.split()[0]: row[header.index("COVERAGE") : header.index("EVIDENCE")].strip() for row in _rows(out)}
+    assert figures == {
+        "Spec.Exact": "100%",
+        "Spec.Refuted": "-",
+        "Spec.Unmeasured": "-",
+        "Spec.Upper": "at most 85.4%",
+        # A measured 0% is a figure, unlike no figure at all.
+        "Spec.Zero": "0%",
+    }
+    # The description of what isn't covered is for `aristotle property`.
+    assert "rd_ptr" not in out
+
+
+@pytest.mark.parametrize("argv", [[], ["--status", "REFUTED"]], ids=["none measured", "the measured one filtered out"])
+async def test_the_table_has_no_coverage_column_when_no_listed_property_has_a_figure(argv, capsys):
+    everything = [_declaration("Spec.Refuted", status=DeclarationStatus.REFUTED), _declaration("Spec.Unmeasured")]
+    if argv:
+        everything.append(_declaration("Spec.Exact", coverage=EXACT))
+
+    await _run(["project-123", *argv], everything=everything)
+
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].split()[:3] == ["NAME", "STATUS", "EVIDENCE"]
+    assert "COVERAGE" not in out and "%" not in out
+
+
+LONG_NAME = "Spec.Arbiter.Fairness." + "VeryLongIdentifier" * 3
+ROUND_ROBIN = {"source_file": "rtl/arbiter/fairness/round_robin_arbiter.sv", "source_line": 117}
+FIFO = {"source_file": "rtl/fifo/async_fifo_controller.sv", "source_line": 100}
+FIFO_NAMES = ["FifoSpec.never_overflows_when_full", "FifoSpec.read_pointer_is_gray_coded"]
+
+
+@pytest.mark.parametrize(("columns", "shown"), [(130, True), (116, False)], ids=["room for it", "no room for it"])
+async def test_the_coverage_column_takes_only_room_the_names_and_locations_dont_need(columns, shown, capsys, caplog):
+    caplog.set_level(logging.INFO)
+    measured = [_declaration(name, coverage=EXACT, **FIFO) for name in FIFO_NAMES]
+    unmeasured = [_declaration(name, **FIFO) for name in FIFO_NAMES]
+
+    with patch(TERMINAL_WIDTH, return_value=columns):
+        await _run(["project-123", "--sort", "name"], everything=unmeasured)
+        without = capsys.readouterr().out
+        await _run(["project-123", "--sort", "name"], everything=measured)
+    out = capsys.readouterr().out
+
+    # Each name and location shows whole, as without the column.
+    assert [row.split()[0] for row in _rows(out)] == [row.split()[0] for row in _rows(without)] == FIFO_NAMES
+    assert all(row.endswith(" rtl/fifo/async_fifo_controller.sv:100") for row in _rows(out))
+    assert max(map(len, out.splitlines())) < columns
+    if shown:
+        assert "COVERAGE" in out and LEFT_OUT not in caplog.text
+    else:
+        assert out == without and LEFT_OUT in caplog.text
+    assert "Some names are shortened" not in caplog.text
+
+
+async def test_a_name_that_shows_whole_without_the_coverage_column_isnt_cut_to_make_room_for_it(capsys, caplog):
+    caplog.set_level(logging.INFO)
+    names = ["Spec.Arbiter.Fairness.EveryRequesterIsEventuallyGrantedTheBus", "Spec.Holds"]
+    everything = [_declaration(name, coverage=EXACT, source_file="c.v", source_line=5) for name in names]
+
+    with patch(TERMINAL_WIDTH, return_value=110):
+        await _run(
+            ["project-123", "--sort", "name"], everything=[d.model_copy(update={"coverage": None}) for d in everything]
+        )
+        without = capsys.readouterr().out
+        await _run(["project-123", "--sort", "name"], everything=everything)
+    out = capsys.readouterr().out
+
+    # The locations read alike with the column or without it, and only cutting the long name would make room for it.
+    assert out == without and [row.split()[0] for row in _rows(out)] == names
+    assert LEFT_OUT in caplog.text
+
+
+async def test_a_table_that_fits_only_by_cutting_names_leaves_the_coverage_column_out_rather_than_cut_more(
+    capsys, caplog
+):
+    caplog.set_level(logging.INFO)
+    everything = [_declaration(LONG_NAME, coverage=UPPER, **ROUND_ROBIN), _declaration("Spec.Holds", **ROUND_ROBIN)]
+
+    with patch(TERMINAL_WIDTH, return_value=100):
+        await _run(["project-123"], everything=[d.model_copy(update={"coverage": None}) for d in everything])
+        without = capsys.readouterr().out
+        await _run(["project-123"], everything=everything)
+    out = capsys.readouterr().out
+
+    assert out == without and "%" not in out
+    assert _rows(out)[0].split()[0].startswith("...Arbiter.")
+    assert LEFT_OUT in caplog.text
+
+
+async def test_a_terminal_too_narrow_for_the_coverage_column_leaves_it_out_rather_than_wrap_and_says_so(capsys, caplog):
+    caplog.set_level(logging.INFO)
+    everything = [_declaration(LONG_NAME, coverage=EXACT, **ROUND_ROBIN), _declaration("Spec.Holds", **ROUND_ROBIN)]
+
+    with patch(TERMINAL_WIDTH, return_value=80):
+        await _run(["project-123"], everything=everything)
+    out = capsys.readouterr().out
+
+    # The table without the column, which fits.
+    assert max(map(len, out.splitlines())) == 79
+    assert out.splitlines()[0].split()[:3] == ["NAME", "STATUS", "EVIDENCE"] and "%" not in out
+    assert (
+        "\nThe terminal is too narrow for the COVERAGE column. A wider one shows it, as do `aristotle property`, "
+        in caplog.text
+    )
+
+
+async def test_names_that_show_whole_either_way_still_lose_the_coverage_column_where_it_would_wrap_the_rows(
+    capsys, caplog
+):
+    caplog.set_level(logging.INFO)
+    counter = {"source_file": "rtl/counter.sv"}
+    refuted = {"status": DeclarationStatus.REFUTED, "evidence": DeclarationEvidence.COUNTEREXAMPLE}
+    everything = [
+        _declaration("Spec.Saturates", coverage=EXACT, **counter),
+        _declaration("Spec.ResetClears", coverage=UPPER, **counter),
+        _declaration("Spec.HoldsWhenIdle", **counter),
+        _declaration("Spec.WrapsToZero", **refuted, **counter),
+    ]
+
+    with patch(TERMINAL_WIDTH, return_value=80):
+        await _run(["project-123"], everything=[d.model_copy(update={"coverage": None}) for d in everything])
+        without = capsys.readouterr().out
+        await _run(["project-123"], everything=everything)
+    out = capsys.readouterr().out
+
+    assert out == without and max(map(len, out.splitlines())) < 80
+    assert LEFT_OUT in caplog.text
+
+
+async def test_rows_that_fit_without_the_coverage_column_keep_fitting_beside_a_row_that_wraps_either_way(
+    capsys, caplog
+):
+    caplog.set_level(logging.INFO)
+    cancelled = {"status": DeclarationStatus.FAILED, "failure_reason": DeclarationFailureReason.CANCELED}
+    everything = [
+        _declaration("Spec.A", coverage=UPPER, source_file="rtl/a.sv", source_line=3),
+        _declaration("Spec.B", **cancelled, source_file="rtl/some/deeply/nested/module_file.sv", source_line=120),
+        _declaration("Spec.C", source_file="rtl/a.sv", source_line=9),
+    ]
+
+    with patch(TERMINAL_WIDTH, return_value=76):
+        await _run(
+            ["project-123", "--sort", "name"], everything=[d.model_copy(update={"coverage": None}) for d in everything]
+        )
+        without = capsys.readouterr().out
+        await _run(["project-123", "--sort", "name"], everything=everything)
+    out = capsys.readouterr().out
+
+    # Spec.B's row wraps either way; Spec.A's and Spec.C's fit, and keep fitting.
+    assert out == without
+    assert [len(row) < 76 for row in _rows(out)] == [True, False, True]
+    assert LEFT_OUT in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("name", "columns", "shown"),
+    [
+        ("Spec.证明证明证明", 77, True),
+        ("Spec.证明证明证明", 76, False),
+        ("Spec.\u302e\u302e\u302e", 71, True),
+        ("Spec.\u302e\u302e\u302e", 68, False),
+    ],
+    ids=[
+        "wide, room for it",
+        "wide, a row as wide as the terminal",
+        "spacing marks, room for it",
+        "spacing marks, no room",
+    ],
+)
+async def test_characters_count_as_the_terminal_columns_they_take(name, columns, shown, capsys, caplog):
+    caplog.set_level(logging.INFO)
+    everything = [_declaration(name, coverage=EXACT, source_file="rtl/a.sv", source_line=12)]
+
+    with patch(TERMINAL_WIDTH, return_value=columns):
+        await _run(["project-123"], everything=[d.model_copy(update={"coverage": None}) for d in everything])
+        without = capsys.readouterr().out
+        await _run(["project-123"], everything=everything)
+    out = capsys.readouterr().out
+
+    # Each wide character, the spacing marks too, takes two columns; counted in characters, the column would seem to fit.
+    assert max(map(display_width, out.splitlines())) < columns
+    if shown:
+        assert "COVERAGE" in out and LEFT_OUT not in caplog.text
+    else:
+        assert out == without and LEFT_OUT in caplog.text
+
+
+async def test_a_table_too_wide_for_the_terminal_anyway_leaves_the_coverage_column_out_too(capsys, caplog):
+    caplog.set_level(logging.INFO)
+    everything = [_declaration(LONG_NAME, coverage=EXACT, **ROUND_ROBIN)]
+
+    with patch(TERMINAL_WIDTH, return_value=40):
+        await _run(["project-123"], everything=[d.model_copy(update={"coverage": None}) for d in everything])
+        without = capsys.readouterr().out
+        await _run(["project-123"], everything=everything)
+    out = capsys.readouterr().out
+
+    assert out == without and "%" not in out
+    assert _rows(out)[0].split()[0] == "Spec.Arbiter....LongIdentifier"
+    assert LEFT_OUT in caplog.text
 
 
 @pytest.mark.parametrize("json_flag", [[], ["--json"]], ids=["table", "--json"])
@@ -399,6 +621,18 @@ async def test_json_carries_each_declarations_artifact_paths(capsys):
     assert [r["artifact_paths"] for r in records] == [[], ["sim/cex.vcd", "sim/cex_tb.sv"]]
 
 
+async def test_json_carries_each_declarations_coverage_and_null_without_one(capsys):
+    everything = [_declaration("Spec.A", coverage=UPPER), _declaration("Spec.B")]
+
+    await _run(["project-123", "--json"], everything=everything)
+
+    records = json.loads(capsys.readouterr().out)["declarations"]
+    assert [r["coverage"] for r in records] == [
+        {"percentage": 85.4, "possibly_lower": True, "uncovered": "The `rd_ptr` wrap in fifo.v."},
+        None,
+    ]
+
+
 async def test_json_with_a_filter_is_the_filtered_set(capsys):
     everything = [
         _declaration("Spec.Proved", status=DeclarationStatus.PROVED),
@@ -485,74 +719,6 @@ async def test_a_row_whose_proof_no_longer_checks_says_so_within_the_status_colu
     created_by = rows[0].index("Aristotle")
     assert rows[0][status:evidence].rstrip() == "UNRESOLVED (proof broken)"
     assert rows[1].index("Aristotle") == created_by
-
-
-async def test_a_verdict_aristotle_never_checked_says_so_within_the_status_column(capsys, tasks):
-    # A cancelled task started two hours ago, after one that finished: Spec.Own was updated an hour ago, Spec.Earlier
-    # three.
-    now = datetime.now(timezone.utc)
-    tasks.return_value = [
-        Mock(status=TaskStatus.CANCELED, created_at=now - timedelta(hours=2)),
-        Mock(status=TaskStatus.COMPLETE, created_at=now - timedelta(hours=4)),
-    ]
-    page = [_declaration("Spec.Own"), _declaration("Spec.Earlier", last_updated=now - timedelta(hours=3))]
-
-    await _run(["project-123"], everything=page)
-
-    out = capsys.readouterr().out
-    rows = _rows(out)
-    status = rows[0].index("PROVED")
-    evidence = out.splitlines()[0].index("EVIDENCE")
-    created_by = rows[0].index("Aristotle")
-    assert rows[0][status:evidence].rstrip() == "PROVED (unchecked)"
-    assert rows[1][status:evidence].rstrip() == "PROVED"
-    assert rows[1].index("Aristotle") == created_by
-    tasks.assert_awaited_once_with("project-123", page, strict=False)
-
-
-async def test_definitions_fetch_no_tasks_and_are_never_unchecked(capsys, tasks):
-    definition = _declaration(declaration_type=DeclarationType.DEFINITION)
-
-    await _run(["project-123", "--kind", "definition"], everything=[definition])
-    capsys.readouterr()
-    await _run(["project-123", "--kind", "definition", "--json"], everything=[definition])
-
-    tasks.assert_not_awaited()
-    assert [r["unchecked"] for r in json.loads(capsys.readouterr().out)["declarations"]] == [False]
-
-
-async def test_json_says_which_verdicts_aristotle_never_checked_and_keeps_their_status(capsys, tasks):
-    # As in the table test: a cancelled task started two hours ago, after one that finished.
-    now = datetime.now(timezone.utc)
-    tasks.return_value = [
-        Mock(status=TaskStatus.CANCELED, created_at=now - timedelta(hours=2)),
-        Mock(status=TaskStatus.COMPLETE, created_at=now - timedelta(hours=4)),
-    ]
-    page = [_declaration("Spec.Own"), _declaration("Spec.Earlier", last_updated=now - timedelta(hours=3))]
-
-    await _run(["project-123", "--json"], everything=page)
-
-    records = json.loads(capsys.readouterr().out)["declarations"]
-    assert [(r["name"], r["status"], r["unchecked"]) for r in records] == [
-        ("Spec.Own", DeclarationStatus.PROVED.value, True),
-        ("Spec.Earlier", DeclarationStatus.PROVED.value, False),
-    ]
-    tasks.assert_awaited_once_with("project-123", page, strict=True)
-
-
-async def test_json_fails_rather_than_call_a_verdict_checked_when_the_tasks_cannot_be_listed(capsys, tasks):
-    # The table still lists the properties, as before; the JSON would state `unchecked` without knowing.
-    tasks.side_effect = fetch_tasks
-    page = [_declaration("Spec.Own")]
-    down = AristotleAPIError("down", status_code=503)
-
-    with patch.object(Project, "from_id", AsyncMock(side_effect=down)):
-        await _run(["project-123"], everything=page)
-        assert _rows(capsys.readouterr().out)[0].startswith("Spec.Own")
-        with pytest.raises(AristotleAPIError):
-            await _run(["project-123", "--json"], everything=page)
-
-    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize(("code", "name"), [(3, "PROOF_CHECK_FAILED"), (4, "INCOMPLETE"), (5, "CANCELED")])
@@ -977,18 +1143,6 @@ async def test_status_takes_the_outcome_words_the_table_shows(argv, expected, ca
     await _run(["project-123", *argv, "--sort", "name", "--json"], everything=everything)
 
     assert [d["name"] for d in json.loads(capsys.readouterr().out)["declarations"]] == expected
-
-
-async def test_a_status_word_lists_a_verdict_aristotle_never_checked_marked_so(capsys, tasks):
-    """The word matches the status reported, as the table words it, though show counts the verdict as unchecked."""
-    now = datetime.now(timezone.utc)
-    tasks.return_value = [Mock(status=TaskStatus.OUT_OF_BUDGET, created_at=now - timedelta(hours=2))]
-    refuted = _declaration("Spec.Refuted", status=DeclarationStatus.REFUTED, last_updated=now - timedelta(hours=1))
-
-    await _run(["project-123", "--status", "REFUTED"], everything=[refuted, _declaration("Spec.Holds")])
-
-    [row] = _rows(capsys.readouterr().out)
-    assert row.split()[:3] == ["Spec.Refuted", "REFUTED", "(unchecked)"]
 
 
 POINTER = "properties lists a project's properties; show one property with:\n  aristotle property <project-id> <name>"

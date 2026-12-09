@@ -24,7 +24,7 @@ aristotle --version
 ```
 
 If it prints `aristotlelib 3.` followed by the rest of the version, the CLI is installed: go on to step 2. Otherwise,
-install it. The CLI needs Python 3.10 or later and [uv](https://docs.astral.sh/uv/). If `uv --version` fails,
+install it. The CLI needs Python 3.11 or later and [uv](https://docs.astral.sh/uv/). If `uv --version` fails,
 **User step, then wait:** the user installs uv as its documentation says. Its installer can change their shell's
 startup files, so leave that to them. That change reaches only new shells: if `uv` still isn't found afterwards, run
 it as `~/.local/bin/uv`, where the installer puts it, here and in the full path below.

@@ -1,16 +1,20 @@
 import argparse
 import logging
-from collections.abc import Sequence
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from aristotlelib.agent_task import AgentTask
 from aristotlelib.api_request import AristotleAPIError, get_web_url
 from aristotlelib.ci.results import refuted
-from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, fetch_tasks, print_json
+from aristotlelib.cli.api_action import (
+    PROJECT_REFERENCE_HELP,
+    APIAction,
+    print_json,
+    project_from_reference,
+)
 from aristotlelib.cli.command.properties import (
     ELLIPSIS,
     KINDS,
+    coverage_label,
     created_by_label,
     evidence_label,
     location_label,
@@ -23,7 +27,7 @@ from aristotlelib.date_utils import format_relative_time
 from aristotlelib.declaration import Declaration, DeclarationType
 from aristotlelib.exit_codes import EXIT_NOT_FOUND, EXIT_USAGE_ERROR
 from aristotlelib.printable import print_line
-from aristotlelib.project import Project, download_artifacts_hint
+from aristotlelib.project import download_artifacts_hint
 from aristotlelib.results import DeclarationRecord
 
 LABEL_WIDTH = 14
@@ -63,18 +67,20 @@ def format_timestamp(dt: datetime) -> str:
     return f"{dt.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC ({format_relative_time(dt)})"
 
 
-def format_record(declaration: Declaration, tasks: Sequence[AgentTask]) -> str:
-    """The declaration in full, its status as status_label gives it for the project's ``tasks``."""
+def format_record(declaration: Declaration) -> str:
+    """The declaration in full, its status as status_label gives it, and its coverage only where it has a figure."""
+    coverage = declaration.coverage
     fields = [
         ("Kind", kind_label(declaration)),
-        ("Status", status_label(declaration, tasks)),
+        ("Status", status_label(declaration)),
+        *([] if coverage is None else [("Coverage", f"{coverage_label(declaration)} of the source")]),
         ("Evidence", evidence_label(declaration)),
         ("Created by", created_by_label(declaration)),
         ("Created", format_timestamp(declaration.created_at)),
         ("Last updated", format_timestamp(declaration.last_updated)),
         ("Source", location_label(declaration)),
         ("Anchor", declaration.source_anchor or "-"),
-        ("Generated", declaration.filename),
+        ("Generated", declaration.filename or "-"),
         ("Web", f"{get_web_url()}/projects/{quote(declaration.project_id, safe='')}"),
     ]
     lines = [declaration.name]
@@ -83,6 +89,8 @@ def format_record(declaration: Declaration, tasks: Sequence[AgentTask]) -> str:
         lines.extend(["", "Description:", f"  {declaration.description}"])
     else:
         lines.extend(["", "Description:   -"])
+    if coverage is not None and coverage.uncovered:
+        lines.extend(["", "Not covered:", f"  {coverage.uncovered}"])
     # Lean code is whitespace-sensitive and is printed verbatim.
     lines.extend(["", "Lean statement:", declaration.lean_code or "-"])
     if (
@@ -134,9 +142,11 @@ class PropertyAction(APIAction):
     async def run_action(self, args: argparse.Namespace) -> None:
         # The server has no lookup by name; every declaration of the requested kind(s) is fetched and matched here.
         kind = None if args.kind is None else KINDS[args.kind]
-        args.project_id = await Project.resolve_id(args.project_id)
+        project = await project_from_reference(args.project_id)
+        args.project_id = project.project_id
         try:
-            declarations = await Declaration.list_all_for_project(args.project_id, declaration_type=kind)
+            # A conversation states its own, and lists none it has from its time as a project with tasks.
+            declarations = await project.get_declarations(kind)
         except AristotleAPIError as e:
             if not project_not_found(e):
                 raise
@@ -162,13 +172,10 @@ class PropertyAction(APIAction):
             raise SystemExit(EXIT_USAGE_ERROR)
 
         declaration = matches[0]
-        is_property = declaration.declaration_type == DeclarationType.PROPERTY
-        # JSON states `unchecked`, so it fails rather than guess without the tasks.
-        tasks = await fetch_tasks(args.project_id, [declaration], strict=args.json) if is_property else []
         if args.json:
-            print_json(DeclarationRecord.of(declaration, tasks))
+            print_json(DeclarationRecord.of(declaration))
             return
-        print_line(format_record(declaration, tasks))
+        print_line(format_record(declaration))
         if hint := download_artifacts_hint(declaration.project_id, declaration.artifact_paths):
             # Separate the download hint from the record.
             logging.info(f"\n{hint}")

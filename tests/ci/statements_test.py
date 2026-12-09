@@ -565,6 +565,106 @@ def test_a_whole_declaration_runs_from_its_name_to_where_the_next_one_starts(tex
     assert statements.whole_declaration(text, snippet, name) is whole
 
 
+@pytest.mark.parametrize(
+    ("snippet", "name"),
+    [
+        ("@[expose] public def fifo_no_overflow : Prop :=\n  NoOverflow", "fifo_no_overflow"),
+        ("/-- It holds. -/\n@[simp]\nopen Classical in\ntheorem Fifo.f : True := by\n  trivial", "Fifo.f"),
+        ("def «f g» : Prop := True", "«f g»"),
+        ("theorem f.{u} : True := trivial", "f"),
+        ("theorem _root_.f : True := trivial", "_root_.f"),
+        ("public import Spec.Setup", None),
+        ("-- def f : Prop := True", None),
+        ("", None),
+    ],
+    ids=["attributes", "past-comments", "quoted", "universes", "root", "no-declaration", "commented-out", "empty"],
+)
+def test_a_snippet_declares_the_name_its_first_line_of_code_declares(snippet: str, name: str | None):
+    assert statements.declared_name(snippet) == name
+
+
+@pytest.mark.parametrize(
+    ("text", "namespace"),
+    [
+        ("def f : Prop := True\n", ""),
+        ("namespace Fifo\n\ndef f : Prop := True\n\nend Fifo\n", "Fifo"),
+        ("namespace A\nnamespace B.C\ndef f : Prop := True\nend B.C\nend A\n", "A.B.C"),
+        ("namespace A\nsection\nnoncomputable section\nmutual\ndef f : Prop := True\n", "A"),
+        ("@[expose] public section\nnamespace A\nend A\ndef f : Prop := True\n", ""),
+        ("/- namespace A -/\n-- namespace B\ndef f : Prop := True\n", ""),
+        ("namespaces : Nat := 1\ndef f : Prop := True\n", ""),
+        ("namespace A.B\nend B\ndef f : Prop := True\n", "A"),
+        ("namespace «Fifo».B\ndef f : Prop := True\n", "«Fifo».B"),
+        ("namespace «my ns».B\ndef f : Prop := True\n", "«my ns».B"),
+        ("namespace A\nnamespace B\nend A.B\ndef f : Prop := True\n", ""),
+        ("end\ndef f : Prop := True\n", None),
+        ("namespace A\nend A.B\ndef f : Prop := True\n", None),
+        ('def s : String := "a /- b"\nnamespace B\ndef f : Prop := True\n', None),
+        ('namespace A\ndef s : String := "a\nend\nb"\ndef f : Prop := True\n', None),
+        ('def s : String := "count"\nnamespace B\ndef f : Prop := True\n', "B"),
+        ('def s : String := "a\\"b"\nnamespace B\ndef f : Prop := True\n', "B"),
+        ("namespace A end A\ndef f : Prop := True\n", None),
+        ("namespace\n  A\ndef f : Prop := True\n", None),
+        ("namespace A\nsection\nend\ndef f : Prop := True\n", "A"),
+        ("namespace A\nmutual\ndef g : Nat := 1\nend\ndef f : Prop := True\n", "A"),
+        ("namespace A\nsection S.T\nend S.T\ndef f : Prop := True\n", "A"),
+        ("namespace A\n@[expose] public section\nend\ndef f : Prop := True\n", "A"),
+        ("namespace A\npublic meta section\nend\ndef f : Prop := True\n", "A"),
+        ('def c := (\'"\', "/-")\nnamespace B\ndef f : Prop := True\n', None),
+        ("open Nat namespace Fifo\ndef f : Prop := True\n", None),
+        ("namespace Fifo\ndef g : Nat := 1 end Fifo\ndef f : Prop := True\n", None),
+        ('def sep : String := r"\\" ++ "/-"\nnamespace Fifo\ndef f : Prop := True\n', None),
+    ],
+    ids=[
+        "none",
+        "namespace",
+        "nested",
+        "sections",
+        "closed",
+        "commented-out",
+        "not-a-command",
+        "part-closed",
+        "quoted",
+        "quoted-with-a-space",
+        "closed-by-one-end",
+        "unopened-end",
+        "end-of-more-than-open",
+        "comment-opener-in-a-string",
+        "end-in-a-string",
+        "closed-string",
+        "escaped-quote",
+        "two-commands-on-a-line",
+        "name-on-the-next-line",
+        "section-closed",
+        "mutual-closed",
+        "dotted-section-closed",
+        "public-section-closed",
+        "meta-section-closed",
+        "quote-character",
+        "namespace-mid-line",
+        "end-mid-line",
+        "raw-string",
+    ],
+)
+def test_the_namespace_at_a_line_is_the_one_the_lines_above_it_leave_open(text: str, namespace: str | None):
+    line = text.split("\n").index("def f : Prop := True") + 1
+
+    assert statements.namespace_at(text, line) == namespace
+
+
+@pytest.mark.parametrize(
+    ("first", "name"),
+    [(2, "fifo_order"), (4, "fifo_order"), (3, None), (5, None)],
+    ids=["from-its-docstring", "from-its-declaration", "inside-its-docstring", "inside-its-body"],
+)
+def test_lines_declare_a_name_only_where_they_start_outside_a_comment(first: int, name: str | None):
+    text = (
+        "module\n/-- The queue keeps its order,\nfor each instance of the queue. -/\ndef fifo_order : Prop :=\n  True\n"
+    )
+
+    assert statements.declared_at(text, first, 5) == name
+
+
 def test_a_statement_whose_files_the_run_published_changed_fails_whatever_it_registered():
     failure = statements.failure(_lean(), _registered(), PROPERTY, ["Spec/Property.lean", "Spec/Setup.lean"])
 

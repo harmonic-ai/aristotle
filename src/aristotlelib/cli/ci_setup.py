@@ -51,7 +51,6 @@ from aristotlelib.exit_codes import (
 )
 from aristotlelib.project import AgentQuestionsSetting, Project, ProjectHasNoFilesError, file_path_error, saved_path
 from aristotlelib.results import setter
-from aristotlelib.results import unchecked as never_checked
 from aristotlelib.shell import shell_hint
 from aristotlelib.verilog.bundle import EXTERNAL_FOLDER
 
@@ -458,8 +457,7 @@ def _proposals(
     that the project has no property under is written too, since its properties don't say whether the run never got to
     it or a run removed it. With ``copied`` from another run, statements that may depend on that run are flagged, though
     not for the wording of the manifest's own, and so are those written from a description whose file the repository
-    doesn't have. A verdict the project's ``tasks``, newest first, show Aristotle never checked, as unchecked() judges
-    it, is noted unchecked. A property written from its description whose Lean statement is in a file of
+    doesn't have. A property written from its description whose Lean statement is in a file of
     ``published``, which maps a file the run published to its text, just once, is a ``lean`` entry naming it there. A
     suggestion ``copied`` from a run other than a setup run, made on its own by its lead-in beside properties
     registered as the user's, is noted as such, and a natural-language entry for one is stated by its first sentence
@@ -505,8 +503,7 @@ def _proposals(
             property_id, suffix = base, 2
             while property_id in found.notes or property_id in remaining:
                 property_id, suffix = f"{base}_{suffix}", suffix + 1
-        unchecked = never_checked(declaration, tasks)
-        settled = not unchecked and (proved(declaration) or refuted(declaration))
+        settled = proved(declaration) or refuted(declaration)
         by = setter(declaration, tasks)
         by_ci_run = ci_run is not None and by is not None and by.agent_task_id == ci_run
         # Written as the manifest had it, though its verdict and description are a later run's, which may restate it.
@@ -547,9 +544,9 @@ def _proposals(
             remark: str | None = ""
             module, code_line = _module(declaration, root)
             identifier = _assertion(declaration, module, description, code_line)
-            # A deliberate counterexample stands unless a checked proof settles the property, or Aristotle also
-            # expects the property to fail, which may be a bug.
-            expect_refuted = shows is not None and expectation is None and not (proved(declaration) and not unchecked)
+            # A deliberate counterexample stands unless a proof settles the property, or Aristotle also expects the
+            # property to fail, which may be a bug.
+            expect_refuted = shows is not None and expectation is None and not proved(declaration)
             lean = _lean_statement(declaration, published)
             # `aristotle ci` refuses a statement whose file imports a file of its folder that doesn't go up with it,
             # and fails one Aristotle reports doesn't build.
@@ -561,7 +558,7 @@ def _proposals(
                 description = ""
             if lean is not None and not missing and not unbuilt and lean not in stated:
                 stated.add(lean)
-                kind, statement = manifest.Kind.LEAN, declaration.name
+                kind, statement = manifest.Kind.LEAN, lean[1]
             elif identifier is not None and identifier not in assertions:
                 assertions.add(identifier)
                 kind, statement = manifest.Kind.SVA, identifier
@@ -583,9 +580,7 @@ def _proposals(
             )
         found.properties.append(requested)
         note = f"{declaration.name} ({declaration.source_file})" if declaration.source_file else declaration.name
-        if unchecked:
-            note += f"; {status_label(declaration.status)} when proposed, unchecked"
-        elif proved(declaration) and requested.expect_refuted and not restated:
+        if proved(declaration) and requested.expect_refuted and not restated:
             note += "; proved when proposed, so CI fails on it as it stands: the manifest expects it to be refuted"
             found.expect_proved.append(property_id)
         elif proved(declaration):
@@ -601,7 +596,7 @@ def _proposals(
             found.deliberate.append(property_id)
             if not settled:
                 note += "; a deliberate counterexample, Aristotle says" + (f": {shows}" if shows else "")
-        # An expectation stands unless a checked verdict settles the property.
+        # An expectation stands unless a verdict settles the property.
         elif expectation is not None and not settled:
             note += (
                 f"; Aristotle expects it to be refuted: {expectation}"
@@ -666,13 +661,30 @@ def _proposals(
 def _lean_statement(declaration: Declaration, published: Mapping[str, str]) -> tuple[str, str] | None:
     """The file and name of the Lean statement ``declaration`` registers, when ``published``, the files the run
     published by path, holds that file, and the whole declaration of that name there just once, as `aristotle ci`
-    checks it; else None."""
+    checks it; else None. A conversation's property registers the declaration at its lines of that file, under the name
+    it declares there in full, with the namespace around it, unless that name is written with ``«»`` quotes, which Lean
+    prints only for some names."""
     file, name, code = declaration.filename, declaration.name, declaration.lean_code
-    if not file or not code or file not in published or not manifest.is_valid_file(file):
+    if not file or file not in published or not manifest.is_valid_file(file):
         return None
-    if not name or any(c.isspace() for c in name) or not statements.whole_declaration(published[file], code, name):
+    if not code and declaration._lean_lines is not None:
+        first, last = declaration._lean_lines
+        lines = published[file].removesuffix("\n").split("\n")
+        # Lines past the file's end are of another version of it.
+        if not 1 <= first <= last <= len(lines):
+            return None
+        code = "\n".join(lines[first - 1 : last])
+        declared = statements.declared_at(published[file], first, last)
+        namespace = statements.namespace_at(published[file], first)
+        if declared is None or namespace is None:
+            return None
+        rooted = declared.startswith("_root_.")
+        name = declared.removeprefix("_root_.") if rooted or not namespace else f"{namespace}.{declared}"
+        if "«" in name:
+            return None
+    if not code or not name or any(c.isspace() for c in name):
         return None
-    return file, name
+    return (file, name) if statements.whole_declaration(published[file], code, name) else None
 
 
 def _missing_imports(declaration: Declaration, published: Mapping[str, str]) -> list[str]:
@@ -699,7 +711,9 @@ async def _published(project: Project, declarations: list[Declaration]) -> dict[
         {
             d.filename
             for d in _copied(declarations)
-            if d.lean_code and manifest.is_valid_file(d.filename) and file_path_error(d.filename) is None
+            if (d.lean_code or d._lean_lines)
+            and manifest.is_valid_file(d.filename)
+            and file_path_error(d.filename) is None
         }
     )
     with tempfile.TemporaryDirectory() as folder:
@@ -1129,18 +1143,12 @@ class SetupAction(APIAction):
             try:
                 # Back to every copied property's creation, so that each is attributed to the runs that proposed and
                 # last updated it.
-                history = await fetch_tasks(
-                    source.project_id,
-                    _copied(declarations),
-                    tasks[0] if tasks else None,
-                    strict=True,
-                    every_creation=True,
-                )
+                history = await fetch_tasks(source.project_id, _copied(declarations), tasks[0] if tasks else None)
             except Exception as e:
-                # Its verdicts would be noted checked or not on a guess, in a file meant to be committed.
+                # Its properties would be attributed to runs on a guess, in a file meant to be committed.
                 logger.error(
-                    f"Project {source.project_id}'s tasks couldn't be listed, so its proofs can't be told apart from "
-                    f"ones Aristotle never checked, and nothing was written: {e}\n"
+                    f"Project {source.project_id}'s tasks couldn't be listed, so its properties can't be told apart by "
+                    f"the runs that proposed and last updated them, and nothing was written: {e}\n"
                     + shell_hint("Once Aristotle answers, run it again with", self._from(source, args.force))
                 )
                 return exit_code_for(e) if isinstance(e, AristotleAPIError) else EXIT_INFRASTRUCTURE_ERROR
@@ -1197,6 +1205,8 @@ class SetupAction(APIAction):
                     tar_file_path=tarball_path,
                     public_file_path=f"{upload_name}.tar.gz",
                     agent_questions_setting=AgentQuestionsSetting.TIMEOUT_15_MIN,
+                    # The prompt asks for ids of the agent's own wording, which a conversation doesn't take.
+                    _conversation=False,
                 )
             except (KeyboardInterrupt, asyncio.CancelledError):
                 await runner.interrupted_create(upload_name, cancel=True)

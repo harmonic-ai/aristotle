@@ -7,7 +7,7 @@ import pytest
 
 from aristotlelib.agent_task import AgentTask
 from aristotlelib.billing import BalanceResult, CreditBalance, CreditDisplayConfig
-from aristotlelib.declaration import Declaration
+from aristotlelib.declaration import Declaration, DeclarationCoverage
 from aristotlelib.event import Event
 from aristotlelib.project import Project
 from aristotlelib.question import Question
@@ -52,6 +52,7 @@ def _json_output_section() -> str:
         Event,
         Question,
         Declaration,
+        DeclarationCoverage,
         TaskSnapshot,
         SubmitResult,
         ContinueResult,

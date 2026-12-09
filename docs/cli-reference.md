@@ -9,7 +9,7 @@ The detail behind the [README](../README.md), in the order you meet it:
 5. [Results and artifacts](#results-and-artifacts)
 6. [Questions](#questions)
 7. [Scripts and `--non-interactive`](#scripts-and---non-interactive)
-8. [Property statuses](#property-statuses)
+8. [Property statuses](#property-statuses), and [proof coverage](#proof-coverage)
 9. [Proxies and private networks](#proxies-and-private-networks)
 10. For programs: [JSON output](#json-output), [exit codes](#exit-codes) and [retries](#retries-and-lost-requests)
 
@@ -353,11 +353,6 @@ contract, inferring missing evidence without creating a message. A kind of evide
 - `--status` takes `REFUTED`, `PROVED`, `IN_PROGRESS`, `UNRESOLVED`, `FAILED` or `ALL`, and repeats.
   `NOT_VERIFIED`, the old name for `UNRESOLVED`, still works. `--status REFUTED` lists every refutation; the filter
   does not select evidence kinds.
-- A proof or refutation Aristotle never checked shows `(unchecked)` after its status until a later task updates it,
-  because the task that set it ran out of budget or, for a proof, failed or was cancelled ([the rule](#json-output)).
-  `--status` goes by the reported status, so `--status PROVED` lists unchecked proofs too, though `show` and `--json`
-  count them as unchecked. In `--json`, each `properties` and `property` record says so in `unchecked`, and keeps its
-  `status` as reported.
 - `--sort updated`, the default, and `--sort created` list the newest first; `--sort name` lists by name.
 - `--created-by you` lists only the properties you asked for, and `--created-by aristotle` those Aristotle proposed.
   `--kind definition` lists the definitions Aristotle wrote as supporting context instead of properties: they're never
@@ -369,6 +364,28 @@ contract, inferring missing evidence without creating a message. A kind of evide
   left out when that's unambiguous. A name that matches several lists them, with their kinds and ids, and exits 2:
   give the full name or the id, or, when a property and a definition share the name, `--kind property` or
   `--kind definition`.
+
+## Proof coverage
+
+On a Verilog design, for an account with proof coverage turned on, Aristotle measures each property it proves: the
+share of the design's source its proofs use, as the web app's Properties table shows it. Code no proof uses isn't
+verified at all, so low coverage points to logic that needs a property. High coverage doesn't mean every behavior is
+verified, only that the proofs use most of the code.
+
+- `aristotle properties` shows it in a `COVERAGE` column, beside `STATUS`, when a property it lists has a figure. At
+  a terminal, the column shows only where the whole table fits with it and every name and location reads as it would
+  without it. Elsewhere, as on most terminals 80 columns wide, it's left out, and a line under the table says so. Piped
+  output always has it.
+- `aristotle property` shows it as `Coverage:`, after `Status:`, and, under `Not covered`, the main parts of the
+  design the property doesn't cover, when Aristotle described them.
+- `aristotle show` lists each property with a figure under `Proof coverage:`, after the counts, once the project's
+  latest run has ended, as do `submit --wait` and `continue --wait` when the run ends. While a run goes on,
+  `properties` and `show --json` have the figures.
+- `at most 85.4%` marks a figure that may be lower: the measurement couldn't trace part of what the proofs use to a
+  part of the design, so the figure is an upper estimate.
+- A property without a figure shows none: one not proved or not measured, and every property of a project in another
+  language. The figure is a percentage alone, without the counts it comes from.
+- In `--json`, each property carries it as `coverage` ([fields](#json-output)), `null` where there's no figure.
 
 ## Proxies and private networks
 
@@ -396,7 +413,7 @@ refuses a change, such as a `continue` to someone else's project.
 page's title. Trusting the corporate CA lets HTTPS connect, but doesn't override the proxy's access policy. A proxy
 can return JSON too, so the format is a clue to the source, not proof.
 
-Each request's `User-Agent` header names the client, as in `aristotlelib/3.5.0 (cli; python/3.12; linux)`: the SDK's
+Each request's `User-Agent` header names the client, as in `aristotlelib/3.7.0 (cli; python/3.12; linux)`: the SDK's
 version; `cli` for a command, `ci` for `aristotle ci` and `aristotle review`, `action` when the GitHub Action runs
 them, or `library` for a Python program; then the Python version and operating system. Nothing else: no arguments,
 paths, host or user names, or anything about your projects.
@@ -461,18 +478,18 @@ read, otherwise it is null. Missing or rejected credentials leave stdout empty, 
 **Properties and counts.** `show`, `submit` and `continue` give the properties as they stand when the result is
 printed, after any wait, most recently updated first, leaving out any Aristotle withdrew. Each has its
 `declaration_id`, `name`, `status` and `failure_reason` as its declaration has them, with `status_name` and
-`failure_reason_name`, whether it's `unchecked`, its `source` and `source_name` (`USER` if you asked for it, `AGENT` if
-Aristotle suggested it), its declaration's `evidence`, `evidence_message` and `artifact_paths`, and its `outcome`. The `outcome` is the word every command
+`failure_reason_name`, its `source` and `source_name` (`USER` if you asked for it, `AGENT` if
+Aristotle suggested it), its declaration's `evidence`, `evidence_message`, `artifact_paths` and `coverage`, and its
+`outcome`. The `outcome` is the word every command
 uses for what the status comes to: `proved`, `refuted` (`REFUTED`), `in_progress` (`IN_PROGRESS`:
-no verdict), `unresolved` (`FAILED`: the run stopped first, or the proof no longer checks), `unchecked`, or `unknown`
+no verdict), `unresolved` (`FAILED`: the run stopped first, or the proof no longer checks), or `unknown`
 for a status this version of the CLI doesn't know.
 
 | Topic | Detail |
 |---|---|
-| `property_counts` | Counts only `proved`, `refuted`, `in_progress`, `unresolved` and `unchecked`, once the task has ended. Each refutation counts once, including one with both kinds of evidence; evidence stays on each property. Until then, or for a task status this version doesn't know, it's `null`. For `show --task`, it waits for the project's latest task, which can be newer than the one shown. |
+| `property_counts` | Counts only `proved`, `refuted`, `in_progress` and `unresolved`, once the task has ended. Each refutation counts once, including one with both kinds of evidence; evidence stays on each property. Until then, or for a task status this version doesn't know, it's `null`. For `show --task`, it waits for the project's latest task, which can be newer than the one shown. |
 | `requested_counts` | Counts the same way, but only the properties you asked for, and is `null` when `property_counts` is. Gate on it when you named the properties, and on `property_counts` for an open-ended run, whose properties may all be Aristotle's. |
-| Unchecked | Aristotle checks a task's results when it finishes, so a proof or refutation is unchecked if the task that set it, the newest created by its `last_updated`, ended first: any when that task is `OUT_OF_BUDGET`, and a proof when it's `FAILED` or `CANCELED`. It stays unchecked until a later task updates it, and a checked one stays checked when a later task that leaves it alone is cancelled. Unchecked ones count as nothing else in `property_counts`, and keep their reported `status` in `properties`. |
-| `null` | The counts and `properties` are `null` if the properties couldn't be fetched, or the project's tasks couldn't be listed, since no verdict can then be told checked or not. When the tasks couldn't be listed, `show --json`, with or without `--wait`, exits as for the error (3 for a server error, 6 when rate limited), and `submit --wait` and `continue --wait` exit 3, after saving any files they would. Don't send the run again: `task.status` says whether it finished. `continue` without `--wait` still exits 0, as the prompt was sent. |
+| `null` | The counts and `properties` are `null` if the properties couldn't be fetched. For `show --task`, they're also `null` if the project's latest task couldn't be fetched, and `show --json` exits as for the error (3 for a server error, 6 when rate limited), after saving any files it would. |
 
 **Fields.** Timestamps are ISO 8601 in UTC, with a `+00:00` offset, such as `2026-10-11T09:50:21.413442+00:00`, which
 Python's `datetime.fromisoformat` reads as an aware datetime. Numeric codes other than `evidence` have their names
@@ -485,7 +502,7 @@ know is `0`, named `UNKNOWN`. An unknown task status is `UNKNOWN`.
 | Task | `agent_task_id`, `project_id`, `status` (`QUEUED`, `IN_PROGRESS`, `COMPLETE`, `COMPLETE_WITH_ERRORS`, `OUT_OF_BUDGET`, `FAILED`, `CANCELED` or `UNKNOWN`), `budget_failure_reason` (why billing stopped an `OUT_OF_BUDGET` run: 1 your organization ran out of credits, 2 Aristotle couldn't read its credits, 3 free credits allow one active project per organization; `null` when billing didn't stop it, and for someone else's shared project) and `budget_failure_reason_name`, `percent_complete` (deprecated: `null` from current servers; each property's `outcome` in `properties` says how the run stands), `description`, `output_summary`, `file_name`, `created_at`, `started_at` (when the run's job started, shortly before the run reports `IN_PROGRESS`; `null` while it is queued, for a run cancelled before it started, and from a server that doesn't send it, though a run that failed before it started may carry one), `last_updated_at`, `read_only` (someone else's shared project). |
 | Event | `event_id`, `agent_task_id`, `event_type` (a number; see `aristotlelib.EventType`) and `event_type_name`, `content`, `explanation`, `file_path`, `suggestions`, `status` (1 complete, 2 sent: a message Aristotle hasn't received yet, or, from an older server, a question awaiting an answer) and `status_name`, `created_at`, `duration_seconds`, `declaration_id`, `declaration_status`. A question Aristotle asks has an `AGENT_QUESTION` (`17`) event, complete from the start, whose `content` only says that it asked one: `aristotle questions --json` has the question and its `state`. `EventType.AGENT_FOLLOW_UP` (`18`) carries a post-run message in `content`, such as a bug-fix offer or an invitation to continue after reaching the time limit. It's informational, and doesn't open the question-answer flow: act on it with a new prompt, through `Project.ask()` or `aristotle continue`. `PROPERTY_ADDED` (`19`), `PROPERTY_MODIFIED` (`20`), `PROPERTY_STATUS_CHANGED` (`21`), `PROPERTY_REMOVED` (`22`), `DEFINITION_ADDED` (`23`), `DEFINITION_MODIFIED` (`24`) and `DEFINITION_REMOVED` (`25`) record a change Aristotle made to a property or definition. Their `content` names it and says what changed, such as `` `Spec.noOverflow`: In progress → Proved ``, and `declaration_id` is the one `properties` and `Declaration` list; it's `null` on every other event. A `PROPERTY_STATUS_CHANGED` event's `declaration_status` is the status it moved to, as a declaration's `status` numbers it; it's `null` on every other event. |
 | Question | `question_id`, `event_id`, `project_id`, `agent_task_id` (the task), `content`, `suggestions`, `response`, `state` (`PENDING` while it awaits an answer, `ANSWERED`, `IGNORED` when it closed without one, or, in `questions`, `UNANSWERED` when its run ended first, as the table shows it), `created_at`, `updated_at`, `blocking_since`, `ever_awaited`, `answered_at`, `ignored_at`. |
-| Declaration | `declaration_id`, `project_id`, `declaration_type` (1 property, 2 definition) and `declaration_type_name`, `name`, `status` (0 unknown, 1 in progress, 2 refuted, 3 proved, 4 removed, 6 failed) and `status_name`, `failure_reason` (1 out of budget, 2 system error, 3 the proof no longer checks, 4 the run finished without a verdict on it, 5 the run was cancelled, 7 its Lean statement doesn't build) and `failure_reason_name`, `failure_message` (the error that comes with the failure reason, such as Lean's for a statement that doesn't build; null when there is none), `evidence` (0 unknown, 1 `COUNTEREXAMPLE`, 2 `NEGATION_PROVED`, 3 `BOTH`; required for `REFUTED`, otherwise nullable), `evidence_message` (the agent's explanation, preserved as received; it may contain inline Markdown), `source` (1 Aristotle, 2 you) and `source_name`, `filename`, `source_file`, `source_line`, `source_anchor`, `lean_code`, `description`, `artifact_paths` (the paths in the project of the files Aristotle linked to it, such as a counterexample's trace, as `download --artifact` takes them; empty when there are none), `created_at`, `last_updated`. |
+| Declaration | `declaration_id`, `project_id`, `declaration_type` (1 property, 2 definition) and `declaration_type_name`, `name`, `status` (0 unknown, 1 in progress, 2 refuted, 3 proved, 4 removed, 6 failed) and `status_name`, `failure_reason` (1 out of budget, 2 system error, 3 the proof no longer checks, 4 the run finished without a verdict on it, 5 the run was cancelled, 7 its Lean statement doesn't build) and `failure_reason_name`, `failure_message` (the error that comes with the failure reason, such as Lean's for a statement that doesn't build; null when there is none), `evidence` (0 unknown, 1 `COUNTEREXAMPLE`, 2 `NEGATION_PROVED`, 3 `BOTH`; required for `REFUTED`, otherwise nullable), `evidence_message` (the agent's explanation, preserved as received; it may contain inline Markdown), `source` (1 Aristotle, 2 you) and `source_name`, `filename`, `source_file`, `source_line`, `source_anchor`, `lean_code`, `description`, `artifact_paths` (the paths in the project of the files Aristotle linked to it, such as a counterexample's trace, as `download --artifact` takes them; empty when there are none), `coverage` (a proved property's [proof coverage](#proof-coverage): `percentage`, the share of the design's source its proofs use, from 0 to 100, to a tenth; `possibly_lower`, `true` when the actual share may be lower than `percentage`, an upper estimate; and `uncovered`, the main parts of the design it doesn't cover, as Markdown whose links are relative to the project's root, or `null` when not described; `null` for any other property, one not measured, and one this version can't read), `created_at`, `last_updated`. |
 
 The shapes are the SDK's pydantic models: a program can validate against them, or take their JSON Schema, as with
 `aristotlelib.results.TaskSnapshot.model_json_schema(mode="serialization")`, which names every key the output carries,

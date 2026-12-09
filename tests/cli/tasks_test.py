@@ -24,7 +24,7 @@ async def test_tasks_action_default():
 
     args = action.parser.parse_args(["project-123"])
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-123"
 
     mock_tasks = [
@@ -73,7 +73,7 @@ async def test_tasks_action_with_custom_limit():
 
     args = action.parser.parse_args(["project-123", "--limit", "25"])
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-123"
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
@@ -93,7 +93,7 @@ async def test_tasks_action_with_pagination_key():
 
     args = action.parser.parse_args(["project-123", "--pagination-key", "next-page-token"])
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-123"
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
@@ -113,7 +113,7 @@ async def test_tasks_action_with_empty_results():
 
     args = action.parser.parse_args(["project-empty"])
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-empty"
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
@@ -131,7 +131,7 @@ async def test_tasks_action_with_pagination_key_in_response():
 
     args = action.parser.parse_args(["project-123"])
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-123"
 
     mock_tasks = [
@@ -175,7 +175,7 @@ SHARED = [
 
 def _project_listing(tasks: list[AgentTask]) -> Mock:
     """A project of id ``project-123`` whose every listing is ``tasks``."""
-    project = Mock(spec=Project)
+    project = Mock(spec=Project, conversation=False)
     project.project_id = "project-123"
     project.get_tasks = AsyncMock(return_value=(tasks, None))
     return project
@@ -337,7 +337,7 @@ async def test_json_prints_the_records_and_keeps_the_pagination_key_on_stderr(ca
         description="Prove it",
         output_summary="Two of three proved.",
     )
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-123"
     mock_project.get_tasks = AsyncMock(return_value=([task], "next-page"))
 
@@ -374,7 +374,7 @@ async def test_the_table_shows_a_run_that_ended_complete_with_errors_as_the_web_
         )
         for number, status in enumerate([TaskStatus.COMPLETE_WITH_ERRORS, TaskStatus.COMPLETE, TaskStatus.FAILED])
     ]
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-123"
     mock_project.get_tasks = AsyncMock(return_value=(tasks, None))
 
@@ -390,7 +390,7 @@ async def test_json_with_no_tasks_is_an_empty_page(capsys):
     parser = argparse.ArgumentParser()
     action = TasksAction(parser.add_subparsers())
     action.add_action_arguments()
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-empty"
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 

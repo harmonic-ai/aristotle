@@ -16,16 +16,18 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Collection, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from aristotlelib import local_file_utils
+from aristotlelib import conversation, local_file_utils
 from aristotlelib.agent_task import TERMINAL_STATUSES, AgentTask, BudgetFailureReason, TaskStatus
 from aristotlelib.api_request import (
     AristotleAPIError,
     AristotleOutcomeUnknownError,
     AristotleProjectLimitError,
+    before_sending,
 )
 from aristotlelib.ci import statements
 from aristotlelib.ci.manifest import Kind, Manifest, RequestedProperty
@@ -35,7 +37,7 @@ from aristotlelib.declaration import Declaration
 from aristotlelib.event import EventType
 from aristotlelib.local_file_utils import archive_name
 from aristotlelib.printable import escape_controls
-from aristotlelib.project import AgentQuestionsSetting, Project, create_sent
+from aristotlelib.project import PROJECT_NOT_CREATED, AgentQuestionsSetting, Project, create_sent
 from aristotlelib.verilog import bundle as verilog_bundle
 
 logger = logging.getLogger("aristotle")
@@ -73,8 +75,9 @@ PROJECTS_SEARCHED_FOR_A_LOST_CREATE = 100
 LOST_CREATE_LOOKUPS = 3
 """How many times they are searched, POLL_INTERVAL_SECONDS apart; a create that timed out may still be running."""
 
-STARTED_STATUSES = [status for status in TaskStatus if status is not TaskStatus.UNKNOWN]
-"""A run's statuses once Aristotle has queued it; the run of a create that failed on the server is never queued."""
+STARTED_STATUSES = [status for status in TaskStatus if status not in (TaskStatus.UNKNOWN, TaskStatus.PAUSED)]
+"""A run's statuses once Aristotle has queued it; the run of a create that failed on the server is never queued. PAUSED
+is left out: no run of a listed project has it, and the list refuses a status it doesn't know."""
 
 MAX_FOCUS_FILES_IN_PROMPT = 100
 
@@ -268,8 +271,11 @@ def _filelist_instruction(scope_result: ScopeResult) -> str:
     )
 
 
-def build_prompt(scope_result: ScopeResult, extra_instructions: str | None = None) -> str:
-    """Compose the instruction sent to Aristotle for a CI run."""
+def build_prompt(
+    scope_result: ScopeResult, extra_instructions: str | None = None, as_conversation: bool = False
+) -> str:
+    """Compose the instruction sent to Aristotle for a CI run, which names the tool a conversation registers a
+    property with when the project is one (``as_conversation``)."""
     focus = scope_result.focus_files
     shown = focus[:MAX_FOCUS_FILES_IN_PROMPT]
     file_list = "\n".join(f"- {escape_controls(archive_name(p))}" for p in shown)
@@ -282,7 +288,8 @@ def build_prompt(scope_result: ScopeResult, extra_instructions: str | None = Non
         f"{file_list}\n\n"
         f"The complete list is also in {FOCUS_MANIFEST} at the top of the upload, one path per line.\n\n"
         "For each top-level module or function in scope, identify the properties that should "
-        "hold of it, register each one with add_spec_declaration, and prove it. Give every "
+        f"hold of it, register each one with {'add_property' if as_conversation else 'add_spec_declaration'}, "
+        "and prove it. Give every "
         "property a description in the terms of the original source language, so that an "
         "engineer who does not read formal proofs can tell what was checked. If a property "
         "does not hold, record a counterexample rather than weakening the statement.\n\n"
@@ -317,27 +324,51 @@ LEAN_STATEMENTS_INSTRUCTION = (
 the run is to leave as they are."""
 
 
-def _requested_property(requested: RequestedProperty) -> str:
+def property_uuid(property_id: str) -> str:
+    """The id a conversation registers the manifest's property ``property_id`` under: it takes only UUIDs."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"aristotle.toml#{property_id}"))
+
+
+def _requested_property(requested: RequestedProperty, as_conversation: bool) -> str:
     statement = _REQUESTED_STATEMENTS[requested.kind].format(requested.statement, requested.file)
-    listed = f"- id: {requested.id}\n  Property: " + statement.replace("\n", "\n    ")
+    listed = f"- id: {requested.id}\n"
+    if as_conversation:
+        listed += f"  lean_declaration_id: {property_uuid(requested.id)}\n"
+    listed += "  Property: " + statement.replace("\n", "\n    ")
     if requested.assumptions:
         listed += "\n  Assumptions: " + requested.assumptions.replace("\n", "\n    ")
     return listed
 
 
 def build_manifest_prompt(
-    manifest: Manifest, scope_result: ScopeResult, root: Path | None = None, read_only_files: Sequence[str] = ()
+    manifest: Manifest,
+    scope_result: ScopeResult,
+    root: Path | None = None,
+    read_only_files: Sequence[str] = (),
+    as_conversation: bool = False,
 ) -> str:
-    """Compose the instruction for a CI run that checks the manifest's properties, each under its own id, naming the
-    manifest by its path under ``root`` when it is there, else by its file name, and, for ``lean`` ones, the
-    ``read_only_files`` the run is to leave as they are, else each statement's file."""
-    listed = "\n".join(_requested_property(p) for p in manifest.properties)
+    """Compose the instruction for a CI run that checks the manifest's properties, each under its own id, or in a
+    conversation (``as_conversation``) under property_uuid's, naming the manifest by its path under ``root`` when it
+    is there, else by its file name, and, for ``lean`` ones, the ``read_only_files`` the run is to leave as they are,
+    else each statement's file."""
+    listed = "\n".join(_requested_property(p, as_conversation) for p in manifest.properties)
     lean = statements.lean_properties(manifest)
     files = list(read_only_files) or list(dict.fromkeys(p.file for p in lean if p.file is not None))
     named_files = ", ".join(files[:-1]) + f" and {files[-1]}" if len(files) > 1 else "".join(files)
     they_are = "they are" if len(files) > 1 else "it is"
     lean_instruction = f"{LEAN_STATEMENTS_INSTRUCTION.format(files=named_files, they_are=they_are)}\n\n" if lean else ""
     lean_answers = ", and for a Lean statement in the code alone" if lean else ""
+    if as_conversation:
+        register = (
+            "Register each one with add_property, under the lean_declaration_id listed with it, exactly as written."
+        )
+        others = "under ids of your own"
+    else:
+        register = (
+            'Register each one with add_spec_declaration as a property with source "user", using its id above, '
+            "exactly as written, as the declaration_id."
+        )
+        others = 'with source "agent" and ids not listed above'
     try:
         named = manifest.path.resolve().relative_to(root.resolve()).as_posix() if root else manifest.path.name
     except ValueError:
@@ -346,15 +377,14 @@ def build_manifest_prompt(
         "This is an automated verification run in a continuous integration pipeline. "
         "Check each of the following properties of this repository.\n\n"
         f"{listed}\n\n"
-        'Register each one with add_spec_declaration as a property with source "user", using its id above, exactly '
-        "as written, as the declaration_id. Then prove it, or show that it does not hold. A property's assumptions, "
+        f"{register} Then prove it, or show that it does not hold. A property's assumptions, "
         "where it lists any, settle questions the code doesn't: check the property under them. Do not rename, merge or "
         "split these properties, and do not weaken one to make it provable: if a property does not hold, record a "
         "counterexample. Give each a description in the terms of the original source language, so that an "
         "engineer who does not read formal proofs can tell what was checked.\n\n"
         f"{lean_instruction}"
-        'You may also register other properties that you find should hold, with source "agent" and ids not listed '
-        "above. They are reported as suggestions and do not affect the result.\n\n"
+        f"You may also register other properties that you find should hold, {others}. They are reported as "
+        "suggestions and do not affect the result.\n\n"
         "Nobody can reply to this run, so don't ask for a reply. If a property needs a decision only the user can "
         f"make, state the question in your summary and say that the answer goes in {named}, in the property's "
         f"statement or its assumptions, or in the code it concerns{lean_answers}, before the next run.\n\n"
@@ -370,6 +400,9 @@ class Package:
     summary: str
     """What goes up and what the run does with it, as ``2 files (543 bytes); checking 3 properties``."""
     prompt: str
+    """The instructions for a run with tasks."""
+    conversation_prompt: str
+    """The instructions for a run that is a conversation, which registers a property with another tool."""
     record: RunRecord | None = None
     """What a manifest run checks, which its prompt ends with; None for a run without a manifest."""
 
@@ -402,8 +435,9 @@ def package(
     extra_instructions: str | None = None,
     read_only_files: Sequence[str] = (),
 ) -> Package:
-    """Archive the upload to ``tarball_path`` and compose the run's instructions, as submit does; with ``manifest``,
-    they name the ``read_only_files`` its ``lean`` properties rely on and end with the run's record.
+    """Archive the upload to ``tarball_path`` and compose the run's instructions, as submit does, for either kind of
+    project; with ``manifest``, they name the ``read_only_files`` its ``lean`` properties rely on and end with the
+    run's record.
 
     Raise UnusableUploadError if nothing to verify could be archived, a file can't be read, or the archive is too large;
     RunnerError if a file couldn't be archived otherwise, as when one of the block's changed or went away after it was
@@ -426,16 +460,25 @@ def package(
         # From the archive, as a file changed since it was archived would make a record of the checkout describe code
         # the run never checks.
         record = RunRecord.of_upload(root, tarball_path, upload.uploaded, manifest)
-        prompt = f"{build_manifest_prompt(manifest, scope_result, root, read_only_files)}\n\n{record.prompt_ending}"
+        prompt, conversation_prompt = (
+            f"{build_manifest_prompt(manifest, scope_result, root, read_only_files, as_conversation)}\n\n"
+            f"{record.prompt_ending}"
+            for as_conversation in (False, True)
+        )
     else:
         focus = [p for p in scope_result.focus_files if p in in_upload]
         if not focus:
             raise UnusableUploadError("None of the files to verify could be uploaded; the warnings above say why.")
         doing = f"verifying {len(focus)}"
-        prompt = build_prompt(dataclasses.replace(scope_result, focus_files=focus), extra_instructions)
+        focused = dataclasses.replace(scope_result, focus_files=focus)
+        prompt, conversation_prompt = (
+            build_prompt(focused, extra_instructions, as_conversation) for as_conversation in (False, True)
+        )
 
     check_size(root, len(upload.uploaded), size)
-    return Package(summary=f"{uploading}; {doing}", prompt=prompt, record=record)
+    return Package(
+        summary=f"{uploading}; {doing}", prompt=prompt, conversation_prompt=conversation_prompt, record=record
+    )
 
 
 def check_size(root: Path, file_count: int, size: int) -> None:
@@ -505,8 +548,14 @@ async def submit(
     AristotleOutcomeUnknownError if a lost create's project is not found, or several are.
     """
     packaged = package(root, scope_result, tarball_path, manifest, extra_instructions, read_only_files)
+    # Where the account's new projects are conversations, the run is one, and its instructions say so. A run that
+    # checks a Lean statement isn't: a conversation takes no read-only files, and its properties have no Lean text.
+    # Asked once the upload is packed, so that what is wrong with the checkout shows first, without a request.
+    lean = manifest is not None and statements.lean_properties(manifest)
+    with before_sending(PROJECT_NOT_CREATED):
+        as_conversation = not (lean or read_only_files) and await conversation.conversations_enabled()
     logger.info(f"Uploading {packaged.summary}")
-    prompt = packaged.prompt
+    prompt = packaged.conversation_prompt if as_conversation else packaged.prompt
 
     upload_name = new_upload_name(root)
 
@@ -518,6 +567,7 @@ async def submit(
             # A CI run has nobody to answer questions.
             agent_questions_setting=AgentQuestionsSetting.DISABLED,
             read_only_files=read_only_files,
+            _conversation=as_conversation,
         )
 
     try:
@@ -969,6 +1019,10 @@ async def _poll(task: AgentTask, timeout_seconds: float, cancel_on_timeout: bool
         if task.status in TERMINAL_STATUSES:
             logger.info(f"Run finished: {task.status.name}")
             return task.status
+        if task.status == TaskStatus.PAUSED:
+            # Nothing runs until its owner resumes it, which nobody does here; its summary says why it paused.
+            logger.warning("Run paused: nothing runs until its owner resumes it or cancels it.")
+            return TaskStatus.OUT_OF_BUDGET
 
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1043,6 +1097,11 @@ async def fetch_prompt(task: AgentTask) -> str | None:
     return next((event.content for event in events if event.event_type == EventType.MESSAGE), None)
 
 
-async def fetch_declarations(project: Project) -> list[Declaration]:
-    """Fetch the run's declarations."""
-    return await project.get_declarations()
+async def fetch_declarations(project: Project, manifest: Manifest | None = None) -> list[Declaration]:
+    """Fetch the run's declarations, with each of ``manifest``'s properties that a conversation registered under
+    property_uuid's id back under its own."""
+    declarations = await project.get_declarations()
+    if manifest is None or not project.conversation:
+        return declarations
+    ids = {property_uuid(requested.id): requested.id for requested in manifest.properties}
+    return [d.model_copy(update={"declaration_id": ids.get(d.declaration_id, d.declaration_id)}) for d in declarations]

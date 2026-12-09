@@ -6,7 +6,7 @@ import json
 import logging
 import signal
 from contextlib import suppress
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
@@ -22,6 +22,7 @@ from aristotlelib.cli.command.show import ShowAction, broken_proofs_note, format
 from aristotlelib.cli.controller import main
 from aristotlelib.declaration import (
     Declaration,
+    DeclarationCoverage,
     DeclarationEvidence,
     DeclarationFailureReason,
     DeclarationSource,
@@ -99,7 +100,7 @@ async def test_show_action_with_completed_task():
 
     args = action.parser.parse_args(["project-123"])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "project-123"
 
     mock_task = Mock(spec=AgentTask)
@@ -245,7 +246,7 @@ async def test_show_action_no_tasks_found():
 
     args = action.parser.parse_args(["project-empty"])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "project-empty"
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
@@ -263,7 +264,7 @@ async def test_show_action_with_events_limit():
 
     args = action.parser.parse_args(["project-123", "--limit", "5"])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "project-123"
 
     mock_task = Mock(spec=AgentTask)
@@ -290,7 +291,7 @@ async def test_show_action_with_pagination_key():
 
     args = action.parser.parse_args(["project-123", "--limit", "10", "--pagination-key", "next-key"])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "project-123"
 
     mock_task = Mock(spec=AgentTask)
@@ -368,23 +369,58 @@ async def test_show_follows_the_counts_with_the_broken_proofs_note(properties, c
     ]
 
 
-@pytest.mark.parametrize(
-    ("task_status", "expected"),
-    [
-        (TaskStatus.COMPLETE, "1 proved · 1 refuted · 0 in progress"),
-        (TaskStatus.CANCELED, "0 proved · 1 refuted · 0 in progress · 1 unchecked"),
-        (TaskStatus.OUT_OF_BUDGET, "0 proved · 0 refuted · 0 in progress · 2 unchecked"),
-    ],
-)
-def test_format_property_counts_counts_what_aristotle_never_checked_as_unchecked(task_status, expected):
-    declarations = [
-        _property(DeclarationStatus.PROVED),
-        _property(DeclarationStatus.REFUTED, evidence=DeclarationEvidence.NEGATION_PROVED),
-    ]
-    task = _completed_task()
-    task.status = task_status
+def _measured(name: str, coverage: DeclarationCoverage | None) -> Declaration:
+    return _property(DeclarationStatus.PROVED).model_copy(
+        update={"declaration_id": f"p-{name}", "name": f"Spec.{name}", "coverage": coverage}
+    )
 
-    assert format_property_counts(declarations, [task]) == expected
+
+EXACT = DeclarationCoverage(percentage=100, possibly_lower=False)
+UPPER = DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered="The `rd_ptr` wrap in fifo.v.")
+
+
+async def test_show_lists_each_property_with_a_coverage_figure_after_the_counts(properties, caplog):
+    caplog.set_level(logging.INFO)
+    properties.return_value = [
+        _measured("Exact", EXACT),
+        _measured("Unmeasured", None),
+        _measured("Upper", UPPER),
+        _property(DeclarationStatus.REFUTED, evidence=DeclarationEvidence.COUNTEREXAMPLE),
+    ]
+    action = ShowAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    mock_task = _completed_task(task_id="task-789")
+
+    with (
+        patch("aristotlelib.cli.command.show.AgentTask.from_id", return_value=mock_task),
+        patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(mock_task)),
+    ):
+        await action.run_action(action.parser.parse_args(["project-123", "--task", "task-789"]))
+
+    assert caplog.messages[-2:] == [
+        "Properties: 3 proved · 1 refuted · 0 in progress",
+        "Proof coverage:\n  Spec.Exact: PROVED, 100%\n  Spec.Upper: PROVED, at most 85.4%",
+    ]
+    # What isn't covered is for `aristotle property`.
+    assert "rd_ptr" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("declarations", "listed"),
+    [
+        ([_measured("Unmeasured", None)], None),
+        ([_measured("a\tb", EXACT)], "  Spec.a\\tb: PROVED, 100%"),
+        ([_measured("Zero", DeclarationCoverage(percentage=0, possibly_lower=False))], "  Spec.Zero: PROVED, 0%"),
+    ],
+    ids=["no figure", "escaped name", "a measured 0%"],
+)
+def test_the_coverage_lines_name_each_property_as_the_table_does_and_none_without_a_figure(
+    declarations, listed, caplog
+):
+    with caplog.at_level(logging.INFO):
+        log_property_counts(declarations)
+
+    assert caplog.messages[1:] == ([] if listed is None else [f"Proof coverage:\n{listed}"])
 
 
 def test_format_property_counts_mentions_failures_only_when_there_are_some():
@@ -406,7 +442,7 @@ async def test_show_action_heads_the_display_with_property_counts(properties, ca
     action.add_action_arguments()
     args = action.parser.parse_args(["project-123"])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "project-123"
     mock_task = _completed_task()
     mock_project.get_tasks = AsyncMock(return_value=([mock_task], None))
@@ -420,7 +456,8 @@ async def test_show_action_heads_the_display_with_property_counts(properties, ca
     mock_task.show.assert_called_once()
 
 
-async def test_show_counts_the_proofs_a_canceled_task_left_unchecked(properties, caplog):
+@pytest.mark.parametrize("status", [TaskStatus.CANCELED, TaskStatus.FAILED, TaskStatus.OUT_OF_BUDGET])
+async def test_show_counts_the_verdicts_of_a_task_that_ended_early_as_reported(status, properties, caplog):
     caplog.set_level(logging.INFO)
     properties.return_value = [
         _property(DeclarationStatus.PROVED),
@@ -429,44 +466,12 @@ async def test_show_counts_the_proofs_a_canceled_task_left_unchecked(properties,
     action = ShowAction(argparse.ArgumentParser().add_subparsers())
     action.add_action_arguments()
     task = _completed_task()
-    task.status = TaskStatus.CANCELED
+    task.status = status
 
     with patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(task)):
         await action.run_action(action.parser.parse_args(["project-123"]))
 
-    assert "Properties: 0 proved · 1 refuted · 0 in progress · 1 unchecked" in caplog.messages
-
-
-@pytest.mark.parametrize(
-    ("first", "expected"),
-    [
-        (TaskStatus.COMPLETE, "Properties: 1 proved · 1 refuted · 0 in progress"),
-        (TaskStatus.CANCELED, "Properties: 0 proved · 1 refuted · 0 in progress · 1 unchecked"),
-    ],
-    ids=["set by a task that finished", "set by a cancelled task"],
-)
-async def test_show_judges_the_verdicts_before_a_cancelled_follow_up_by_the_task_that_set_them(
-    properties, caplog, first: TaskStatus, expected: str
-):
-    caplog.set_level(logging.INFO)
-    properties.return_value = [
-        _property(DeclarationStatus.PROVED),
-        _property(DeclarationStatus.REFUTED, evidence=DeclarationEvidence.NEGATION_PROVED),
-    ]
-    action = ShowAction(argparse.ArgumentParser().add_subparsers())
-    action.add_action_arguments()
-    setter = _completed_task(task_id="task-first")
-    setter.status = first
-    follow_up = _completed_task()
-    follow_up.status = TaskStatus.CANCELED
-    follow_up.created_at = datetime.now() + timedelta(minutes=25)
-
-    with patch(
-        "aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(follow_up, earlier=[setter])
-    ):
-        await action.run_action(action.parser.parse_args(["project-123"]))
-
-    assert expected in caplog.messages
+    assert "Properties: 1 proved · 1 refuted · 0 in progress" in caplog.messages
 
 
 async def test_show_task_counts_by_the_latest_task_whose_end_the_properties_stand_at(properties, caplog):
@@ -484,7 +489,7 @@ async def test_show_task_counts_by_the_latest_task_whose_end_the_properties_stan
     ):
         await action.run_action(action.parser.parse_args(["project-123", "--task", "task-old"]))
 
-    assert "Properties: 0 proved · 0 refuted · 0 in progress · 1 unchecked" in caplog.messages
+    assert "Properties: 1 proved · 0 refuted · 0 in progress" in caplog.messages
     older.show.assert_awaited_once()
 
 
@@ -508,8 +513,6 @@ async def test_show_counts_the_properties_only_once_the_latest_task_has_ended(ar
     older = _completed_task(task_id="task-old")
     latest = _completed_task(task_id="task-new")
     latest.status = latest_status
-    # After the verdicts, so judging them would list the project's tasks.
-    latest.created_at = datetime.now() + timedelta(minutes=25)
     shown = older if argv else latest
     shown.show = AsyncMock(side_effect=lambda **kwargs: logging.info("(the task)"))
     project = _project_with(latest, earlier=[older])
@@ -520,7 +523,7 @@ async def test_show_counts_the_properties_only_once_the_latest_task_has_ended(ar
     ):
         assert await action.run_action(action.parser.parse_args(["project-123", *argv])) is None
 
-    # The counts of those asked for and the broken-proofs note wait too, and no tasks are listed to judge them by.
+    # The counts of those asked for and the broken-proofs note wait too.
     assert caplog.messages == [
         "Properties: no counts until the project's latest task has ended, since it may still change them.",
         "(the task)",
@@ -535,7 +538,7 @@ async def test_a_project_without_properties_gets_no_counts_line(status, properti
     parser = argparse.ArgumentParser()
     action = ShowAction(parser.add_subparsers())
     action.add_action_arguments()
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "project-123"
     mock_task = _completed_task()
     mock_task.status = status
@@ -579,7 +582,7 @@ async def test_property_counts_are_logged_before_the_task_display(properties, ca
     action.add_action_arguments()
     args = action.parser.parse_args(["project-123"])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "project-123"
     mock_task = _completed_task()
     # Records whether the counts line was logged before the task display ran.
@@ -635,7 +638,7 @@ async def test_show_action_still_shows_the_task_when_counts_are_unavailable(prop
     action.add_action_arguments()
     args = action.parser.parse_args(["project-123"])
 
-    mock_project = Mock(spec=Project, description=None)
+    mock_project = Mock(spec=Project, conversation=False, description=None)
     mock_project.project_id = "project-123"
     mock_task = _completed_task()
     mock_project.get_tasks = AsyncMock(return_value=([mock_task], None))
@@ -735,8 +738,7 @@ def _get_them(destination: str = SPACED) -> str:
     [
         (TaskStatus.COMPLETE, "1 proved · 1 refuted · 0 in progress", 0),
         (TaskStatus.COMPLETE_WITH_ERRORS, "1 proved · 1 refuted · 0 in progress", 1),
-        # The counts stand as the task's end left them checked.
-        (TaskStatus.OUT_OF_BUDGET, "0 proved · 0 refuted · 0 in progress · 2 unchecked", 1),
+        (TaskStatus.OUT_OF_BUDGET, "1 proved · 1 refuted · 0 in progress", 1),
     ],
     ids=["complete", "review suggested", "out of budget"],
 )
@@ -1080,12 +1082,12 @@ def _project_with(
     return project
 
 
-async def _show_json(argv: list[str], task: AgentTask | None, events=None, pagination_key=None, earlier=None):
+async def _show_json(argv: list[str], task: AgentTask | None, events=None, pagination_key=None):
     parser = argparse.ArgumentParser()
     action = ShowAction(parser.add_subparsers())
     action.add_action_arguments()
     with (
-        patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(task, earlier=earlier)),
+        patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(task)),
         patch.object(AgentTask, "get_events", AsyncMock(return_value=(events or [], pagination_key))) as get_events,
         patch.object(AgentTask, "wait_for_completion", AsyncMock(return_value=[])) as wait,
         patch.object(AgentTask, "show", AsyncMock()) as shown,
@@ -1098,7 +1100,9 @@ async def test_json_prints_a_running_task_without_waiting_for_it(properties, cap
     counterexample = _property(DeclarationStatus.REFUTED, evidence=DeclarationEvidence.COUNTEREXAMPLE).model_copy(
         update={"artifact_paths": ["sim/cex.vcd", "sim/cex_tb.sv"]}
     )
-    properties.return_value = [_property(DeclarationStatus.PROVED), counterexample]
+    measured = DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered="The `rd_ptr` wrap in fifo.v.")
+    proved = _property(DeclarationStatus.PROVED).model_copy(update={"coverage": measured})
+    properties.return_value = [proved, counterexample]
     events = [_event("e3", 3), _event("e2", 2), _event("e1", 1)]
 
     code, get_events, wait, shown = await _show_json([], _real_task(TaskStatus.IN_PROGRESS), events)
@@ -1121,12 +1125,12 @@ async def test_json_prints_a_running_task_without_waiting_for_it(properties, cap
             "failure_reason": None,
             "evidence": None,
             "evidence_message": None,
-            "unchecked": False,
             "status_name": "PROVED",
             "failure_reason_name": None,
             "source": 1,
             "source_name": "AGENT",
             "artifact_paths": [],
+            "coverage": {"percentage": 85.4, "possibly_lower": True, "uncovered": "The `rd_ptr` wrap in fifo.v."},
             "outcome": "proved",
         },
         {
@@ -1136,38 +1140,14 @@ async def test_json_prints_a_running_task_without_waiting_for_it(properties, cap
             "failure_reason": None,
             "evidence": 1,
             "evidence_message": None,
-            "unchecked": False,
             "status_name": "REFUTED",
             "failure_reason_name": None,
             "source": 1,
             "source_name": "AGENT",
             "artifact_paths": ["sim/cex.vcd", "sim/cex_tb.sv"],
+            "coverage": None,
             "outcome": "refuted",
         },
-    ]
-
-
-async def test_json_flags_as_unchecked_only_the_verdicts_the_task_that_ended_unchecked_set(properties, capsys):
-    # The cancelled task was created at 12:00, after one that finished at 10:00: the first proof is the earlier task's,
-    # the second its own.
-    first = _real_task(TaskStatus.COMPLETE).model_copy(
-        update={"agent_task_id": "task-123", "created_at": datetime(2026, 9, 1, 10, 0)}
-    )
-    earlier, own = (
-        _property(DeclarationStatus.PROVED).model_copy(
-            update={"declaration_id": f"p-{name}", "name": f"Spec.{name}", "last_updated": datetime(2026, 9, 1, *time)}
-        )
-        for name, time in (("Earlier", (11, 0)), ("Own", (12, 30)))
-    )
-    properties.return_value = [own, earlier]
-
-    await _show_json([], _real_task(TaskStatus.CANCELED), earlier=[first])
-
-    snapshot = json.loads(capsys.readouterr().out)
-    assert snapshot["property_counts"]["proved"] == snapshot["property_counts"]["unchecked"] == 1
-    assert [(p["name"], p["unchecked"]) for p in snapshot["properties"]] == [
-        ("Spec.Own", True),
-        ("Spec.Earlier", False),
     ]
 
 
@@ -1192,7 +1172,6 @@ async def test_json_for_an_idle_task_has_no_events_unless_a_limit_asks(capsys):
         "proved": 0,
         "in_progress": 0,
         "unresolved": 0,
-        "unchecked": 0,
         "refuted": 0,
     }
 
@@ -1244,7 +1223,7 @@ async def test_json_counts_and_properties_are_null_when_they_cannot_be_fetched(p
     ids=["a later task runs", "the latest task can't be fetched"],
 )
 async def test_json_for_an_older_task_counts_by_the_latest_one(latest, listed, code, properties, capsys):
-    # The properties stand as the latest task left them; when it can't be fetched, they can't be judged.
+    # The properties stand as the latest task left them; when it can't be fetched, they aren't given.
     properties.return_value = [_property(DeclarationStatus.PROVED)]
     action = ShowAction(argparse.ArgumentParser().add_subparsers())
     action.add_action_arguments()
@@ -1259,7 +1238,7 @@ async def test_json_for_an_older_task_counts_by_the_latest_one(latest, listed, c
     assert exit_code == code
     snapshot = json.loads(capsys.readouterr().out)
     assert snapshot["task"]["status"] == "COMPLETE"
-    # The counts wait for the latest task, running or unknown; the properties are judged only once it is known.
+    # The counts wait for the latest task, running or unknown; the properties are given only once it is known.
     assert (snapshot["property_counts"], snapshot["requested_counts"]) == (None, None)
     assert (None if snapshot["properties"] is None else len(snapshot["properties"])) == listed
     # A project that can't be fetched is null, and its page is still named.
@@ -2586,7 +2565,7 @@ def test_the_counts_add_the_ones_you_asked_for_when_aristotle_suggested_others(s
     ]
 
     with caplog.at_level(logging.INFO):
-        log_property_counts(properties, ())
+        log_property_counts(properties)
 
     assert caplog.messages == ["Properties: 2 proved · 0 refuted · 0 in progress", *([asked] if asked else [])]
 
@@ -2663,123 +2642,6 @@ async def test_a_resume_command_cut_short_in_its_wait_has_the_projects_run_as_th
     assert (snapshot["project"]["status_name"], snapshot["project"]["latest_run_status"]) == ("RUNNING", "IN_PROGRESS")
 
 
-DOWN = AristotleAPIError("Service unavailable", status_code=503)
-
-
-def _project_whose_earlier_tasks_cannot_be_listed(task: AgentTask) -> MockableProject:
-    """A project whose latest task is ``task``, where listing the tasks before it fails."""
-    project = _project_with(task)
-    project.get_tasks = AsyncMock(side_effect=lambda limit, **kwargs: ([task], None) if limit == 1 else _raise(DOWN))
-    return project
-
-
-def _raise(error: Exception):
-    raise error
-
-
-def _proof_before(task: AgentTask) -> Declaration:
-    """A proof updated an hour before ``task`` was created, so another task set it."""
-    return _property(DeclarationStatus.PROVED).model_copy(update={"last_updated": task.created_at - timedelta(hours=1)})
-
-
-async def test_json_nulls_the_counts_and_exits_3_when_the_tasks_that_set_them_cannot_be_listed(
-    properties, capsys, caplog
-):
-    caplog.set_level(logging.INFO)
-    task = _real_task(TaskStatus.COMPLETE)
-    properties.return_value = [_proof_before(task)]
-    action = ShowAction(argparse.ArgumentParser().add_subparsers())
-    action.add_action_arguments()
-
-    with (
-        patch(
-            "aristotlelib.cli.command.show.Project.from_id",
-            return_value=_project_whose_earlier_tasks_cannot_be_listed(task),
-        ),
-        patch.object(AgentTask, "get_events", AsyncMock(return_value=([], None))),
-    ):
-        code = await action.run_action(action.parser.parse_args(["project-123", "--json"]))
-
-    assert code == EXIT_INFRASTRUCTURE_ERROR
-    snapshot = json.loads(capsys.readouterr().out)
-    assert snapshot["task"]["status"] == "COMPLETE"
-    # The result keeps its shape, with every count and the properties null.
-    assert list(snapshot) == [
-        "project_id",
-        "project",
-        "task",
-        "web_url",
-        "events",
-        "result_path",
-        "property_counts",
-        "requested_counts",
-        "properties",
-    ]
-    assert (snapshot["property_counts"], snapshot["requested_counts"], snapshot["properties"]) == (None, None, None)
-    assert "`property_counts`, `requested_counts` and `properties` are null" in caplog.text
-    assert "aristotle show project-123 --json" in caplog.text
-
-
-async def test_the_counts_line_warns_when_the_tasks_that_set_them_cannot_be_listed(properties, caplog):
-    caplog.set_level(logging.INFO)
-    task = _completed_task()
-    task.created_at = datetime.now()
-    properties.return_value = [_proof_before(task)]
-    action = ShowAction(argparse.ArgumentParser().add_subparsers())
-    action.add_action_arguments()
-
-    with patch(
-        "aristotlelib.cli.command.show.Project.from_id",
-        return_value=_project_whose_earlier_tasks_cannot_be_listed(task),
-    ):
-        assert await action.run_action(action.parser.parse_args(["project-123"])) is None
-
-    assert any("couldn't all be listed" in m and "may count as checked" in m for m in caplog.messages)
-    assert "Properties: 1 proved · 0 refuted · 0 in progress" in caplog.messages
-
-
-async def test_a_resumed_wait_saves_the_files_before_it_reports_properties_it_couldnt_judge(
-    properties, tmp_path, capsys, caplog
-):
-    caplog.set_level(logging.INFO)
-    destination = str(tmp_path / "out") + "/"
-    saved = tmp_path / "out" / "project-123-aristotle.tar.gz"
-    get_files = AsyncMock(return_value=saved)
-    task = _real_task(TaskStatus.IN_PROGRESS)
-    properties.return_value = [_proof_before(task)]
-    project = _project_whose_earlier_tasks_cannot_be_listed(task)
-    project.get_files = get_files
-    action = ShowAction(argparse.ArgumentParser().add_subparsers())
-    action.add_action_arguments()
-
-    async def finish(
-        num_events: int = 3,
-        interactive: bool = True,
-        stop_on_questions: bool = False,
-        title=None,
-        carry_on=None,
-        resume=None,
-    ) -> list:
-        task.status = TaskStatus.COMPLETE
-        return []
-
-    with (
-        patch("aristotlelib.cli.command.show.Project.from_id", return_value=project),
-        patch.object(AgentTask, "wait_for_completion", AsyncMock(side_effect=finish)),
-        patch.object(AgentTask, "get_events", AsyncMock(return_value=([], None))),
-    ):
-        args = action.parser.parse_args(["project-123", "--non-interactive", "--destination", destination])
-        assert action.preflight(args) is None
-        code = await action.run_action(args)
-
-    assert code == EXIT_INFRASTRUCTURE_ERROR
-    get_files.assert_awaited_once_with(destination=destination)
-    saved_at = caplog.messages.index(f"Saved the project's files to {saved}")
-    assert any("couldn't be listed" in m for m in caplog.messages[saved_at + 1 :])
-    snapshot = json.loads(capsys.readouterr().out)
-    assert (snapshot["property_counts"], snapshot["requested_counts"], snapshot["properties"]) == (None, None, None)
-
-
 @pytest.mark.parametrize(
     ("status_code", "hint"),
     [
@@ -2839,7 +2701,7 @@ async def test_show_of_a_task_that_ended_badly_names_the_command_that_resumes_it
     action.add_action_arguments()
     task = _completed_task()
     task.status = status
-    project = Mock(spec=Project, description=None)
+    project = Mock(spec=Project, conversation=False, description=None)
     project.project_id = "project-123"
     project.get_tasks = AsyncMock(return_value=([task], None))
 
@@ -2860,7 +2722,7 @@ async def test_show_of_a_task_billing_stopped_says_so_and_when_to_resume_it(capl
     task = _completed_task()
     task.status = TaskStatus.OUT_OF_BUDGET
     task.budget_failure_reason = BudgetFailureReason.TRIAL_CREDIT_CONCURRENCY_LIMIT
-    project = Mock(spec=Project, description=None)
+    project = Mock(spec=Project, conversation=False, description=None)
     project.project_id = "project-123"
     project.get_tasks = AsyncMock(return_value=([task], None))
 
@@ -2884,7 +2746,9 @@ async def test_show_wait_of_a_task_that_ended_badly_resumes_it_saving_where_it_w
     action.add_action_arguments()
     task = _completed_task()
     task.status = TaskStatus.CANCELED
-    project = Mock(spec=Project, description=None, has_files=False, latest_run_status=TaskStatus.CANCELED)
+    project = Mock(
+        spec=Project, conversation=False, description=None, has_files=False, latest_run_status=TaskStatus.CANCELED
+    )
     project.project_id = "project-123"
     project.get_tasks = AsyncMock(return_value=([task], None))
 
@@ -2909,7 +2773,7 @@ async def test_show_task_of_a_shared_project_fetches_no_latest_task_for_a_comman
     task = _completed_task()
     task.status = TaskStatus.FAILED
     task.read_only = True
-    project = Mock(spec=Project, description=None)
+    project = Mock(spec=Project, conversation=False, description=None)
     project.project_id = "project-123"
     project.get_tasks = AsyncMock(side_effect=AristotleAPIError("bad gateway", status_code=502))
 
@@ -2935,7 +2799,7 @@ async def test_show_task_offers_continue_only_for_the_projects_latest_task(lates
     action.add_action_arguments()
     task = _completed_task()
     task.status = TaskStatus.FAILED
-    project = Mock(spec=Project, description=None)
+    project = Mock(spec=Project, conversation=False, description=None)
     project.project_id = "project-123"
     if latest_id is None:
         project.get_tasks = AsyncMock(side_effect=AristotleAPIError("bad gateway", status_code=502))

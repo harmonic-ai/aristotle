@@ -3,6 +3,7 @@
 import asyncio
 import html
 import html.entities
+import logging
 import re
 import time
 import uuid
@@ -14,6 +15,8 @@ import pydantic
 from aristotlelib import api_request
 from aristotlelib.aristotle_object import SafeIntEnum
 from aristotlelib.date_utils import UTCDatetime
+
+logger = logging.getLogger("aristotle")
 
 MAX_PAGE_SIZE = 100
 
@@ -86,6 +89,19 @@ class DeclarationFailureReason(SafeIntEnum):
     STATEMENT_CHECK_FAILED = 7  # Its Lean statement didn't build when its run ended; failure_message has the error.
 
 
+class DeclarationCoverage(pydantic.BaseModel):
+    """How much of the design a proved property's proofs use, as Aristotle last measured them."""
+
+    percentage: float
+    """The share of the design's source the proofs use, from 0 to 100, to a tenth: an upper estimate."""
+    possibly_lower: bool
+    """Whether the actual share may be lower than :attr:`percentage`, as when the measurement couldn't trace part of
+    what it counts to a part of the design."""
+    uncovered: str | None = None
+    """The main parts of the design the property doesn't cover, as Markdown whose links are relative to the project's
+    root; null when not described."""
+
+
 class Declaration(pydantic.BaseModel):
     """A property or definition registered against a project."""
 
@@ -117,8 +133,14 @@ class Declaration(pydantic.BaseModel):
     """Plain text; the server's HTML escaping is undone on validation."""
     artifact_paths: list[str] = []
     """Paths in the project of the files Aristotle linked to it, such as a counterexample's trace; a null reads as []."""
+    coverage: DeclarationCoverage | None = None
+    """The proof coverage of a proved property, as the web app shows it; null for any other, when it wasn't measured,
+    and from a server that doesn't send it."""
     created_at: UTCDatetime
     last_updated: UTCDatetime
+    # The first and last line, 1-based, of the declaration in ``filename`` that states a conversation's property in Lean,
+    # which the project gives instead of ``lean_code``; None for any other.
+    _lean_lines: tuple[int, int] | None = pydantic.PrivateAttr(default=None)
 
     @pydantic.model_validator(mode="before")
     @classmethod
@@ -183,6 +205,18 @@ class Declaration(pydantic.BaseModel):
     def _no_artifacts_for_null(cls, value: Any) -> Any:
         """A null list of artifacts as an empty one."""
         return [] if value is None else value
+
+    @pydantic.field_validator("coverage", mode="wrap")
+    @classmethod
+    def _unreadable_coverage_as_none(
+        cls, value: Any, handler: pydantic.ValidatorFunctionWrapHandler
+    ) -> DeclarationCoverage | None:
+        """A coverage this version can't read as none, so that the declaration, and every listing of it, still reads."""
+        try:
+            return handler(value)
+        except pydantic.ValidationError as e:
+            logger.debug(f"Reading an unreadable coverage as none: {e}")
+            return None
 
     @classmethod
     async def list_for_project(

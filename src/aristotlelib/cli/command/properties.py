@@ -3,23 +3,24 @@ import logging
 import os
 import re
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
-from aristotlelib.agent_task import AgentTask
 from aristotlelib.api_request import AristotleAPIError, _IntermediaryError
 from aristotlelib.ci.results import FAILURE_REASON_LABELS, refuted
 from aristotlelib.cli.api_action import (
     PROJECT_REFERENCE_HELP,
     APIAction,
-    fetch_tasks,
     print_json,
+    project_from_reference,
 )
 from aristotlelib.cli.table import (
     ELLIPSIS,
     LEAST_WIDTH,
     cell_text,
+    display_width,
     fit_widths,
     print_rows,
+    row_text,
     terminal_width,
     unfit_width,
 )
@@ -33,8 +34,7 @@ from aristotlelib.declaration import (
 )
 from aristotlelib.exit_codes import EXIT_NOT_FOUND
 from aristotlelib.printable import escape_controls
-from aristotlelib.project import Project
-from aristotlelib.results import DeclarationPage, DeclarationRecord, unchecked
+from aristotlelib.results import DeclarationPage, DeclarationRecord
 
 #: The outcome words --status takes, as the table shows them, and the statuses each covers; PROVED and IN_PROGRESS
 #: are words and status names both. NOT_VERIFIED is the old name for UNRESOLVED, still taken but no longer listed.
@@ -90,23 +90,18 @@ OUTCOME_LABELS = {
 }
 
 
-def status_label(declaration: Declaration, tasks: Sequence[AgentTask], short: bool = False) -> str:
-    """The outcome the status comes to, with why a property is unresolved, and "unchecked"
-    for a verdict the project's ``tasks`` show Aristotle never checked (``short`` to fit the table); "-" for a
+def status_label(declaration: Declaration, short: bool = False) -> str:
+    """The outcome the status comes to, with why a property is unresolved (``short`` to fit the table); "-" for a
     definition, as on the web."""
     if declaration.declaration_type != DeclarationType.PROPERTY:
         # The API reports every definition as IN_PROGRESS forever; status is proof progress.
         return "-"
     label = OUTCOME_LABELS.get(declaration.status, declaration.status.name)
-    details = []
     if declaration.status == DeclarationStatus.FAILED and (reason := declaration.failure_reason) is not None:
         reason_label = SHORT_FAILURE_REASONS.get(reason) if short else None
-        details.append(reason_label or FAILURE_REASON_LABELS.get(reason) or reason.name.lower().replace("_", " "))
-    elif unchecked(declaration, tasks):
-        details.append(
-            "unchecked" if short else "unchecked: the task that last updated it ended before Aristotle checked it"
-        )
-    return f"{label} ({', '.join(details)})" if details else label
+        detail = reason_label or FAILURE_REASON_LABELS.get(reason) or reason.name.lower().replace("_", " ")
+        return f"{label} ({detail})"
+    return label
 
 
 def evidence_label(declaration: Declaration) -> str:
@@ -118,6 +113,15 @@ def evidence_label(declaration: Declaration) -> str:
     ):
         return declaration.evidence.name
     return "-"
+
+
+def coverage_label(declaration: Declaration) -> str:
+    """The share of the design its proofs use, as ``85.4%``, or ``at most 85.4%`` where the actual share may be lower;
+    "-" without a figure."""
+    if declaration.coverage is None:
+        return "-"
+    shown = f"{declaration.coverage.percentage:g}%"
+    return f"at most {shown}" if declaration.coverage.possibly_lower else shown
 
 
 def location_label(declaration: Declaration) -> str:
@@ -240,6 +244,38 @@ def fitted_names(names: list[str], width: int) -> list[str]:
     return shown
 
 
+class Layout(NamedTuple):
+    """A table as print_rows() prints it: its names and locations as shown, its columns' widths, and whether its rows
+    fit the terminal."""
+
+    names: list[str]
+    locations: list[str]
+    widths: list[int]
+    fits: bool
+
+
+def table_layout(headers: Sequence[str], values: Sequence[list[str]], columns: int | None) -> Layout:
+    """The table of ``values`` under ``headers``, names first and locations last, at a terminal ``columns`` wide;
+    piped, with ``columns`` None, every value whole."""
+    names, locations = values[0], values[-1]
+    last = len(headers) - 1
+    natural = [max(len(header), *map(len, column)) for header, column in zip(headers, values)]
+    widths = fit_widths(natural, cuttable={0, last}, columns=columns)
+    if columns is None:
+        return Layout(names, locations, widths, fits=True)
+    # The name column takes what the names need once each is told apart, and the locations fit what's left. A table
+    # that can't fit with names in full first tries them at the floor, where a namespace cut may need less.
+    unfit = sum(widths) + len(widths) > columns
+    shown = fitted_names(names, min(widths[0], LEAST_WIDTH) if unfit else widths[0])
+    widths = fit_widths([max(len(headers[0]), *map(len, shown)), *natural[1:]], cuttable={last}, columns=columns)
+    fits = sum(widths) + len(widths) <= columns
+    if not fits:
+        # Rows that wrap anyway keep as much of each name as of each location.
+        shown = fitted_names(names, max(widths[0], unfit_width(natural[0])))
+        widths[0] = max(len(headers[0]), *map(len, shown))
+    return Layout(shown, [shown_location(location, widths[last]) for location in locations], widths, fits)
+
+
 def _statuses(args: argparse.Namespace) -> set[DeclarationStatus]:
     """The --status filters; empty for ALL, the default."""
     if not args.status or "ALL" in args.status:
@@ -323,9 +359,11 @@ class PropertiesAction(APIAction):
         sort_key, newest_first = SORT_KEYS[args.sort]
         limit = DEFAULT_LIMIT if args.limit is None else args.limit
 
-        args.project_id = await Project.resolve_id(args.project_id)
+        project = await project_from_reference(args.project_id)
+        args.project_id = project.project_id
         try:
-            everything = await Declaration.list_all_for_project(args.project_id, declaration_type=kind)
+            # A conversation states its own, and lists none it has from its time as a project with tasks.
+            everything = await project.get_declarations(kind)
         except AristotleAPIError as e:
             if not project_not_found(e):
                 raise
@@ -342,55 +380,59 @@ class PropertiesAction(APIAction):
         declarations = matches[:limit]
         hidden = len(matches) - len(declarations)
 
-        # Only properties have verdicts. JSON states `unchecked` for each, so it fails rather than guess without tasks.
-        tasks = (
-            await fetch_tasks(args.project_id, declarations, strict=args.json)
-            if kind == DeclarationType.PROPERTY
-            else []
-        )
         if args.json:
-            records = [DeclarationRecord.of(declaration, tasks) for declaration in declarations]
+            records = [DeclarationRecord.of(declaration) for declaration in declarations]
             print_json(DeclarationPage(project_id=args.project_id, declarations=records, pagination_key=None))
         elif not declarations:
             noun = "properties" if kind == DeclarationType.PROPERTY else "definitions"
             logging.info(f"No {noun} found.")
             return
         else:
-            if self._print_table(declarations, tasks):
+            shortened, left_out = self._print_table(declarations)
+            if shortened:
                 logging.info(
                     "\nSome names are shortened to fit the terminal. `aristotle property` takes them as shown, and "
                     "piped output and --json print them in full."
+                )
+            if left_out:
+                logging.info(
+                    "\nThe terminal is too narrow for the COVERAGE column. A wider one shows it, as do "
+                    "`aristotle property`, piped output and --json."
                 )
 
         if hidden:
             logging.info(f"\n{hidden} more not shown. Raise --limit to see more.")
 
     @staticmethod
-    def _print_table(declarations: list[Declaration], tasks: Sequence[AgentTask]) -> bool:
-        """Print the table, with the verdicts the project's ``tasks`` show Aristotle never checked marked; return
-        whether a name was shortened to fit the terminal."""
+    def _print_table(declarations: list[Declaration]) -> tuple[bool, bool]:
+        """Print the table; return whether a name was shortened to fit the terminal, and whether the coverage column was
+        left out for want of room."""
         names = [name_text(declaration.name) for declaration in declarations]
-        statuses = [status_label(declaration, tasks, short=True) for declaration in declarations]
+        statuses = [status_label(declaration, short=True) for declaration in declarations]
         evidence = [evidence_label(declaration) for declaration in declarations]
         authors = [created_by_label(declaration) for declaration in declarations]
         updated = [format_relative_time(declaration.last_updated) for declaration in declarations]
         locations = [cell_text(location_label(declaration)) for declaration in declarations]
-        headers = ("NAME", "STATUS", "EVIDENCE", "CREATED BY", "UPDATED", "LOCATION")
+        headers = ["NAME", "STATUS", "EVIDENCE", "CREATED BY", "UPDATED", "LOCATION"]
         values = [names, statuses, evidence, authors, updated, locations]
-        natural = [max(len(header), *map(len, column)) for header, column in zip(headers, values)]
         columns = terminal_width()
-        widths = fit_widths(natural, cuttable={0, 5}, columns=columns)
-        shown, cut_locations = names, locations
-        if columns is not None:
-            # The name column takes what the names need once each is told apart, and the locations fit what's left. A
-            # table that can't fit with names in full first tries them at the floor, where a namespace cut may need less.
-            unfit = sum(widths) + len(widths) > columns
-            shown = fitted_names(names, min(widths[0], LEAST_WIDTH) if unfit else widths[0])
-            widths = fit_widths([max(len(headers[0]), *map(len, shown)), *natural[1:]], cuttable={5}, columns=columns)
-            if sum(widths) + len(widths) > columns:
-                # Rows that wrap anyway keep as much of each name as of each location.
-                shown = fitted_names(names, max(widths[0], unfit_width(natural[0])))
-                widths[0] = max(len(headers[0]), *map(len, shown))
-            cut_locations = [shown_location(location, widths[5]) for location in locations]
-        print_rows(headers, zip(shown, *values[1:5], cut_locations), widths)
-        return shown != names
+        layout = table_layout(headers, values, columns)
+        left_out = False
+        # Only when a listed property has a figure, as most projects measure none.
+        if any(declaration.coverage is not None for declaration in declarations):
+            covered_headers = [*headers[:2], "COVERAGE", *headers[2:]]
+            covered_values = [*values[:2], [coverage_label(declaration) for declaration in declarations], *values[2:]]
+            with_figures = table_layout(covered_headers, covered_values, columns)
+            rows = [covered_headers, *zip(with_figures.names, *covered_values[1:-1], with_figures.locations)]
+            # As the terminal shows them, where a wide character takes two of its columns.
+            rows_fit = columns is None or all(
+                display_width(row_text(row, with_figures.widths)) < columns for row in rows
+            )
+            # Beside the status, where the whole table fits with it and it shortens no name or location.
+            shown_alike = (with_figures.names, with_figures.locations) == (layout.names, layout.locations)
+            if with_figures.fits and rows_fit and shown_alike:
+                headers, values, layout = covered_headers, covered_values, with_figures
+            else:
+                left_out = True
+        print_rows(headers, zip(layout.names, *values[1:-1], layout.locations), layout.widths)
+        return layout.names != names, left_out

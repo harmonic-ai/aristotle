@@ -14,7 +14,7 @@ import socket
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -26,6 +26,7 @@ from aristotlelib import api_request, credentials
 from aristotlelib.cli import api_action
 from aristotlelib.cli.controller import _AfterStdoutHandler
 from aristotlelib.cli.version import get_version
+from aristotlelib.conversation import Conversation
 
 UNREACHABLE_HOST = "192.0.2.1"
 """An address in TEST-NET-1, reserved for documentation, which reaches no computer."""
@@ -331,6 +332,18 @@ def interrupt_handlers() -> Iterator[None]:
     finally:
         for sig, handler in previous:
             signal.signal(sig, handler)
+
+
+@pytest.fixture(autouse=True)
+def projects_with_tasks() -> Generator[None, None, None]:
+    """An account whose projects all have tasks, on a server that offers no conversations, so a test that serves a
+    command's requests in order needn't serve the ones that ask for them: a create's question whether a new project is
+    one, and the list of them that `list` and a lookup read. The tests of conversations override it."""
+    with (
+        patch("aristotlelib.conversation.conversations_enabled", AsyncMock(return_value=False)),
+        patch.object(Conversation, "list_projects", AsyncMock(return_value=None)),
+    ):
+        yield
 
 
 @pytest.fixture

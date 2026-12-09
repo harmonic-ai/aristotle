@@ -21,6 +21,7 @@ from urllib.parse import quote, urlencode
 
 import httpx
 import pydantic
+from typing_extensions import Self
 
 from aristotlelib import api_request, local_file_utils
 from aristotlelib.agent_task import AgentTask, TaskStatus
@@ -920,17 +921,18 @@ def _match_lines(matches: list["Project"]) -> list[str]:
     return lines
 
 
-def _no_match_message(reference: str, by_prefix: bool, short_hex: bool, searched_all: bool, archived: bool) -> str:
-    """Why resolve_id found nothing: the kind of lookup made, the window searched, and a prefix that is too short."""
+def _no_match_message(reference: str, by_prefix: bool, short_hex: bool, window: int | None, archived: bool) -> str:
+    """Why resolve_id found nothing: the kind of lookup made, the ``window`` of most recent projects it searched, None
+    for all of them, and a prefix that is too short."""
     kind = "archived project" if archived else "project"
     if by_prefix:
         message = f"No {kind} has the id prefix or name '{reference}'"
     else:
         message = f"No {kind} is named '{reference}'"
-    if searched_all:
+    if window is None:
         message += "."
     else:
-        message += f" among your {PROJECT_LOOKUP_LIMIT:,} most recent {kind}s. Use the full id of an older one."
+        message += f" among your {window:,} most recent {kind}s. Use the full id of an older one."
     if short_hex:
         message += f" An id prefix needs at least {PROJECT_ID_PREFIX_MIN_LENGTH} characters."
     return message
@@ -1025,6 +1027,11 @@ class Project(AristotleObject):
     archived_at: UTCDatetime | None = None
     """When the project was archived, which leaves it out of list_projects and resolve_id unless they ask for archived
     projects; None for one that isn't, and from a server that predates archiving."""
+    conversation: bool = pydantic.Field(
+        default=False, validation_alias=pydantic.AliasChoices("terminal_env", "conversation"), exclude=True, repr=False
+    )
+    """Whether Aristotle works on the project as one conversation, which has no tasks: aristotlelib.conversation reads
+    one. The project's JSON leaves it out."""
 
     @pydantic.field_validator("latest_run_status", mode="before")
     @classmethod
@@ -1062,6 +1069,29 @@ class Project(AristotleObject):
         logger.info(f"Project created: {self.project_id}")
         logger.info(f"Open in Aristotle Web: {self.web_url()}")
 
+    async def _with_run(self) -> Self:
+        """This project, a conversation with its status and its latest run's as its work stands: its own record says
+        IDLE, with no run, whatever Aristotle does."""
+        if self.conversation:
+            # Imported here: that module imports this one.
+            from aristotlelib import conversation
+
+            # shortcut: a second request for each read of a conversation, drop it once the project's own record says
+            # how its work stands. One that can't be read stays as its record has it: a rename that went through, or a
+            # download, which needs only the record, must not fail with this read.
+            with suppress(api_request.AristotleAPIError):
+                stands = conversation.as_project(await conversation.Conversation.from_id(self.project_id))
+                self.status, self.latest_run_status = stands.status, stands.latest_run_status
+        return self
+
+    async def refresh(self) -> None:
+        await super().refresh()
+        await self._with_run()
+
+    @classmethod
+    async def from_id(cls, object_id: str) -> Self:
+        return await (await super().from_id(object_id))._with_run()
+
     @classmethod
     async def create(
         cls,
@@ -1071,6 +1101,10 @@ class Project(AristotleObject):
         agent_questions_setting: AgentQuestionsSetting = AgentQuestionsSetting.TIMEOUT_15_MIN,
         name: str | None = None,
         read_only_files: Sequence[str] = (),
+        *,
+        # Private, for the CLI: whether to create the project as a conversation, which takes no name and no read-only
+        # files; None asks the server.
+        _conversation: bool | None = None,
     ) -> "Project":
         """Create a project from a prompt and a tar file.
 
@@ -1104,6 +1138,19 @@ class Project(AristotleObject):
                 raise ValueError(f"Read-only file {file_path!r}: {error}")
         if read_only_files:
             fields["read_only_files"] = list(read_only_files)
+        # Imported here: that module imports this one.
+        from aristotlelib import conversation
+
+        if _conversation is None:
+            # Where the account's new projects are conversations, this one is created as one, unless it has read-only
+            # files.
+            with api_request.before_sending(PROJECT_NOT_CREATED):
+                _conversation = not read_only_files and await conversation.conversations_enabled()
+        if _conversation:
+            asks = agent_questions_setting != AgentQuestionsSetting.DISABLED
+            return conversation.as_project(
+                await conversation.Conversation.create(prompt, tar_file_path, enable_user_questions=asks)
+            )
         body = json.dumps(fields)
         with ExitStack() as stack:
             files = None
@@ -1160,6 +1207,8 @@ class Project(AristotleObject):
         block: verilog_bundle.Bundle | None = None,
         *,
         include_ignored: bool = False,
+        # Private, for the CLI: as create() takes it.
+        _conversation: bool | None = None,
     ) -> "Project":
         """Create a project from a directory by creating a tar.gz archive.
 
@@ -1224,6 +1273,7 @@ class Project(AristotleObject):
                 public_file_path=f"{file_name}.tar.gz",
                 agent_questions_setting=agent_questions_setting,
                 name=name,
+                _conversation=_conversation,
             )
 
     @classmethod
@@ -1314,26 +1364,49 @@ class Project(AristotleObject):
         is_hex = all(c in "0123456789abcdef" for c in digits)
         by_prefix = is_hex and len(digits) >= PROJECT_ID_PREFIX_MIN_LENGTH
         folded = reference.casefold()
-        listed, searched_all = await cls._candidates(reference, digits if by_prefix else None, archived, announce)
 
-        matched: list[Project] = []
+        def has_prefix(project: Project) -> bool:
+            return by_prefix and project.project_id.replace("-", "").lower().startswith(digits)
+
+        listed, searched_all = await cls._candidates(reference, digits if by_prefix else None, archived, announce)
+        window = None if searched_all else PROJECT_LOOKUP_LIMIT
+        # A conversation is on a list of its own, which takes no filter and is slow to read. Every command reads it,
+        # also one that only reads, unless the reference starts the id of a project already listed. A message makes
+        # a project with tasks a conversation, so projects with one name end up on both lists, and the reference
+        # then names both.
+        if not any(map(has_prefix, listed)):
+            # Imported here: that module imports this one.
+            from aristotlelib import conversation
+
+            kind = "archived projects" if archived else "projects"
+            note = (
+                f"Searching your {conversation.SEARCH_LIMIT:,} most recent {kind} for '{reference}'. "
+                "A full project id needs no search."
+            )
+            async with _logged_if_slow(note) if announce and lookup_at_terminal.get() else nullcontext():
+                found, every = await conversation.search(archived)
+            # By id, should both lists hold a project, and newest first.
+            both = {project.project_id: project for project in [*listed, *found]}
+            listed = sorted(both.values(), key=lambda project: project.created_at, reverse=True)
+            if not every:
+                # The smaller window: each list was searched at least that far.
+                window = conversation.SEARCH_LIMIT
+        # Those the reference names: by an id prefix or their exact name, else by their name in another case.
+        matches: list[Project] = []
         other_case: list[Project] = []
         for project in listed:
             name = (project.description or "").strip()
-            if (by_prefix and project.project_id.replace("-", "").lower().startswith(digits)) or (
-                name and name == reference
-            ):
-                matched.append(project)
+            if has_prefix(project) or (name and name == reference):
+                matches.append(project)
             elif name and name.casefold() == folded:
                 other_case.append(project)
-
-        matches = matched or other_case
+        matches = matches or other_case
         if len(matches) == 1:
             return matches[0].project_id, matches[0]
         if matches:
             raise AmbiguousProjectError(reference, matches)
         short_hex = is_hex and 0 < len(digits) < PROJECT_ID_PREFIX_MIN_LENGTH
-        message = _no_match_message(reference, by_prefix, short_hex, searched_all, archived)
+        message = _no_match_message(reference, by_prefix, short_hex, window, archived)
         if not archived:
             message += await cls._archived_match_note(reference)
         raise api_request.AristotleNotFoundError("project", reference, message=message)
@@ -1454,12 +1527,13 @@ class Project(AristotleObject):
         project_id = validate_project_id(project_id)
         name = validate_project_name(name)
         async with api_request.AristotleRequestClient() as client:
-            return await client.post(
+            renamed = await client.post(
                 f"/{cls.endpoint_prefix}/{project_id}/rename",
                 json={"name": name},
                 idempotent=True,
                 read=api_request.json_as(cls),
             )
+        return await renamed._with_run()
 
     async def rename(self, name: str) -> None:
         """Rename this project and update it from the server's reply; see rename_by_id."""
@@ -1484,9 +1558,10 @@ class Project(AristotleObject):
         """
         project_id = validate_project_id(project_id)
         async with api_request.AristotleRequestClient() as client:
-            return await client.post(
+            archived = await client.post(
                 f"/{cls.endpoint_prefix}/{project_id}/archive", idempotent=True, read=api_request.json_as(cls)
             )
+        return await archived._with_run()
 
     async def archive(self) -> None:
         """Archive this project and update it from the server's reply; see archive_by_id."""
@@ -1509,9 +1584,10 @@ class Project(AristotleObject):
         """
         project_id = validate_project_id(project_id)
         async with api_request.AristotleRequestClient() as client:
-            return await client.post(
+            unarchived = await client.post(
                 f"/{cls.endpoint_prefix}/{project_id}/unarchive", idempotent=True, read=api_request.json_as(cls)
             )
+        return await unarchived._with_run()
 
     async def unarchive(self) -> None:
         """Unarchive this project and update it from the server's reply; see unarchive_by_id."""
@@ -1620,6 +1696,13 @@ class Project(AristotleObject):
             if files or (project_dir is not None and folder is None)
             else []
         )
+        if self.conversation:
+            # Imported here: that module imports this one.
+            from aristotlelib.cli import conversation
+
+            # The project keeps the questions setting it was created with.
+            await conversation.send(self, prompt, uploads, folder, block, include_ignored=include_ignored)
+            return (await conversation.read(self.project_id))[0]
 
         data = {
             "prompt": prompt,
@@ -1764,6 +1847,11 @@ class Project(AristotleObject):
 
     async def get_declarations(self, declaration_type: DeclarationType | None = None) -> list[Declaration]:
         """Return this project's declarations, most recently updated first, optionally filtered by type."""
+        if self.conversation:
+            # Imported here: that module imports this one.
+            from aristotlelib.cli import conversation
+
+            return await conversation.declarations(self.project_id, declaration_type)
         return await Declaration.list_all_for_project(self.project_id, declaration_type=declaration_type)
 
     async def get_tasks(
@@ -1781,6 +1869,12 @@ class Project(AristotleObject):
         """
         if not 1 <= limit <= 100:
             raise ValueError("Limit must be between 1 and 100")
+        if self.conversation:
+            # Imported here: that module imports this one.
+            from aristotlelib.cli import conversation
+
+            # A conversation's work reads as one task.
+            return [(await conversation.read(self.project_id))[0]], None
 
         params: dict[str, Any] = {"pagination_key": pagination_key, "limit": limit, "ascending": not newest_first}
         async with api_request.AristotleRequestClient() as client:

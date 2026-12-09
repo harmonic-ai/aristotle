@@ -3,6 +3,7 @@ import logging
 
 from aristotlelib.agent_task import AgentTask, task_status_label
 from aristotlelib.api_request import AristotleAPIError
+from aristotlelib.cli import conversation
 from aristotlelib.cli.api_action import (
     PROJECT_REFERENCE_HELP,
     TASK_ID_PREFIX_MIN_LENGTH,
@@ -67,13 +68,18 @@ class TasksAction(APIAction):
 
     async def run_action(self, args: argparse.Namespace) -> None:
         project = await project_from_reference(args.project_id)
-        try:
-            tasks, pagination_key = await project.get_tasks(
-                pagination_key=args.pagination_key,
-                limit=args.limit,
-            )
-        except AristotleAPIError as e:
-            raise_for_pagination_key(self.parser, e, args.pagination_key)
+        if project.conversation:
+            # A conversation has no tasks, and shows its work as one.
+            task, _ = await conversation.read(project.project_id)
+            tasks, pagination_key = [task], None
+        else:
+            try:
+                tasks, pagination_key = await project.get_tasks(
+                    pagination_key=args.pagination_key,
+                    limit=args.limit,
+                )
+            except AristotleAPIError as e:
+                raise_for_pagination_key(self.parser, e, args.pagination_key)
 
         if args.json:
             print_json(TaskPage(project_id=project.project_id, tasks=tasks, pagination_key=pagination_key))

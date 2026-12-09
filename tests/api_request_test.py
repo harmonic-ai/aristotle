@@ -3531,31 +3531,38 @@ def test_a_request_from_a_cleanup_the_garbage_collector_runs_does_not_cancel_the
 def test_a_loop_closed_with_requests_still_waiting_is_not_kept(api_server, monkeypatch):
     monkeypatch.setattr(api_request, "REQUEST_INTERVAL_SECONDS", 60)
     api_server(*[_ok() for _ in range(4)])
-    loop = asyncio.new_event_loop()
-    client = AristotleRequestClient()
-    for _ in range(3):
-        loop.create_task(client.get("/project"))
-    # The first request goes; the other two wait for their slots when the loop is closed under them.
-    loop.run_until_complete(asyncio.sleep(0.1))
-    loop.close()
-    closed = weakref.ref(loop)
-    del loop, client
-    monkeypatch.setattr(api_request, "REQUEST_INTERVAL_SECONDS", 0)
-    monkeypatch.setattr(api_request, "_next_request_at", 0.0)
-    # They are collected just as a request on another loop takes its queue.
-    real_lock = asyncio.Lock
+    # So that the waiting requests are freed only by the collection below. A collection while their loop runs would
+    # free the request that the test above leaves half sent. Python reports the error from that, and pytest keeps the
+    # error with the stack it was raised on, which includes the loop.
+    gc.disable()
+    try:
+        loop = asyncio.new_event_loop()
+        client = AristotleRequestClient()
+        for _ in range(3):
+            loop.create_task(client.get("/project"))
+        # The first request goes; the other two wait for their slots when the loop is closed under them.
+        loop.run_until_complete(asyncio.sleep(0.1))
+        loop.close()
+        closed = weakref.ref(loop)
+        del loop, client
+        monkeypatch.setattr(api_request, "REQUEST_INTERVAL_SECONDS", 0)
+        monkeypatch.setattr(api_request, "_next_request_at", 0.0)
+        # They are collected just as a request on another loop takes its queue.
+        real_lock = asyncio.Lock
 
-    def lock_after_collecting():
-        gc.collect()
-        return real_lock()
+        def lock_after_collecting():
+            gc.collect()
+            return real_lock()
 
-    monkeypatch.setattr(api_request.asyncio, "Lock", lock_after_collecting)
+        monkeypatch.setattr(api_request.asyncio, "Lock", lock_after_collecting)
 
-    async def one_more():
-        async with AristotleRequestClient() as client:
-            return await client.get("/project")
+        async def one_more():
+            async with AristotleRequestClient() as client:
+                return await client.get("/project")
 
-    assert asyncio.run(one_more()).json() == {"ok": True}
+        assert asyncio.run(one_more()).json() == {"ok": True}
+    finally:
+        gc.enable()
     assert closed() is None
 
 

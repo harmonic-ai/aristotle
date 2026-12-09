@@ -568,8 +568,36 @@ async def test_a_lost_create_whose_run_never_started_is_not_followed(git_repo, t
     )
 
 
-def test_a_started_run_is_any_status_but_unknown():
-    assert set(runner.STARTED_STATUSES) == set(TaskStatus) - {TaskStatus.UNKNOWN}
+async def test_a_lost_create_is_looked_for_by_run_statuses_the_project_list_takes(git_repo, tmp_path, api_server):
+    # The run statuses Aristotle's project list filters by. It refuses any other, which left the run unfound.
+    taken = {
+        "QUEUED",
+        "IN_PROGRESS",
+        "COMPLETE",
+        "COMPLETE_WITH_ERRORS",
+        "OUT_OF_BUDGET",
+        "FAILED",
+        "CANCELED",
+        "NOT_STARTED",
+        "PENDING_RETRY",
+    }
+
+    def list_projects(request: httpx.Request) -> httpx.Response:
+        unknown = sorted(set(request.url.params.get_list("latest_run_status")) - taken)
+        if unknown:
+            return httpx.Response(422, json={"detail": f"unknown latest_run_status: {unknown}"})
+        return _listed("IN_PROGRESS")
+
+    result = scope.ScopeResult(upload_files=[Path("rtl/fifo.v")], focus_files=[Path("rtl/fifo.v")])
+    api_server(list_projects)
+
+    with (
+        patch.object(runner, "new_upload_name", return_value=UPLOAD),
+        patch.object(runner.Project, "create", AsyncMock(side_effect=LOST)),
+    ):
+        project = await runner.submit(git_repo, result, tmp_path / "out.tar.gz", resubmit_by=NO_DEADLINE)
+
+    assert project.project_id == "p-1"
 
 
 async def test_a_lost_create_matching_several_projects_is_outcome_unknown(git_repo, tmp_path):

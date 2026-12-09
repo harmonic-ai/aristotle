@@ -69,7 +69,7 @@ def _latest_task() -> AgentTask:
 
 
 def _project_with(task: AgentTask) -> Mock:
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-123"
     mock_project.get_tasks = AsyncMock(return_value=([task], None))
     return mock_project
@@ -244,7 +244,7 @@ async def test_questions_task_accepts_the_project_id_in_another_case_or_without_
 
 async def test_questions_no_tasks_with_json_prints_no_questions(capsys):
     action = _action()
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
     with patch("aristotlelib.cli.command.questions.Project.from_id", return_value=mock_project):
@@ -257,7 +257,7 @@ async def test_questions_no_tasks(caplog):
     action = _action()
     args = action.parser.parse_args(["project-empty"])
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
     with (
@@ -797,7 +797,7 @@ def test_a_listing_whose_lookup_failed_sends_nothing_to_report(api_server, caplo
 
 async def test_answer_on_a_project_without_tasks_exits_4():
     action = _action()
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
     with patch("aristotlelib.cli.command.questions.Project.from_id", return_value=mock_project):

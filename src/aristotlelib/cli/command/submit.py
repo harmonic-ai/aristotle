@@ -15,6 +15,7 @@ from aristotlelib.api_request import (
     AristotleRequestClient,
 )
 from aristotlelib.ci.runner import describe_upload
+from aristotlelib.cli import conversation
 from aristotlelib.cli.api_action import (
     NON_INTERACTIVE_HELP,
     APIAction,
@@ -22,12 +23,10 @@ from aristotlelib.cli.api_action import (
     carry_on_hint,
     download_command,
     download_hint,
-    fetch_properties_and_tasks,
+    fetch_properties,
     interrupted_save_hint,
     interrupts_land_at_waits,
-    judge_properties,
     log_next_steps,
-    log_unjudged,
     print_json,
     print_questions_pending,
     read_prompt,
@@ -426,6 +425,8 @@ class SubmitAction(APIAction):
         if payer is not None:
             stop = "" if payer.endswith((".", "!", "?")) else "."
             logging.info(f"This run is billed to {payer}{stop}")
+        if project.conversation:
+            return await conversation.report(self.parser, project, args, SubmitResult, follow=args.wait, save=args.wait)
         if args.wait:
             listing_error: AristotleAPIError | None = None
             try:
@@ -445,7 +446,7 @@ class SubmitAction(APIAction):
                     print_json(_unwaited(project))
                 return EXIT_INFRASTRUCTURE_ERROR
             task = tasks[0]
-            judged = None
+            summary = None
             result_path = None
             save_failed = False
             # Whether an interrupt now would leave the finished task's files unsaved.
@@ -471,8 +472,8 @@ class SubmitAction(APIAction):
                     unsaved = not task.live
                     properties = None
                     if not args.json:
-                        properties, judged_by = await fetch_properties_and_tasks(project.project_id, task)
-                        log_property_counts(properties, judged_by)
+                        properties = await fetch_properties(project.project_id)
+                        log_property_counts(properties)
                     refresh_error = None
                     # Should the refresh fail, the result's project still says how its run, the task, ended.
                     with_latest_run(project, task)
@@ -511,7 +512,7 @@ class SubmitAction(APIAction):
                         unsaved = False
                     # Fetched before anything is printed, so the JSON is printed once however the command is cut short.
                     if args.json:
-                        judged = await judge_properties(project.project_id, task)
+                        summary = summarize_properties(await fetch_properties(project.project_id), task)
                     elif not task.live:
                         # A block's files are read from the current folder; a prompt alone came from none.
                         log_next_steps(task, properties, None if prompt_only else args.project_dir or Path())
@@ -537,8 +538,7 @@ class SubmitAction(APIAction):
                     logging.warning(PROMPT_ONLY_REMINDER)
             if questions:
                 return print_questions_pending(task, questions, args.destination)
-            if judged is not None:
-                summary, unjudged = judged
+            if summary is not None:
                 print_json(
                     SubmitResult(
                         project=project,
@@ -548,10 +548,6 @@ class SubmitAction(APIAction):
                         **summary._asdict(),
                     )
                 )
-                if unjudged is not None:
-                    # The run was created: 3, not the exit code of a refusal to retry, which would run it again.
-                    log_unjudged(project.project_id, unjudged)
-                    return EXIT_INFRASTRUCTURE_ERROR
             return EXIT_INFRASTRUCTURE_ERROR if save_failed else task_exit_code(task.status)
         if not args.no_questions:
             logging.info(f"If Aristotle asks anything, answer with:\n  aristotle questions {project.project_id}")
@@ -562,9 +558,7 @@ class SubmitAction(APIAction):
                 # The project exists; failing here would invite a second submit.
                 logging.warning(f"WARNING: Project {project.project_id} was created, but listing its task failed: {e}")
                 tasks = []
-            summary = summarize_properties(
-                *await fetch_properties_and_tasks(project.project_id, tasks[0] if tasks else None)
-            )
+            summary = summarize_properties(await fetch_properties(project.project_id), tasks[0] if tasks else None)
             if not tasks:
                 # Just submitted: no count stands, even when the task couldn't be listed.
                 summary = NO_SUMMARY._replace(properties=summary.properties)

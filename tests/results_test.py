@@ -1,6 +1,6 @@
 """Tests for the --json result records."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from unittest.mock import Mock
 
 import pytest
@@ -11,6 +11,7 @@ from aristotlelib.cli.command import properties
 from aristotlelib.cli.command.show import format_property_counts
 from aristotlelib.declaration import (
     Declaration,
+    DeclarationCoverage,
     DeclarationEvidence,
     DeclarationFailureReason,
     DeclarationSource,
@@ -41,111 +42,32 @@ def _declaration(status: DeclarationStatus) -> Declaration:
 VERDICTS = [_declaration(s) for s in (DeclarationStatus.PROVED, DeclarationStatus.REFUTED)]
 
 
-def _task(status: TaskStatus, created_at: datetime = datetime(2026, 1, 1)) -> AgentTask:
-    # Created before VERDICTS were last updated, so it set them unless a test says otherwise.
-    return Mock(spec=AgentTask, status=status, created_at=created_at)
-
-
-LATER = datetime(2026, 1, 3)
-"""After VERDICTS were last updated."""
+def _task(status: TaskStatus) -> AgentTask:
+    return Mock(spec=AgentTask, status=status)
 
 
 @pytest.mark.parametrize(
-    ("task_status", "expected"),
+    "task_status",
     [
-        (TaskStatus.COMPLETE, {"proved": 1, "refuted": 1, "unchecked": 0}),
-        (TaskStatus.COMPLETE_WITH_ERRORS, {"proved": 1, "refuted": 1, "unchecked": 0}),
-        (None, {"proved": 1, "refuted": 1, "unchecked": 0}),
-        (TaskStatus.OUT_OF_BUDGET, {"proved": 0, "refuted": 0, "unchecked": 2}),
-        (TaskStatus.FAILED, {"proved": 0, "refuted": 1, "unchecked": 1}),
-        (TaskStatus.CANCELED, {"proved": 0, "refuted": 1, "unchecked": 1}),
+        TaskStatus.COMPLETE,
+        TaskStatus.COMPLETE_WITH_ERRORS,
+        TaskStatus.OUT_OF_BUDGET,
+        TaskStatus.FAILED,
+        TaskStatus.CANCELED,
+        None,
     ],
 )
-def test_a_proof_or_disproof_aristotle_never_checked_counts_as_unchecked(task_status, expected):
+def test_a_proof_or_disproof_counts_as_reported_however_the_task_ended(task_status):
     # Each ended status has counts, as does a project with no task (None).
-    counts, _, _ = summarize_properties(VERDICTS, [_task(task_status)] if task_status else [])
-
-    assert counts is not None
-    assert counts.model_dump() == {"in_progress": 0, "unresolved": 0, **expected}
-
-
-def test_each_listed_property_says_whether_aristotle_checked_it():
-    _, _, properties = summarize_properties(VERDICTS, [_task(TaskStatus.CANCELED)])
-
-    assert [(p.name, p.unchecked) for p in properties or []] == [
-        ("Spec.PROVED", True),
-        ("Spec.REFUTED", False),
-    ]
-
-
-@pytest.mark.parametrize("status", [TaskStatus.OUT_OF_BUDGET, TaskStatus.FAILED, TaskStatus.CANCELED])
-def test_a_verdict_a_finished_task_set_stays_checked_after_a_later_task_ends_unchecked(status):
-    counts, _, _ = summarize_properties(VERDICTS, [_task(status, created_at=LATER), _task(TaskStatus.COMPLETE)])
+    counts, _, properties = summarize_properties(VERDICTS, _task(task_status) if task_status else None)
 
     assert counts == PropertyCounts(proved=1, refuted=1)
-
-
-def test_a_verdict_the_task_that_set_it_left_unchecked_stays_so_after_a_later_task_ends_unchecked():
-    counts, _, _ = summarize_properties(
-        VERDICTS, [_task(TaskStatus.CANCELED, created_at=LATER), _task(TaskStatus.OUT_OF_BUDGET)]
-    )
-
-    assert counts == PropertyCounts(unchecked=2)
-
-
-def test_a_later_task_that_only_finished_leaves_what_an_earlier_one_left_unchecked_unchecked():
-    # Only a task that sets a verdict again, moving its last update, can have checked it.
-    counts, _, _ = summarize_properties(
-        VERDICTS, [_task(TaskStatus.COMPLETE, created_at=LATER), _task(TaskStatus.OUT_OF_BUDGET)]
-    )
-
-    assert counts == PropertyCounts(unchecked=2)
-
-
-@pytest.mark.parametrize(
-    ("statuses", "expected"),
-    [
-        ((TaskStatus.COMPLETE, TaskStatus.CANCELED), PropertyCounts(refuted=1, unchecked=1)),
-        ((TaskStatus.CANCELED, TaskStatus.COMPLETE), PropertyCounts(refuted=1, unchecked=1)),
-        ((TaskStatus.COMPLETE, TaskStatus.OUT_OF_BUDGET), PropertyCounts(unchecked=2)),
-        ((TaskStatus.COMPLETE, TaskStatus.COMPLETE_WITH_ERRORS), PropertyCounts(proved=1, refuted=1)),
-    ],
-    ids=["oldest cancelled", "latest cancelled", "one out of budget", "all finished"],
-)
-def test_a_verdict_older_than_every_task_listed_is_unchecked_if_any_of_them_could_have_left_it_so(statuses, expected):
-    # As when listing the tasks was cut short: each listed task was created after the verdicts.
-    tasks = [_task(status, created_at=datetime(2026, 1, 4 - i)) for i, status in enumerate(statuses)]
-
-    counts, _, _ = summarize_properties(VERDICTS, tasks)
-
-    assert counts == expected
-
-
-def test_a_verdict_updated_the_moment_a_task_was_created_is_that_tasks():
-    counts, _, _ = summarize_properties(VERDICTS, [_task(TaskStatus.CANCELED, created_at=datetime(2026, 1, 2))])
-
-    assert counts == PropertyCounts(refuted=1, unchecked=1)
-
-
-@pytest.mark.parametrize(("offset", "unchecked"), [(timedelta(hours=1), 0), (timedelta(hours=-1), 1)])
-def test_a_zoned_creation_time_compares_with_the_zoneless_utc_of_a_verdict(offset, unchecked):
-    # 19:00 five hours behind UTC is the verdicts' update, 2026-01-02 00:00 UTC; the cancelled task is created an hour
-    # after it, so a finished one set them, or an hour before it, so it did.
-    created_at = datetime(2026, 1, 1, 19, tzinfo=timezone(timedelta(hours=-5))) + offset
-    tasks = [
-        _task(TaskStatus.CANCELED, created_at=created_at),
-        _task(TaskStatus.COMPLETE, created_at=datetime(2025, 12, 1)),
-    ]
-
-    counts, _, _ = summarize_properties(VERDICTS, tasks)
-
-    assert counts is not None
-    assert (counts.proved, counts.unchecked) == (1 - unchecked, unchecked)
+    assert [p.outcome for p in properties or []] == ["proved", "refuted"]
 
 
 @pytest.mark.parametrize("status", [TaskStatus.QUEUED, TaskStatus.IN_PROGRESS, TaskStatus.UNKNOWN])
 def test_no_count_stands_until_the_task_has_ended(status):
-    counts, _, properties = summarize_properties(VERDICTS, [_task(status)])
+    counts, _, properties = summarize_properties(VERDICTS, _task(status))
 
     assert counts is None
     assert [p.name for p in properties or []] == ["Spec.PROVED", "Spec.REFUTED"]
@@ -154,7 +76,7 @@ def test_no_count_stands_until_the_task_has_ended(status):
 def test_a_property_aristotle_withdrew_is_neither_listed_nor_counted():
     withdrawn = _declaration(DeclarationStatus.REMOVED)
 
-    counts, _, properties = summarize_properties([withdrawn, *VERDICTS], [_task(TaskStatus.COMPLETE)])
+    counts, _, properties = summarize_properties([withdrawn, *VERDICTS], _task(TaskStatus.COMPLETE))
 
     assert [p.name for p in properties or []] == ["Spec.PROVED", "Spec.REFUTED"]
     assert counts == PropertyCounts(proved=1, refuted=1)
@@ -163,7 +85,7 @@ def test_a_property_aristotle_withdrew_is_neither_listed_nor_counted():
 def test_each_listed_property_carries_its_artifact_paths():
     linked = VERDICTS[1].model_copy(update={"artifact_paths": ["sim/cex.vcd", "sim/cex_tb.sv"]})
 
-    _, _, properties = summarize_properties([VERDICTS[0], linked], [_task(TaskStatus.COMPLETE)])
+    _, _, properties = summarize_properties([VERDICTS[0], linked], _task(TaskStatus.COMPLETE))
 
     assert [p.model_dump(mode="json")["artifact_paths"] for p in properties or []] == [
         [],
@@ -174,7 +96,21 @@ def test_each_listed_property_carries_its_artifact_paths():
 def test_a_declaration_record_carries_its_artifact_paths():
     linked = VERDICTS[1].model_copy(update={"artifact_paths": ["sim/cex.vcd"]})
 
-    assert DeclarationRecord.of(linked, []).model_dump(mode="json")["artifact_paths"] == ["sim/cex.vcd"]
+    assert DeclarationRecord.of(linked).model_dump(mode="json")["artifact_paths"] == ["sim/cex.vcd"]
+
+
+MEASURED = DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered="The `rd_ptr` wrap.")
+
+
+def test_each_listed_property_and_declaration_record_carries_its_coverage_or_null_without_one():
+    measured = VERDICTS[0].model_copy(update={"coverage": MEASURED})
+    figure = {"percentage": 85.4, "possibly_lower": True, "uncovered": "The `rd_ptr` wrap."}
+
+    _, _, properties = summarize_properties([measured, VERDICTS[1]], _task(TaskStatus.COMPLETE))
+
+    assert [p.model_dump(mode="json")["coverage"] for p in properties or []] == [figure, None]
+    assert DeclarationRecord.of(measured).model_dump(mode="json")["coverage"] == figure
+    assert DeclarationRecord.of(VERDICTS[1]).model_dump(mode="json")["coverage"] is None
 
 
 def test_refutations_count_once_by_evidence_and_keep_evidence_in_summary_json():
@@ -205,30 +141,28 @@ def test_refutations_count_once_by_evidence_and_keep_evidence_in_summary_json():
     assert both["artifact_paths"] == ["sim/cex.vcd"]
 
 
-def test_a_declaration_record_carries_unchecked_without_decoding_its_description_again():
+def test_a_declaration_record_is_the_declaration_without_decoding_its_description_again():
     declaration = Declaration.model_validate({**VERDICTS[0].model_dump(mode="json"), "description": "a &amp;lt; b"})
 
-    record = DeclarationRecord.of(declaration, [_task(TaskStatus.CANCELED)])
+    record = DeclarationRecord.of(declaration)
 
-    assert (record.description, record.unchecked) == ("a &lt; b", True)
-    assert record.model_dump(mode="json") == {**declaration.model_dump(mode="json"), "unchecked": True}
+    assert record.description == "a &lt; b"
+    assert record.model_dump(mode="json") == declaration.model_dump(mode="json")
 
 
 @pytest.mark.parametrize(
-    ("status", "unchecked", "expected"),
+    ("status", "expected"),
     [
-        (DeclarationStatus.PROVED, False, "proved"),
-        (DeclarationStatus.REFUTED, False, "refuted"),
-        (DeclarationStatus.IN_PROGRESS, False, "in_progress"),
-        (DeclarationStatus.FAILED, False, "unresolved"),
-        (DeclarationStatus.PROVED, True, "unchecked"),
-        (DeclarationStatus.REFUTED, True, "unchecked"),
-        (DeclarationStatus.UNKNOWN, False, "unknown"),
-        (DeclarationStatus.REMOVED, False, "unknown"),
+        (DeclarationStatus.PROVED, "proved"),
+        (DeclarationStatus.REFUTED, "refuted"),
+        (DeclarationStatus.IN_PROGRESS, "in_progress"),
+        (DeclarationStatus.FAILED, "unresolved"),
+        (DeclarationStatus.UNKNOWN, "unknown"),
+        (DeclarationStatus.REMOVED, "unknown"),
     ],
 )
-def test_each_status_comes_to_one_outcome(status, unchecked, expected):
-    record = PropertyStatus(declaration_id="d", name="Spec.P", status=status, unchecked=unchecked)
+def test_each_status_comes_to_one_outcome(status, expected):
+    record = PropertyStatus(declaration_id="d", name="Spec.P", status=status)
 
     assert record.model_dump(mode="json")["outcome"] == expected
 
@@ -259,8 +193,8 @@ def test_no_command_calls_a_property_failed_or_negated(status, reason):
 
     labels = [
         format_property_counts([declaration]),
-        properties.status_label(declaration, (), short=True),
-        properties.status_label(declaration, ()),
+        properties.status_label(declaration, short=True),
+        properties.status_label(declaration),
         ci_results.result_label(declaration),
         ci_results.RunResults.from_declarations([declaration], duration_seconds=1.0).summary_line(),
     ]
@@ -322,8 +256,8 @@ def test_requested_counts_leave_out_what_aristotle_suggested():
     )
     suggested = _declaration(DeclarationStatus.PROVED)
 
-    summary = summarize_properties([asked, legacy, suggested], [_task(TaskStatus.COMPLETE)])
-    running = summarize_properties([asked], [_task(TaskStatus.IN_PROGRESS)])
+    summary = summarize_properties([asked, legacy, suggested], _task(TaskStatus.COMPLETE))
+    running = summarize_properties([asked], _task(TaskStatus.IN_PROGRESS))
 
     assert summary.property_counts is not None and summary.requested_counts is not None
     assert (summary.property_counts.proved, summary.property_counts.refuted) == (2, 1)

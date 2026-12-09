@@ -38,9 +38,7 @@ from aristotlelib.cli.api_action import (
     download_hint,
     fetch_tasks,
     interrupts_land_at_waits,
-    judge_properties,
     log_next_steps,
-    log_unjudged,
     read_prompt,
     resume_commands,
     resume_hint,
@@ -58,9 +56,8 @@ from aristotlelib.cli.command.submit import SubmitAction
 from aristotlelib.cli.command.tasks import TasksAction
 from aristotlelib.cli.login_flow import LoginError
 from aristotlelib.declaration import DeclarationStatus
-from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR, EXIT_RATE_LIMITED
+from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR
 from aristotlelib.project import Project, lookup_at_terminal
-from aristotlelib.results import NO_SUMMARY
 from aristotlelib.shell import shell_commands, shell_hint
 from tests.ci.conftest import git, make_declaration
 from tests.cli.conftest import ci_setup_line
@@ -1623,33 +1620,32 @@ def test_review_takes_arguments_its_scope_agrees_with_before_the_key(argv):
     assert action.preflight(action.parser.parse_args(argv, _top_level())) is None
 
 
-def _updated(day: int, status: DeclarationStatus = DeclarationStatus.PROVED):
-    return make_declaration(f"Spec.Day{day}", status).model_copy(update={"last_updated": datetime(2026, 1, day)})
+def _proposed(day: int):
+    return make_declaration(f"Spec.Day{day}").model_copy(update={"created_at": datetime(2026, 1, day)})
 
 
 def _created(day: int) -> AgentTask:
     return Mock(spec=AgentTask, status=TaskStatus.COMPLETE, created_at=datetime(2026, 1, day))
 
 
-async def test_fetch_tasks_lists_nothing_without_a_verdict_or_when_the_latest_task_set_every_one():
+async def test_fetch_tasks_lists_nothing_without_properties_or_when_the_latest_task_predates_every_one():
     latest = _created(2)
 
     with patch.object(Project, "from_id") as from_id:
-        assert await fetch_tasks("project-1", None, latest) == [latest]
-        assert await fetch_tasks("project-1", [_updated(1, DeclarationStatus.IN_PROGRESS)], latest) == [latest]
-        assert await fetch_tasks("project-1", [_updated(2), _updated(3)], latest) == [latest]
+        assert await fetch_tasks("project-1", [], latest) == [latest]
+        assert await fetch_tasks("project-1", [_proposed(2), _proposed(3)], latest) == [latest]
         assert await fetch_tasks("project-1", [], None) == []
 
     from_id.assert_not_called()
 
 
-async def test_fetch_tasks_pages_back_to_the_task_that_set_the_oldest_verdict():
+async def test_fetch_tasks_pages_back_to_the_task_running_when_the_oldest_property_was_created():
     pages = {None: ([_created(9), _created(7)], "k1"), "k1": ([_created(5), _created(3)], "k2"), "k2": ([], None)}
-    project = Mock(spec=Project)
+    project = Mock(spec=Project, conversation=False)
     project.get_tasks = AsyncMock(side_effect=lambda pagination_key, limit: pages[pagination_key])
 
     with patch.object(Project, "from_id", AsyncMock(return_value=project)):
-        tasks = await fetch_tasks("project-1", [_updated(8), _updated(4)], _created(9))
+        tasks = await fetch_tasks("project-1", [_proposed(8), _proposed(4)], _created(9))
 
     assert [t.created_at.day for t in tasks] == [9, 7, 5, 3]
     assert [c.kwargs for c in project.get_tasks.await_args_list] == [
@@ -1658,64 +1654,17 @@ async def test_fetch_tasks_pages_back_to_the_task_that_set_the_oldest_verdict():
     ]
 
 
-async def test_fetch_tasks_keeps_what_it_has_when_listing_fails(caplog):
-    project = Mock(spec=Project)
-    project.get_tasks = AsyncMock(side_effect=[([_created(9)], "k1"), AristotleAPIError("down", status_code=500)])
-    latest = _created(9)
-
-    with patch.object(Project, "from_id", AsyncMock(return_value=project)):
-        assert [t.created_at.day for t in await fetch_tasks("project-1", [_updated(4)], latest)] == [9]
-    # A verdict older than every task listed may then count as checked, which the warning says.
-    assert any("couldn't all be listed" in m and "may count as checked" in m for m in caplog.messages)
-    with patch.object(Project, "from_id", AsyncMock(side_effect=AristotleAPIError("down", status_code=500))):
-        assert await fetch_tasks("project-1", [_updated(4)], latest) == [latest]
-        assert await fetch_tasks("project-1", [_updated(4)]) == []
-
-
-async def test_fetch_tasks_raises_when_strict_and_listing_fails_on_any_page():
-    project = Mock(spec=Project)
+async def test_fetch_tasks_raises_when_listing_fails_on_any_page():
+    project = Mock(spec=Project, conversation=False)
     project.get_tasks = AsyncMock(side_effect=[([_created(9)], "k1"), AristotleAPIError("down", status_code=500)])
 
     with patch.object(Project, "from_id", AsyncMock(return_value=project)), pytest.raises(AristotleAPIError):
-        await fetch_tasks("project-1", [_updated(4)], strict=True)
+        await fetch_tasks("project-1", [_proposed(4)])
     with (
         patch.object(Project, "from_id", AsyncMock(side_effect=AristotleAPIError("down", status_code=500))),
         pytest.raises(AristotleAPIError),
     ):
-        await fetch_tasks("project-1", [_updated(4)], strict=True)
-
-
-async def test_judge_properties_counts_by_the_tasks_or_nulls_all_with_the_error_when_they_cannot_be_listed():
-    latest = _created(9)
-    verdict = _updated(4)
-    project = Mock(spec=Project)
-    down = AristotleAPIError("down", status_code=503)
-
-    with (
-        patch("aristotlelib.cli.api_action.fetch_properties", AsyncMock(return_value=[verdict])),
-        patch.object(Project, "from_id", AsyncMock(return_value=project)),
-    ):
-        project.get_tasks = AsyncMock(return_value=([latest, _created(3)], None))
-        summary, error = await judge_properties("project-1", latest)
-        assert summary.property_counts is not None and summary.requested_counts is not None
-        assert ([s.name for s in summary.properties or []], error) == ([verdict.name], None)
-
-        project.get_tasks = AsyncMock(side_effect=down)
-        assert await judge_properties("project-1", latest) == (NO_SUMMARY, down)
-
-
-async def test_judge_properties_takes_any_failure_to_list_as_unjudged_and_the_exit_follows_the_error():
-    latest = _created(9)
-    broken = ValueError("not JSON")
-
-    with (
-        patch("aristotlelib.cli.api_action.fetch_properties", AsyncMock(return_value=[_updated(4)])),
-        patch.object(Project, "from_id", AsyncMock(side_effect=broken)),
-    ):
-        assert await judge_properties("project-1", latest) == (NO_SUMMARY, broken)
-
-    assert log_unjudged("project-1", broken) == EXIT_INFRASTRUCTURE_ERROR
-    assert log_unjudged("project-1", AristotleAPIError("slow down", status_code=429)) == EXIT_RATE_LIMITED
+        await fetch_tasks("project-1", [_proposed(4)])
 
 
 WEB_LINK = "Open in Aristotle Web: https://aristotle.harmonic.fun/projects/project-123"

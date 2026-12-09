@@ -28,7 +28,7 @@ async def test_cancel_action_with_project_id():
 
     args = action.parser.parse_args(["project-123"])
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-123"
 
     mock_task = Mock(spec=AgentTask)
@@ -77,7 +77,7 @@ async def test_cancel_action_with_project_id_flag():
 
     args = action.parser.parse_args(["--project-id", "proj-abc"])
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "proj-abc"
 
     mock_task = Mock(spec=AgentTask)
@@ -179,7 +179,7 @@ async def test_a_project_without_a_task_exits_4(caplog):
     action = CancelAction(parser.add_subparsers())
     action.add_action_arguments()
 
-    mock_project = Mock(spec=Project)
+    mock_project = Mock(spec=Project, conversation=False)
     mock_project.project_id = "project-123"
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 

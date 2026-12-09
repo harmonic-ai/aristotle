@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aristotlelib"
-version = "3.5.0"
+version = "3.7.0"
 description = "Aristotle SDK - formally verify your code from Python or the command line"
 readme = "README.md"
 license = "LicenseRef-Proprietary AND MIT"
 license-files = ["LICENSE", "src/aristotlelib/_vendor/tomli/LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 authors = [{ name = "Harmonic" }]
 maintainers = [{ name = "Harmonic" }]
 dependencies = [
@@ -39,7 +39,7 @@ exclude-newer = "15d"
 packages = ["src/aristotlelib"]
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 src = ["src", "tests"]
 line-length = 120
 # Third-party code, kept as its upstream wrote it, even when a path names it.

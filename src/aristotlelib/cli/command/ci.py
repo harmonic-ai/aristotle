@@ -716,7 +716,7 @@ class VerifyAction(APIAction):
             return EXIT_INFRASTRUCTURE_ERROR
 
         try:
-            declarations = await runner.fetch_declarations(project)
+            declarations = await runner.fetch_declarations(project, checked)
             stopped_summary = (
                 await runner.fetch_stopped_summary(project) if final_status == TaskStatus.COMPLETE_WITH_ERRORS else None
             )

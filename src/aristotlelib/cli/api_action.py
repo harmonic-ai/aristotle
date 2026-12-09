@@ -62,15 +62,7 @@ from aristotlelib.project import (
     project_web_url,
 )
 from aristotlelib.question import Question
-from aristotlelib.results import (
-    NO_SUMMARY,
-    VERDICT_STATUSES,
-    NotProcessed,
-    OutcomeUnknown,
-    PropertySummary,
-    QuestionsPending,
-    summarize_properties,
-)
+from aristotlelib.results import NotProcessed, OutcomeUnknown, QuestionsPending
 from aristotlelib.shell import shell_hint
 
 PROJECT_REFERENCE_HELP = "its id, id prefix or name"
@@ -310,73 +302,30 @@ async def fetch_properties(project_id: str) -> list[Declaration] | None:
 
 
 async def fetch_tasks(
-    project_id: str,
-    properties: list[Declaration] | None,
-    latest: AgentTask | None = None,
-    strict: bool = False,
-    *,
-    every_creation: bool = False,
+    project_id: str, properties: list[Declaration], latest: AgentTask | None = None
 ) -> list[AgentTask]:
-    """The project's tasks, newest first, back to the one that set the oldest verdict in ``properties``, or with
-    ``every_creation`` the one running when the oldest of them was created: what unchecked() judges them by. When none
-    has one, or none predates ``latest``, the project's latest task, just ``latest`` if given, else nothing. When the
-    rest can't be fetched, those fetched so far, or ``latest``, with a warning that a verdict may then count as
-    checked; ``strict`` raises instead."""
-    times = [
-        as_utc(p.created_at if every_creation else p.last_updated)
-        for p in properties or []
-        if every_creation or p.status in VERDICT_STATUSES
-    ]
+    """The project's tasks, newest first, back to the one running when the oldest of ``properties`` was created. When
+    there are no ``properties``, or none predates ``latest``, the project's latest task, just ``latest`` if given, else
+    nothing.
+
+    Raises:
+        Exception: as fetching the project or its tasks does.
+    """
+    times = [as_utc(p.created_at) for p in properties]
     known = [latest] if latest is not None else []
     if not times or (latest is not None and as_utc(latest.created_at) <= min(times)):
         return known
+    project = await Project.from_id(project_id)
+    if project.conversation:
+        # Its work reads as one task.
+        return known
     tasks: list[AgentTask] = []
-    try:
-        project = await Project.from_id(project_id)
-        pagination_key = None
-        while True:
-            page, pagination_key = await project.get_tasks(pagination_key=pagination_key, limit=100)
-            tasks += page
-            if pagination_key is None or not page or as_utc(page[-1].created_at) <= min(times):
-                return tasks or known
-    except Exception as e:
-        if strict:
-            raise
-        logging.warning(
-            "WARNING: The project's tasks couldn't all be listed, so a proof or disproof that an earlier task left "
-            f"unchecked may count as checked: {e}"
-        )
-        return tasks or known
-
-
-async def fetch_properties_and_tasks(
-    project_id: str, latest: AgentTask | None, strict: bool = False
-) -> tuple[list[Declaration] | None, list[AgentTask]]:
-    """fetch_properties, and fetch_tasks for them from ``latest``, the project's latest task; ``strict`` as there."""
-    properties = await fetch_properties(project_id)
-    return properties, await fetch_tasks(project_id, properties, latest, strict)
-
-
-async def judge_properties(project_id: str, latest: AgentTask | None) -> tuple[PropertySummary, Exception | None]:
-    """A --json result's properties, from ``latest``, the project's latest task, and None; or NO_SUMMARY and the error
-    when the project's tasks can't be listed, since no verdict can then be called checked."""
-    try:
-        properties, tasks = await fetch_properties_and_tasks(project_id, latest, strict=True)
-    except Exception as e:
-        return NO_SUMMARY, e
-    return summarize_properties(properties, tasks), None
-
-
-def log_unjudged(project_id: str, error: Exception, level: int = logging.ERROR) -> int:
-    """Say that the project's properties weren't judged, as judge_properties couldn't list its tasks, and how to get
-    them; the exit code for ``error``."""
-    logging.log(
-        level,
-        "The project's tasks couldn't be listed, so `property_counts`, `requested_counts` and `properties` are null: no "
-        f"proof or disproof can be told checked or not. {error}\nGet them once Aristotle answers with:\n"
-        f"  aristotle show {project_id} --json",
-    )
-    return exit_code_for(error) if isinstance(error, AristotleAPIError) else EXIT_INFRASTRUCTURE_ERROR
+    pagination_key = None
+    while True:
+        page, pagination_key = await project.get_tasks(pagination_key=pagination_key, limit=100)
+        tasks += page
+        if pagination_key is None or not page or as_utc(page[-1].created_at) <= min(times):
+            return tasks or known
 
 
 async def project_from_reference(reference: str) -> Project:

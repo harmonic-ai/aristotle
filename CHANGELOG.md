@@ -4,6 +4,83 @@ All notable changes to `aristotlelib`, the Aristotle Python SDK and `aristotle` 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.0] - 2026-12-09
+
+3.6.0 was not published, so this release is the first with the changes listed under 3.6.0 below.
+
+### Changed
+
+- `aristotle properties`, `aristotle property`, `aristotle show`, `aristotle submit --wait`,
+  `aristotle continue --wait` and `aristotle ci setup` report each property's status as Aristotle reports it. They no
+  longer mark a proof or refutation `(unchecked)` because the task that set it ran out of budget, failed or was
+  cancelled, and `show` no longer counts such properties as unchecked: a proof counts as proved and a refutation as
+  refuted. `ci setup` writes a proof or refutation from such a run with the same comment and warnings as any other.
+  `aristotle ci` and `aristotle review` still report the results of a run that was cut short as unchecked.
+- `show`, `submit` and `continue` no longer list the project's tasks to count its properties, so they no longer fail,
+  or give `null` counts and properties, when those tasks can't be listed. `show --task --json` still gives `null`
+  counts and properties, and exits as for the error, when it can't fetch the project's latest task.
+
+### Removed
+
+- The `unchecked` field of each property in the `--json` output of `properties`, `property`, `show`, `submit` and
+  `continue`, the `unchecked` count in `property_counts` and `requested_counts`, and the `unchecked` value of a
+  property's `outcome`.
+- `aristotlelib.results.unchecked()` and `PropertyCounts.unchecked` in the SDK.
+
+### Fixed
+
+- `aristotle ci setup --from` writes a `lean` property from a conversation project, one Aristotle works on as a single
+  conversation, without tasks, for each property whose statement Aristotle published in Lean, as it already did from a
+  project with tasks, and saves the statement's file with each file of its folder that it imports. It names the
+  declaration at the lines of the published specification that the project gives for the property, with the namespace
+  around it. A property the project gives no such lines for, or lines that don't run from the start of a declaration to
+  the end of one, is written in plain language, as before. (#419)
+
+## [3.6.0] - 2026-12-08
+
+### Added
+
+- `aristotle properties`, `aristotle property` and `aristotle show` show each proved property's proof coverage, the
+  share of the design's source its proofs use, as the web app's Properties table does, on a Verilog design for an
+  account with proof coverage turned on. `properties` shows it in a `COVERAGE` column beside `STATUS` when a property it
+  lists has a figure. At a terminal, it shows the column only where the whole table fits with it and every name and
+  location reads as it would without it, and elsewhere, as on most terminals 80 columns wide, leaves it out and says so.
+  `property` shows it as `Coverage:` after `Status:`, with the parts of the design the property doesn't cover under
+  `Not covered` when Aristotle described them. `show`, and `submit --wait` and `continue --wait` when the run ends, list
+  each property with a figure under `Proof coverage:`, after the counts. A figure that may be lower, an upper estimate,
+  reads `at most 85.4%`, and a property without a figure shows none. In `--json`, each property of `show`, `submit`,
+  `continue`, `properties` and `property` has `coverage`: its `percentage`, whether it's `possibly_lower`, and what it
+  leaves `uncovered`, or `null` without a figure, or for one this version can't read, so that the listing still reads.
+  In the SDK, a `Declaration` has `coverage`, a `DeclarationCoverage`. The CI guide and the CLI reference say where to
+  find it. (#411)
+- The CLI and the SDK work with a conversation project, one Aristotle works on as a single conversation, without
+  tasks. On an account whose new projects are conversation projects, `aristotle submit`, `aristotle ci`,
+  `aristotle review` and `Project.create()` create one. A run that checks a `lean` property, and
+  `Project.create(read_only_files=...)`, still create a project with tasks. `list`, `show`, `tasks`, `continue`,
+  `questions`, `cancel`, `rename`, `properties` and `property` read a conversation project as a project with one task,
+  whose id is the project's id, with a task's statuses, exit codes and `--json` layout. `PAUSED` is a new task status,
+  `TaskStatus.PAUSED` in the SDK, for a conversation project that paused at a credit check-in or because its
+  organization ran out of credits. A wait on a paused project exits 10 and prints the commands that resume it and
+  cancel it, and `aristotle ci` stops waiting for it and exits 3. (#375)
+- `aristotle properties` and `aristotle property` say who stated each property of a conversation project, one
+  Aristotle works on as a single conversation, without tasks, as the web app's Requested and Added by Aristotle
+  sections do. `Created by` reads `you` for a claim in your own request, including each part Aristotle split it into,
+  and `Aristotle` for one it proposed, even if you accepted it, and `--created-by` filters on it. A property stated
+  before Aristotle recorded which reads `-`, as before. In the SDK, each `Declaration` that `Project.get_declarations()`
+  returns for a conversation project has `source` `USER` or `AGENT` where it was always `UNKNOWN`, or stays `UNKNOWN`
+  for one with no recorded source. (#417)
+
+### Changed
+
+- On a conversation project, `requested_counts` in `--json`, and the `You asked for` line of `show`, `submit --wait` and
+  `continue --wait`, leave out the properties Aristotle proposed, as they already did for a project with tasks; one
+  with no recorded source still counts. A CI script that gates on `requested_counts` may see a smaller number.
+  `ci setup --from` can now note a property Aristotle suggested on its own, when its description starts with a
+  `Suggested:` lead-in beside properties you asked for. (#417)
+- `aristotlelib` needs Python 3.11 or later. Python 3.10 reached its end of life in October
+  2026. `uv tool install` and `uv tool upgrade` pick a Python that fits, so an install with uv needs no change. On
+  Python 3.10, pip keeps installing the last version that runs there. (#406)
+
 ## [3.5.0] - 2026-12-02
 
 ### Added

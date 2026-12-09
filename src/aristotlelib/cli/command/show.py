@@ -2,7 +2,6 @@ import argparse
 import asyncio
 import logging
 import os
-from collections.abc import Sequence
 from pathlib import Path
 
 from aristotlelib import progress_utils
@@ -15,21 +14,19 @@ from aristotlelib.agent_task import (
     ending_notice,
 )
 from aristotlelib.api_request import AristotleAPIError
+from aristotlelib.cli import conversation
 from aristotlelib.cli.api_action import (
     NON_INTERACTIVE_HELP,
     PROJECT_REFERENCE_HELP,
     APIAction,
     carry_on_hint,
     download_hint,
+    exit_code_for,
     fetch_properties,
-    fetch_properties_and_tasks,
-    fetch_tasks,
     interrupted_save_hint,
     interrupts_land_at_waits,
-    judge_properties,
     log_download_hint,
     log_next_steps,
-    log_unjudged,
     print_json,
     print_questions_pending,
     raise_for_pagination_key,
@@ -40,6 +37,7 @@ from aristotlelib.cli.api_action import (
     with_latest_run,
     with_pagination_key_hint,
 )
+from aristotlelib.cli.command.properties import coverage_label, name_text, status_label
 from aristotlelib.declaration import Declaration, DeclarationFailureReason, DeclarationStatus
 from aristotlelib.event import Event
 from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR, EXIT_NOT_FOUND
@@ -54,16 +52,13 @@ from aristotlelib.results import (
 )
 
 
-def format_property_counts(declarations: list[Declaration], tasks: Sequence[AgentTask] = ()) -> str:
-    """Count properties by outcome, with those the project's ``tasks`` show Aristotle never checked apart;
-    unresolved properties and unchecked verdicts appear only when nonzero, as on the web."""
-    counts = PropertyCounts.from_declarations(declarations, tasks)
+def format_property_counts(declarations: list[Declaration]) -> str:
+    """Count properties by outcome; unresolved properties appear only when nonzero, as on the web."""
+    counts = PropertyCounts.from_declarations(declarations)
     line = f"{counts.proved} proved · {counts.refuted} refuted"
     line += f" · {counts.in_progress} in progress"
     if counts.unresolved:
         line += f" · {counts.unresolved} unresolved"
-    if counts.unchecked:
-        line += f" · {counts.unchecked} unchecked"
     return line
 
 
@@ -77,19 +72,32 @@ def broken_proofs_note(declarations: list[Declaration]) -> str | None:
     return None
 
 
-def log_property_counts(properties: list[Declaration] | None, tasks: Sequence[AgentTask]) -> None:
-    """Log the counts line, as format_property_counts gives it for the project's ``tasks``, then the same for the
-    properties you asked for when Aristotle suggested others too, and the broken-proofs note; nothing when the
+def coverage_lines(declarations: list[Declaration]) -> list[str]:
+    """Each property with a coverage figure, its status as status_label gives it, and the figure, under a heading; none
+    when no property has a figure."""
+    covered = [d for d in declarations if d.coverage is not None]
+    if not covered:
+        return []
+    return ["Proof coverage:"] + [
+        f"  {name_text(d.name)}: {status_label(d, short=True)}, {coverage_label(d)}" for d in covered
+    ]
+
+
+def log_property_counts(properties: list[Declaration] | None) -> None:
+    """Log the counts line, as format_property_counts gives it, then the same for the properties you asked for when
+    Aristotle suggested others too, the broken-proofs note, and each property's coverage figure; nothing when the
     properties are unknown or there are none."""
     # A project without properties (most Lean projects) gets no line, as on the web.
     if properties:
-        logging.info(f"Properties: {format_property_counts(properties, tasks)}")
+        logging.info(f"Properties: {format_property_counts(properties)}")
         listed = [d for d in properties if d.status != DeclarationStatus.REMOVED]
         # As --json's requested_counts, which a script that named its properties gates on.
         if 0 < len(asked := requested(listed)) < len(listed):
-            logging.info(f"You asked for {len(asked)}: {format_property_counts(asked, tasks)}")
+            logging.info(f"You asked for {len(asked)}: {format_property_counts(asked)}")
         if note := broken_proofs_note(properties):
             logging.info(note)
+        if lines := coverage_lines(listed):
+            logging.info("\n".join(lines))
 
 
 def _snapshot(
@@ -211,6 +219,9 @@ class ShowAction(APIAction):
         if args.non_interactive:
             args.json = True
         args.project_id = await Project.resolve_id(args.project_id)
+        if args.task_id is not None and same_project_id(args.task_id, args.project_id):
+            # A conversation has no tasks, and shows its work as one, under the project's id.
+            args.task_id = None
         project: Project | None = None
         if args.task_id is not None:
             task = await task_from_reference(args.project_id, args.task_id)
@@ -227,6 +238,12 @@ class ShowAction(APIAction):
                     logging.warning(f"WARNING: The project could not be fetched: {e}")
         else:
             project = await Project.from_id(args.project_id)
+            if project.conversation:
+                # At a terminal it is followed while Aristotle works, as a running task is.
+                follow = args.wait or args.non_interactive or (not args.json and progress_utils.stdout_is_terminal())
+                return await conversation.report(
+                    self.parser, project, args, TaskSnapshot, follow=follow, save=args.destination is not None
+                )
             tasks, _ = await project.get_tasks(limit=1)
             if not tasks:
                 if args.pagination_key is not None:
@@ -319,15 +336,15 @@ class ShowAction(APIAction):
                         saved, result_path = await self._save_files(task.project_id, args.destination)
                         unsaved = False
                 # The properties stand as the latest task left them, which a task asked for by id may predate.
-                unjudged: Exception | None
+                unfetched: Exception | None = None
                 try:
                     latest = (
                         (await _latest_task(task.project_id, project) or task) if args.task_id is not None else task
                     )
                 except Exception as e:
-                    summary, unjudged = NO_SUMMARY, e
+                    summary, unfetched = NO_SUMMARY, e
                 else:
-                    summary, unjudged = await judge_properties(task.project_id, latest)
+                    summary = summarize_properties(await fetch_properties(task.project_id), latest)
             except (KeyboardInterrupt, asyncio.CancelledError):
                 if unsaved:
                     logging.warning(interrupted_save_hint(task.project_id, args.destination))
@@ -341,8 +358,15 @@ class ShowAction(APIAction):
                 logging.info(f"Pagination key for next page: {pagination_key}")
             if waits and not task.live and args.destination is None:
                 await log_download_hint(task.project_id)
-            if unjudged is not None:
-                code = log_unjudged(task.project_id, unjudged)
+            if unfetched is not None:
+                logging.error(
+                    "The project's latest task couldn't be fetched, so `property_counts`, `requested_counts` and "
+                    f"`properties` are null. {unfetched}\nGet them once Aristotle answers with:\n"
+                    f"  aristotle show {task.project_id} --json"
+                )
+                code = (
+                    exit_code_for(unfetched) if isinstance(unfetched, AristotleAPIError) else EXIT_INFRASTRUCTURE_ERROR
+                )
                 return code if saved else EXIT_INFRASTRUCTURE_ERROR
             if not saved:
                 return EXIT_INFRASTRUCTURE_ERROR
@@ -373,8 +397,8 @@ class ShowAction(APIAction):
                     logging.warning(interrupted_save_hint(task.project_id, args.destination))
                 raise
             try:
-                properties, judged_by = await fetch_properties_and_tasks(args.project_id, task)
-                log_property_counts(properties, judged_by)
+                properties = await fetch_properties(args.project_id)
+                log_property_counts(properties)
             except (KeyboardInterrupt, asyncio.CancelledError):
                 # The finished task's files are due at --destination: say they weren't saved.
                 if args.destination is not None and not task.live:
@@ -406,8 +430,7 @@ class ShowAction(APIAction):
                 except Exception as e:
                     fetched = None
                     counts = (
-                        f"the counts go by task {task.agent_task_id}, and a proof or disproof a later task left unchecked "
-                        "may count as checked"
+                        f"the counts go by task {task.agent_task_id}, though a later one may still change them"
                         if task.status in TERMINAL_STATUSES
                         else "the properties aren't counted"
                     )
@@ -420,7 +443,7 @@ class ShowAction(APIAction):
                     )
             latest = fetched or task
             if latest.status in TERMINAL_STATUSES:
-                log_property_counts(properties, await fetch_tasks(args.project_id, properties, latest))
+                log_property_counts(properties)
             # Unless the latest task is unknown, which a failed fetch has warned about.
             elif properties and fetched is not None:
                 logging.info(
@@ -478,7 +501,7 @@ class ShowAction(APIAction):
             raise_for_pagination_key(self.parser, e, args.pagination_key)
 
     @staticmethod
-    async def _save_files(project_id: str, destination: str) -> tuple[bool, Path | None]:
+    async def _save_files(project_id: str, destination: str | None) -> tuple[bool, Path | None]:
         """Save the project's files to destination, if it has any, as `submit --wait` does: False if saving failed, and
         where the archive went, None when it wasn't saved."""
         try:

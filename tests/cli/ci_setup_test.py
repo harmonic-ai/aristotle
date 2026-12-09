@@ -285,6 +285,8 @@ async def test_setup_asks_for_proposals_with_questions_on_and_uploads_no_secret(
     kwargs = create_mock.await_args.kwargs
     assert kwargs["prompt"] == SETUP_PROMPT
     assert kwargs["agent_questions_setting"] == AgentQuestionsSetting.TIMEOUT_15_MIN
+    # Its prompt asks for ids a conversation can't take, so setup never asks whether the account has those.
+    assert kwargs["_conversation"] is False
     assert uploaded == ["fifo.v"]
 
 
@@ -1387,22 +1389,6 @@ async def test_from_an_aristotle_ci_project_warns_of_a_proof_its_manifest_expect
     assert "on purpose" not in caplog.text
 
 
-async def test_from_an_aristotle_ci_project_predicts_nothing_of_a_proof_its_run_never_checked(repo: Path, caplog):
-    checked = (
-        manifest.RequestedProperty(
-            "fixed", manifest.Kind.NATURAL_LANGUAGE, "Pop on empty raises underflow.", expect_refuted=True
-        ),
-    )
-    run = _ci_run(*checked)
-    run.status = TaskStatus.FAILED
-
-    with caplog.at_level(logging.INFO, logger="aristotle"):
-        text = await _setup_from(repo, {}, [_proposal("fixed", None, 1)], task=run, uploaded=_uploaded(*checked))
-
-    assert "# Fifo.fixed; proved when proposed, unchecked\n" in text
-    assert "Aristotle proved" not in caplog.text
-
-
 async def test_from_an_aristotle_ci_project_leaves_a_proof_a_later_run_restated_to_its_restated_warning(
     repo: Path, caplog
 ):
@@ -2290,91 +2276,6 @@ async def test_each_property_notes_whether_it_was_already_proved_or_refuted(repo
     assert "Aristotle already refuted broken, so `aristotle ci` fails on it as it stands." in caplog.text
 
 
-async def test_an_out_of_budget_setup_run_notes_its_verdicts_unchecked(repo: Path, caplog):
-    declarations = [
-        _proposal("holds", "It holds.", 1, status=DeclarationStatus.PROVED, source_file="fifo.v"),
-        _proposal(
-            "broken", "It is broken.", 2, status=DeclarationStatus.REFUTED, evidence=DeclarationEvidence.COUNTEREXAMPLE
-        ),
-    ]
-
-    code, _ = await _setup([], declarations, task=_task(TaskStatus.OUT_OF_BUDGET))
-
-    assert code == EXIT_SUCCESS
-    text = (repo / "aristotle.toml").read_text()
-    assert "# Fifo.holds (fifo.v); proved when proposed, unchecked\n" in text
-    assert "# Fifo.broken; refuted when proposed, unchecked\n" in text
-    assert "already refuted" not in caplog.text
-
-
-async def test_an_unchecked_verdict_settles_no_expected_failure_or_deliberate_counterexample(repo: Path, caplog):
-    declarations = [
-        _proposal(
-            "wraps",
-            "The count wraps at 16. Expected to fail: it saturates at 15.",
-            1,
-            status=DeclarationStatus.REFUTED,
-            evidence=DeclarationEvidence.COUNTEREXAMPLE,
-        ),
-        _proposal(
-            "demo",
-            "The count resets to 0. Deliberate counterexample: reset is synchronous.",
-            2,
-            status=DeclarationStatus.PROVED,
-        ),
-    ]
-
-    with caplog.at_level(logging.INFO, logger="aristotle"):
-        code, _ = await _setup([], declarations, task=_task(TaskStatus.OUT_OF_BUDGET))
-
-    assert code == EXIT_SUCCESS
-    text = (repo / "aristotle.toml").read_text()
-    assert (
-        "# Fifo.wraps; refuted when proposed, unchecked; Aristotle expects it to be refuted: it saturates at 15.\n"
-        in text
-    )
-    assert (
-        "# Fifo.demo; proved when proposed, unchecked; a deliberate counterexample, Aristotle says: reset is "
-        "synchronous.\n" in text
-    )
-    assert [p.expect_refuted for p in manifest.load(repo / "aristotle.toml").properties] == [False, True]
-    assert (
-        "Aristotle expects wraps to be refuted, though its run didn't settle it: `aristotle ci` fails on it if "
-        "Aristotle refutes it, and if it gets no verdict only with --fail-on no-verdict. A refuted property"
-        in caplog.text
-    )
-    assert "would fail" not in caplog.text
-    assert 'Aristotle says demo shows a counterexample on purpose, so it is written with expect = "refuted"' in (
-        caplog.text
-    )
-    assert "already refuted" not in caplog.text
-
-
-async def test_from_a_failed_run_notes_its_proofs_unchecked_and_keeps_its_refutations(repo: Path, caplog):
-    declarations = [
-        _proposal("holds", "It holds.", 1, status=DeclarationStatus.PROVED, source_file="fifo.v"),
-        _proposal(
-            "broken", "It is broken.", 2, status=DeclarationStatus.REFUTED, evidence=DeclarationEvidence.COUNTEREXAMPLE
-        ),
-    ]
-    args, action = _parse(["setup", "--from", PROJECT_ID])
-
-    assert action.preflight(args) is None
-    with (
-        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
-        patch.object(Project, "get_tasks", AsyncMock(return_value=([_task(TaskStatus.FAILED)], None))),
-        patch.object(Project, "get_declarations", AsyncMock(return_value=declarations)),
-        caplog.at_level(logging.INFO, logger="aristotle"),
-    ):
-        code = await action.run_action(args)
-
-    assert code == EXIT_SUCCESS
-    text = (repo / "aristotle.toml").read_text()
-    assert "# Fifo.holds (fifo.v); proved when proposed, unchecked\n" in text
-    assert "# Fifo.broken; refuted when proposed, so CI fails on it as it stands\n" in text
-    assert "Aristotle already refuted broken, so `aristotle ci` fails on it as it stands." in caplog.text
-
-
 async def test_from_a_project_whose_earlier_runs_cannot_be_listed_writes_nothing(repo: Path, caplog):
     # The proof was last updated on 2026-01-02, before the follow-up: the run before it set it, and can't be listed.
     declarations = [_proposal("holds", "It holds.", 1, status=DeclarationStatus.PROVED, source_file="fifo.v")]
@@ -2399,34 +2300,8 @@ async def test_from_a_project_whose_earlier_runs_cannot_be_listed_writes_nothing
 
     assert code == EXIT_INFRASTRUCTURE_ERROR
     assert not (repo / "aristotle.toml").exists()
-    assert "tasks couldn't be listed, so its proofs can't be told apart" in caplog.text
+    assert "tasks couldn't be listed, so its properties can't be told apart" in caplog.text
     assert f"aristotle ci setup --from {PROJECT_ID}" in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("first", "note"),
-    [(TaskStatus.COMPLETE, "proved when proposed"), (TaskStatus.CANCELED, "proved when proposed, unchecked")],
-    ids=["set by a run that finished", "set by a cancelled run"],
-)
-async def test_from_a_project_with_a_cancelled_follow_up_notes_a_proof_by_the_run_that_set_it(
-    repo: Path, first: TaskStatus, note: str
-):
-    # Last updated on 2026-01-02, by the first run; the cancelled follow-up was created the day after.
-    declarations = [_proposal("holds", "It holds.", 1, status=DeclarationStatus.PROVED, source_file="fifo.v")]
-    follow_up = _task(TaskStatus.CANCELED)
-    follow_up.created_at = datetime(2026, 1, 3)
-    args, action = _parse(["setup", "--from", PROJECT_ID])
-
-    assert action.preflight(args) is None
-    with (
-        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
-        patch.object(Project, "get_tasks", AsyncMock(return_value=([follow_up, _task(first)], None))),
-        patch.object(Project, "get_declarations", AsyncMock(return_value=declarations)),
-    ):
-        code = await action.run_action(args)
-
-    assert code == EXIT_SUCCESS
-    assert f"# Fifo.holds (fifo.v); {note}\n" in (repo / "aristotle.toml").read_text()
 
 
 FIFO_RTL = """\
@@ -3718,6 +3593,162 @@ async def test_from_writes_one_lean_property_for_a_statement_two_properties_regi
     assert code == EXIT_SUCCESS
     kinds = [(p.id, p.kind) for p in manifest.load(repo / "aristotle.toml").properties]
     assert kinds == [("no_overflow", manifest.Kind.LEAN), ("no_overflow_again", manifest.Kind.NATURAL_LANGUAGE)]
+
+
+def _specified(lines: tuple[int, int] | None, declaration_id: str = "no_overflow", minute: int = 1):
+    """A conversation's property under the label it was stated under, for which the project gives ``lines`` of
+    Spec/Property.lean, its public specification, instead of Lean text."""
+    declaration = _proposal(declaration_id, "The FIFO never accepts a write while full.", minute)
+    declaration = declaration.model_copy(update={"name": "fifo.no_overflow"})
+    declaration._lean_lines = lines
+    return declaration
+
+
+@pytest.mark.parametrize("lines", [(6, 8), (7, 8)], ids=["with its docstring", "without its docstring"])
+async def test_from_a_conversation_writes_a_lean_property_for_the_lines_of_its_public_specification(
+    repo: Path, caplog, lines: tuple[int, int]
+):
+    asked: list[str] = []
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_specified(lines)], asked=asked)
+
+    assert code == EXIT_SUCCESS
+    # Under the name its declaration there declares, not the label.
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written == manifest.RequestedProperty(
+        "no_overflow", manifest.Kind.LEAN, "no_overflow", file="Spec/Property.lean"
+    )
+    assert asked == ["Spec/Property.lean", "Spec/Setup.lean"]
+    assert (repo / "Spec" / "Property.lean").read_text(encoding="utf-8") == PUBLISHED["Spec/Property.lean"]
+    assert (repo / "Spec" / "Setup.lean").read_text(encoding="utf-8") == PUBLISHED["Spec/Setup.lean"]
+    assert "  no_overflow (lean): no_overflow in Spec/Property.lean" in caplog.text
+    assert (
+        "# fifo.no_overflow; proved when proposed; Aristotle describes it as: The FIFO never accepts a write while "
+        "full.\n"
+    ) in (repo / "aristotle.toml").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("lines", "files"),
+    [
+        ((7, 7), PUBLISHED),
+        ((3, 4), PUBLISHED),
+        ((6, 9), PUBLISHED),
+        ((20, 30), PUBLISHED),
+        ((6, 8), {}),
+        (None, PUBLISHED),
+    ],
+    ids=[
+        "part-of-its-declaration",
+        "no-declaration",
+        "partly-past-the-end",
+        "past-the-end",
+        "file-not-published",
+        "no-lines",
+    ],
+)
+async def test_from_a_conversation_writes_prose_where_the_lines_of_its_public_specification_hold_no_statement(
+    repo: Path, lines: tuple[int, int] | None, files: dict[str, str]
+):
+    asked: list[str] = []
+
+    code = await _from([_specified(lines)], files, asked=asked)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written == manifest.RequestedProperty(
+        "no_overflow", manifest.Kind.NATURAL_LANGUAGE, "The FIFO never accepts a write while full."
+    )
+    assert not (repo / "Spec").exists()
+    # A row with no lines names no statement to download.
+    assert ("Spec/Property.lean" in asked) is (lines is not None)
+
+
+async def test_from_a_conversation_writes_one_lean_property_for_a_public_specification_two_properties_share(repo: Path):
+    code = await _from([_specified((6, 8)), _specified((7, 8), "no_overflow_again", minute=2)])
+
+    assert code == EXIT_SUCCESS
+    kinds = [(p.id, p.kind) for p in manifest.load(repo / "aristotle.toml").properties]
+    assert kinds == [("no_overflow", manifest.Kind.LEAN), ("no_overflow_again", manifest.Kind.NATURAL_LANGUAGE)]
+
+
+SPEC_HEADER = "module\n\npublic import Spec.Setup\n\n"
+"""The lines of a specification file before its statements: a statement after them starts at line 5."""
+
+
+@pytest.mark.parametrize(
+    ("text", "statement"),
+    [
+        (f"{SPEC_HEADER}namespace Fifo\n\n{LEAN_STATEMENT}\n\nend Fifo\n", "Fifo.no_overflow"),
+        (
+            f"{SPEC_HEADER}namespace Fifo\n\n{LEAN_STATEMENT.replace(' no_overflow', ' _root_.no_overflow')}\n\nend Fifo\n",
+            "no_overflow",
+        ),
+        (
+            f'{SPEC_HEADER}namespace Fifo\ndef label : String := "fifo"\n{LEAN_STATEMENT}\n\nend Fifo\n',
+            "Fifo.no_overflow",
+        ),
+        (f"{SPEC_HEADER}end Fifo\n\n{LEAN_STATEMENT}\n", None),
+        # A name written with «» quotes, which Lean prints only for some names.
+        (f"{SPEC_HEADER}namespace «Fifo-spec»\n\n{LEAN_STATEMENT}\n\nend «Fifo-spec»\n", None),
+        (
+            f"{SPEC_HEADER}namespace Fifo\n\n{LEAN_STATEMENT.replace(' no_overflow', ' «no overflow»')}\n\nend Fifo\n",
+            None,
+        ),
+    ],
+    ids=["in-a-namespace", "from-the-root", "below-a-string", "end-of-no-namespace", "quoted-namespace", "quoted-name"],
+)
+async def test_from_a_conversation_names_a_lean_property_with_the_namespace_around_its_declaration(
+    repo: Path, text: str, statement: str | None
+):
+    code = await _from(
+        [_specified((7, 9))], {"Spec/Property.lean": text, "Spec/Setup.lean": PUBLISHED["Spec/Setup.lean"]}
+    )
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    if statement is None:
+        assert (written.kind, written.statement) == (manifest.Kind.NATURAL_LANGUAGE, _specified(None).description)
+    else:
+        assert (written.kind, written.statement, written.file) == (manifest.Kind.LEAN, statement, "Spec/Property.lean")
+
+
+@pytest.mark.parametrize(
+    ("lines", "kind"),
+    [((7, 10), manifest.Kind.LEAN), ((8, 10), manifest.Kind.NATURAL_LANGUAGE)],
+    ids=["from-its-docstring", "inside-its-docstring"],
+)
+async def test_from_a_conversation_reads_no_statement_from_lines_that_start_inside_a_comment(
+    repo: Path, lines: tuple[int, int], kind: manifest.Kind
+):
+    # The docstring's second line reads as declaring "of", which no statement of the file is.
+    statement = LEAN_STATEMENT.replace("full. -/", "full,\nfor each instance of the queue. -/")
+    text = f"{SPEC_HEADER}namespace Fifo\n\n{statement}\n\nend Fifo\n"
+
+    code = await _from(
+        [_specified(lines)], {"Spec/Property.lean": text, "Spec/Setup.lean": PUBLISHED["Spec/Setup.lean"]}
+    )
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.statement) == (
+        (kind, "Fifo.no_overflow") if kind is manifest.Kind.LEAN else (kind, _specified(None).description)
+    )
+
+
+async def test_from_a_conversation_writes_a_lean_property_for_each_of_two_statements_one_name_declares(repo: Path):
+    other = LEAN_STATEMENT.replace("  NoOverflow", "  NoOverflow ∧ True")
+    text = f"{SPEC_HEADER}namespace A\n\n{LEAN_STATEMENT}\n\nend A\n\nnamespace B\n\n{other}\n\nend B\n"
+    declarations = [_specified((7, 9)), _specified((15, 17), "no_overflow_b", minute=2)]
+
+    code = await _from(declarations, {"Spec/Property.lean": text, "Spec/Setup.lean": PUBLISHED["Spec/Setup.lean"]})
+
+    assert code == EXIT_SUCCESS
+    assert [(p.id, p.kind, p.statement) for p in manifest.load(repo / "aristotle.toml").properties] == [
+        ("no_overflow", manifest.Kind.LEAN, "A.no_overflow"),
+        ("no_overflow_b", manifest.Kind.LEAN, "B.no_overflow"),
+    ]
 
 
 LEAN_ENTRY = manifest.RequestedProperty(

@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import dataclasses
 import errno
+import json
 import logging
 import os
 import re
@@ -13,12 +14,13 @@ import sys
 import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 
 from aristotlelib import local_file_utils
@@ -51,6 +53,7 @@ from aristotlelib.cli.command.ci import (
     allowed_folders,
 )
 from aristotlelib.cli.controller import main
+from aristotlelib.conversation import conversations_enabled
 from aristotlelib.declaration import Declaration, DeclarationEvidence, DeclarationFailureReason, DeclarationStatus
 from aristotlelib.exit_codes import (
     EXIT_AUTH_ERROR,
@@ -66,6 +69,17 @@ from aristotlelib.printable import escape_logged_text
 from aristotlelib.project import Project, ProjectStatus
 from aristotlelib.verilog import bundle, filelist
 from tests.ci.conftest import commit_bare_shaped, git, latin1_name, make_declaration, merge_conflict
+from tests.cli.conversation_test import (
+    CHECK_IN,
+    PROJECT_ID,
+    UPLOAD,
+    events,
+    message,
+    project,
+    snapshot,
+    stated,
+    status_event,
+)
 from tests.conftest import (
     BILLING_PAGE,
     BUY_CREDITS,
@@ -5977,6 +5991,180 @@ def test_a_black_box_leaves_out_a_file_allow_untracked_would_let_through(
     assert not any("sram_1p.v" in m for m in caplog.messages if "--allow-untracked lets through" in m)
 
 
+@pytest.fixture
+def conversations() -> Iterator[None]:
+    """An account whose new projects are conversations. It undoes what projects_with_tasks patches, and ends before
+    it."""
+    with patch("aristotlelib.conversation.conversations_enabled", AsyncMock(return_value=True)):
+        yield
+
+
+def _conversation(status: str, properties: list[dict], **fields) -> Callable[[httpx.Request], httpx.Response]:
+    """What the server answers to each request of a run that is a conversation, one that ended as ``status`` with
+    ``properties``."""
+    prompts = ["Check it"]
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.method == "PUT":
+            # The upload's storage.
+            return httpx.Response(200)
+        if request.url.path.endswith("/uploads"):
+            return UPLOAD
+        if request.url.path.endswith("/rename"):
+            return project(description=json.loads(request.content)["name"])
+        if "/project/" in request.url.path:
+            # Its read as a project with tasks, which marks it a conversation.
+            return project()
+        if request.url.path.endswith("/events"):
+            return events(
+                message(1, "user", prompts[-1]),
+                status_event(2, "running"),
+                message(3, "agent", "All checked."),
+                status_event(4, status),
+            )
+        if request.method == "POST":
+            prompts.append(json.loads(request.content)["prompt"])
+        return snapshot(status, index=4, properties=properties, **fields)
+
+    return answer
+
+
+def _main(monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
+    monkeypatch.setattr("sys.argv", ["aristotle", *argv])
+    try:
+        return main()
+    except SystemExit as exited:
+        return exited.code
+
+
+def test_ci_checks_a_manifest_s_properties_in_a_conversation(
+    repo: Path, api_server, conversations, monkeypatch, tmp_path: Path, caplog
+):
+    # A conversation registers a property under a UUID, so each of the manifest's goes up with one, and comes back
+    # under its own id.
+    properties = [
+        stated("proved") | {"property_id": runner.property_uuid("write_when_full")},
+        stated("refuted") | {"property_id": runner.property_uuid("read_when_empty")},
+        stated("proved"),
+    ]
+    requests = api_server(*[_conversation("idle", properties)] * 20)
+    report = tmp_path / "report.xml"
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        assert _main(monkeypatch, "ci", "--directory", str(repo), "--junit", str(report)) == EXIT_VERIFICATION_FAILED
+
+    [create] = [json.loads(r.content) for r in requests if r.method == "POST" and r.url.path.endswith("/projects")]
+    # Nobody answers a CI run's questions.
+    assert create["enable_user_questions"] is False
+    for property_id in IDS:
+        assert f"- id: {property_id}\n  lean_declaration_id: {runner.property_uuid(property_id)}\n" in create["prompt"]
+    assert "Register each one with add_property, under the lean_declaration_id listed with it" in create["prompt"]
+    shown = next(m for m in caplog.messages if "formal verification" in m).splitlines()
+    assert "  PASS  write_when_full" in shown
+    assert "  FAIL  [refuted] read_when_empty" in shown
+    # One it registered under an id of its own is a suggestion.
+    suggested = shown[shown.index("  Suggested by Aristotle, not part of the verdict:") :]
+    assert any(line.endswith("The queue is proved  (proved)") for line in suggested)
+    assert {name: case.find("failure") is None for name, case in _testcases(report).items()} == {
+        "write_when_full": True,
+        "read_when_empty": False,
+    }
+
+
+def test_ci_stops_waiting_for_a_conversation_that_paused_for_credits(
+    repo: Path, api_server, conversations, monkeypatch, caplog
+):
+    properties = [stated("in_progress") | {"property_id": runner.property_uuid("write_when_full")}]
+    paused = {"pause_reason": "credit_check_in", "credit_check_in": CHECK_IN}
+    api_server(*[_conversation("paused", properties, **paused)] * 20)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        assert _main(monkeypatch, "ci", "--directory", str(repo), "--no-junit") == EXIT_INFRASTRUCTURE_ERROR
+
+    assert "Run paused: nothing runs until its owner resumes it or cancels it." in caplog.messages
+    shown = next(m for m in caplog.messages if "formal verification" in m)
+    assert "  SKIP  write_when_full  (in progress)\n  SKIP  read_when_empty  (not registered, run cut short)\n" in shown
+    assert "Aristotle paused at a credit check-in after using 1,200 credits." in shown
+
+
+def test_ci_fails_a_conversation_that_aristotle_stopped_for_the_user(
+    repo: Path, api_server, conversations, monkeypatch, caplog
+):
+    # One property is proved and the other has no verdict, which alone passes the build with a warning. Aristotle left
+    # its work blocked, as a run with tasks that it stops for decisions only the user can make.
+    properties = [
+        stated("proved") | {"property_id": runner.property_uuid("write_when_full")},
+        stated("unresolved", "incomplete") | {"property_id": runner.property_uuid("read_when_empty")},
+    ]
+    api_server(*[_conversation("idle", properties, unresolved_reason="incomplete", blocked=True)] * 20)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        assert _main(monkeypatch, "ci", "--directory", str(repo), "--no-junit") == EXIT_VERIFICATION_FAILED
+
+    shown = next(m for m in caplog.messages if "formal verification" in m)
+    # Its reply, without the marker.
+    assert "\n  Aristotle stopped before finishing:\n\n    All checked.\n\n  A CI run takes no reply" in shown
+
+
+def test_ci_that_cannot_ask_whether_the_run_is_a_conversation_says_no_project_was_created(
+    repo: Path, api_server, monkeypatch, caplog
+):
+    with patch("aristotlelib.conversation.conversations_enabled", conversations_enabled):
+        requests = api_server(*[httpx.Response(503, text="Unavailable")] * 5)
+
+        assert _main(monkeypatch, "ci", "--directory", str(repo), "--no-junit") == EXIT_INFRASTRUCTURE_ERROR
+
+    assert all(json.loads(request.content) == {} for request in requests)
+    assert caplog.messages[-1].endswith("No project was created, so it is safe to submit it again.")
+
+
+def test_ci_says_what_is_wrong_with_the_upload_before_it_asks_whether_the_run_is_a_conversation(
+    repo: Path, api_server, monkeypatch, caplog
+):
+    # Asked first, the question fails a job that is offline as an error of the network, where the upload is what is
+    # wrong.
+    monkeypatch.setattr("aristotlelib.ci.runner.local_file_utils.MAX_FILE_SIZE_BYTES", 100)
+    with patch("aristotlelib.conversation.conversations_enabled", conversations_enabled):
+        requests = api_server()
+
+        assert _main(monkeypatch, "ci", "--directory", str(repo), "--no-junit") == EXIT_USAGE_ERROR
+
+    assert requests == []
+    assert caplog.messages[-1].startswith(f"The upload of {repo.resolve()} is too large")
+
+
+def test_ci_reports_on_a_conversation_that_an_earlier_ci_started(
+    repo: Path, api_server, conversations, monkeypatch, caplog
+):
+    # As a job that collects the run another job started: its prompt, the conversation's first message, ends with the
+    # record of the checkout it checks.
+    properties = [stated("proved") | {"property_id": runner.property_uuid(property_id)} for property_id in IDS]
+    requests = api_server(*[_conversation("idle", properties)] * 40)
+    argv = ("ci", "--directory", str(repo), "--no-junit")
+    assert _main(monkeypatch, *argv) == EXIT_SUCCESS
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        assert _main(monkeypatch, *argv, "--project", PROJECT_ID) == EXIT_SUCCESS
+
+    assert len([r for r in requests if r.method == "POST" and r.url.path.endswith("/projects")]) == 1
+    [read] = [r for r in requests if r.url.path.endswith("/events") and r.url.params.get("after") == "-1"]
+    assert read.url.params["limit"] == "5"
+    shown = next(m for m in caplog.messages if "formal verification" in m).splitlines()
+    assert ["  PASS  write_when_full", "  PASS  read_when_empty"] == [line for line in shown if "PASS" in line]
+
+
+def test_review_tells_a_conversation_to_register_properties_with_its_own_tool(
+    repo: Path, api_server, conversations, monkeypatch
+):
+    requests = api_server(*[_conversation("idle", [stated("proved")])] * 20)
+
+    assert _main(monkeypatch, "review", "--directory", str(repo), "--scope", "all", "--no-junit") == EXIT_SUCCESS
+
+    [create] = [json.loads(r.content) for r in requests if r.method == "POST" and r.url.path.endswith("/projects")]
+    assert "register each one with add_property, and prove it" in create["prompt"]
+
+
 LEAN_STATEMENT = "@[expose] public def fifo_no_overflow : Prop :=\n  ∀ T : Execution, NoOverflow T"
 LEAN_PROPERTY_FILE = (
     f"module\n\npublic import AristotleHWOut.Public.Fifo\npublic import Spec.Setup\n\n{LEAN_STATEMENT}\n"
@@ -6364,3 +6552,21 @@ async def test_a_spec_file_a_lean_statement_imports_that_git_does_not_track_stop
         "`git add`, and if an ignore rule matches it, let it through the rule first."
     )
     run.submit.assert_not_awaited()
+
+
+def test_ci_checks_a_lean_property_in_a_project_with_tasks_where_new_projects_are_conversations(
+    lean_repo: Path, api_server, conversations, monkeypatch
+):
+    # A conversation takes no read-only files, and has no Lean text to compare with the committed statement, so the
+    # run isn't one. Aristotle's refusal of a file ends it at the create.
+    refusal = {
+        "detail": {"code": runner.READ_ONLY_REFUSAL_CODE, "message": "Aristotle didn't publish Spec/Setup.lean."}
+    }
+    requests = api_server(*[httpx.Response(400, json=refusal)] * 5)
+
+    assert _main(monkeypatch, "ci", "--directory", str(lean_repo), "--no-junit") == EXIT_USAGE_ERROR
+
+    [create] = [request for request in requests if request.method == "POST"]
+    assert create.url.path.endswith("/project")
+    assert b'"read_only_files": ["Spec/Property.lean", "Spec/Setup.lean"]' in create.content
+    assert b"add_spec_declaration" in create.content

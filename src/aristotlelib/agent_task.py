@@ -52,6 +52,7 @@ class TaskStatus(Enum):
     OUT_OF_BUDGET = "OUT_OF_BUDGET"  # Task could not complete in time
     FAILED = "FAILED"  # Unexpected error
     CANCELED = "CANCELED"  # Task was canceled
+    PAUSED = "PAUSED"  # Paused at a credit check-in or out of credits, until its owner resumes or cancels it
 
     @classmethod
     def _missing_(cls, value):
@@ -499,8 +500,6 @@ class AgentTask(AristotleObject):
         outage: str | None = None
         # The project's properties as last counted for the display; None while none are listed.
         counts: str | None = None
-        # The tasks the counts are judged against, once listed: the earlier ones have ended, so one listing serves.
-        judged_by: list[AgentTask] | None = None
         # The count under way, which runs beside the loop: no frame or event waits for it.
         counting: asyncio.Future | None = None
         # Whether the wait has begun the last line of how the task ended.
@@ -518,26 +517,19 @@ class AgentTask(AristotleObject):
                 del recent[:-num_events]
 
         async def count_properties() -> None:
-            """Count the project's properties for the display as `show` counts them, judged against its tasks; a
-            failure, its retries included, is logged at debug level, and the last count kept."""
-            nonlocal counts, judged_by
-            # Imported here: both modules import this one.
-            from aristotlelib.cli.api_action import fetch_tasks
+            """Count the project's properties for the display as `show` counts them; a failure, its retries included,
+            is logged at debug level, and the last count kept."""
+            nonlocal counts
+            # Imported here: that module imports this one.
             from aristotlelib.cli.command.show import format_property_counts
 
             try:
                 with api_request.quietly(_always):
                     properties = await Declaration.list_all_for_project(self.project_id, DeclarationType.PROPERTY)
-                    tasks = (
-                        judged_by
-                        if judged_by is not None
-                        else await fetch_tasks(self.project_id, properties, self, strict=True)
-                    )
             except Exception as e:
                 logger.debug(f"Could not count the project's properties: {e}")
                 return
-            judged_by = tasks
-            counts = f"Properties: {format_property_counts(properties, tasks)}" if properties else None
+            counts = f"Properties: {format_property_counts(properties)}" if properties else None
 
         def recount() -> None:
             """Start a count for the display while the run goes on and none is under way; the next frame shows it."""

@@ -3202,8 +3202,9 @@ async def _uploaded(project_dir: Path, include_ignored: bool = False) -> tuple[s
     """The file name and the archive that creating a project from ``project_dir`` uploads."""
     client = _upload_mock_client()
     with patched_client(client):
+        # As a project with tasks, whose create is the one request: a test runs this in a process of its own.
         await Project.create_from_directory(
-            prompt="Verify this", project_dir=project_dir, include_ignored=include_ignored
+            prompt="Verify this", project_dir=project_dir, include_ignored=include_ignored, _conversation=False
         )
 
     return client.uploaded
@@ -5060,7 +5061,6 @@ async def test_a_wait_off_a_terminal_prints_the_counts_as_they_change_and_logs_t
         patched_client(_streaming_client(events)),
         patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(return_value=[_pending_question(1)])),
         patch("aristotlelib.agent_task.Declaration.list_all_for_project", new=listed),
-        patch("aristotlelib.cli.api_action.fetch_tasks", new=AsyncMock(return_value=[task])),
         patch("aristotlelib.progress_utils.stdout_is_terminal", return_value=terminal),
         patch("aristotlelib.agent_task.can_prompt", return_value=terminal),
         patch("aristotlelib.agent_task.run_question_flow", new=flow),
@@ -5099,7 +5099,6 @@ async def test_at_a_terminal_the_counts_stay_in_the_frame_and_never_go_above_it(
         patched_client(_streaming_client(events)),
         patch("aristotlelib.agent_task.Question.list_for_task", new=AsyncMock(return_value=[])),
         patch("aristotlelib.agent_task.Declaration.list_all_for_project", new=listed),
-        patch("aristotlelib.cli.api_action.fetch_tasks", new=AsyncMock(return_value=[task])),
         patch("aristotlelib.progress_utils.stdout_is_terminal", return_value=True),
         patch("aristotlelib.progress_utils.ProgressDisplay.draw") as shown,
     ):
@@ -5311,7 +5310,7 @@ async def test_at_a_terminal_what_follows_a_wait_prints_below_its_last_frame(end
     assert screen[-1] == "After the wait."
 
 
-def _property(number: int, status: DeclarationStatus, last_updated: datetime = datetime(2024, 1, 1)) -> Declaration:
+def _property(number: int, status: DeclarationStatus) -> Declaration:
     return Declaration(
         project_id="proj-wait",
         declaration_id=f"declaration-{number}",
@@ -5321,12 +5320,12 @@ def _property(number: int, status: DeclarationStatus, last_updated: datetime = d
         status=status,
         filename="Spec/Fifo.lean",
         created_at=datetime(2024, 1, 1),
-        last_updated=last_updated,
+        last_updated=datetime(2024, 1, 1),
     )
 
 
 async def _frames_of_a_wait(
-    list_properties: AsyncMock, client: AsyncMock, task: AgentTask | None = None, *, interactive: bool = True, **wait
+    list_properties: AsyncMock, client: AsyncMock, *, interactive: bool = True, **wait
 ) -> list[list[str]]:
     """The frames a wait draws through ``client``, the project's properties listed by ``list_properties``."""
     with (
@@ -5335,7 +5334,7 @@ async def _frames_of_a_wait(
         patch("aristotlelib.agent_task.Declaration.list_all_for_project", new=list_properties),
         patch("aristotlelib.progress_utils.ProgressDisplay.draw") as shown,
     ):
-        await (task or _waiting_task()).wait_for_completion(interactive=interactive, **wait)
+        await _waiting_task().wait_for_completion(interactive=interactive, **wait)
     return [frame.args[0] for frame in shown.call_args_list]
 
 
@@ -5390,57 +5389,6 @@ async def test_a_property_count_that_fails_keeps_the_last_one_quietly_and_the_wa
     assert "Could not count the project's properties: HTTP 502 after 5 attempts" in caplog.messages
     assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
     assert caplog.messages[-1] == "Task complete!"
-
-
-async def test_a_proof_an_earlier_run_left_unchecked_counts_as_unchecked_while_the_next_run_goes_on(monkeypatch):
-    monkeypatch.setattr("aristotlelib.agent_task.QUESTION_REFRESH_SECONDS", 0.05)
-    task = _waiting_task()
-    earlier = task.model_copy(
-        update={
-            "agent_task_id": "task-earlier",
-            "status": TaskStatus.OUT_OF_BUDGET,
-            "created_at": datetime(2023, 1, 1),
-        }
-    )
-    # Two proofs the earlier run set and never checked, and one this run, refreshed as begun 2024-01-01, set.
-    properties = [
-        _property(1, DeclarationStatus.PROVED, last_updated=datetime(2023, 6, 1)),
-        _property(2, DeclarationStatus.PROVED, last_updated=datetime(2023, 6, 1)),
-        _property(3, DeclarationStatus.PROVED, last_updated=datetime(2024, 1, 2)),
-    ]
-    list_properties = AsyncMock(return_value=properties)
-    project = Mock(get_tasks=AsyncMock(return_value=([task, earlier], None)))
-
-    with patch("aristotlelib.cli.api_action.Project.from_id", new=AsyncMock(return_value=project)):
-        frames = await _frames_of_a_wait(
-            list_properties, _quiet_client([_plain_event("event-1", "Working")], quiet_seconds=0.5), task
-        )
-
-    assert {count for count in _counts(frames) if count is not None} == {
-        "Properties: 1 proved · 0 refuted · 0 in progress · 2 unchecked"
-    }
-    # The earlier tasks have ended, so the first listing of them serves every count.
-    assert list_properties.await_count > 1 and project.get_tasks.await_count == 1
-
-
-async def test_a_count_whose_verdicts_cannot_be_judged_is_not_shown(monkeypatch, caplog):
-    """As when the project's tasks can't be listed, so an earlier run's verdicts can't be told checked or not."""
-    monkeypatch.setattr("aristotlelib.agent_task.QUESTION_REFRESH_SECONDS", 0.05)
-    project = Mock(get_tasks=AsyncMock(side_effect=AristotleAPIError("HTTP 503 after 5 attempts", 503)))
-
-    with (
-        patch("aristotlelib.cli.api_action.Project.from_id", new=AsyncMock(return_value=project)),
-        caplog.at_level(logging.DEBUG, logger="aristotle"),
-    ):
-        frames = await _frames_of_a_wait(
-            AsyncMock(return_value=[_property(1, DeclarationStatus.PROVED, last_updated=datetime(2023, 6, 1))]),
-            _quiet_client([_plain_event("event-1", "Working")], quiet_seconds=0.5),
-        )
-
-    assert _counts(frames) == [None] * len(frames)
-    assert project.get_tasks.await_count > 1
-    assert "Could not count the project's properties: HTTP 503 after 5 attempts" in caplog.messages
-    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
 
 
 async def test_a_count_under_way_holds_up_no_frame_runs_alone_and_ends_with_the_wait(monkeypatch):
@@ -8023,6 +7971,18 @@ async def test_a_create_sends_read_only_files_only_when_given(read_only_files, a
 
     body = _create_body(requests[0])
     assert body.get("read_only_files") == (list(read_only_files) or None)
+
+
+async def test_a_create_with_read_only_files_is_not_a_conversation_where_new_projects_are(api_server):
+    # A conversation takes no read-only files, so it would drop them.
+    requests = api_server(_record())
+
+    with patch("aristotlelib.conversation.conversations_enabled", AsyncMock(return_value=True)):
+        created = await Project.create(prompt="Prove it", read_only_files=["Spec/Property.lean"])
+
+    [create] = requests
+    assert create.url.path.endswith("/project") and not created.conversation
+    assert _create_body(create)["read_only_files"] == ["Spec/Property.lean"]
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ import logging
 
 from aristotlelib.agent_task import AgentTask
 from aristotlelib.api_request import AristotleAPIError, before_sending
+from aristotlelib.cli import conversation
 from aristotlelib.cli.api_action import (
     PROJECT_REFERENCE_HELP,
     APIAction,
@@ -83,13 +84,21 @@ class QuestionsAction(APIAction):
 
     async def run_action(self, args: argparse.Namespace) -> int | None:
         with before_sending(_unanswered(len(args.answer))) if args.answer else contextlib.nullcontext():
-            args.project_id, listed = await Project._resolve(args.project_id)
-            task = await self._find_task(args, listed)
-            if task is None:
-                return EXIT_NOT_FOUND if args.answer else None
+            args.project_id, project = await Project._resolve(args.project_id)
+            if args.task_id is not None and same_project_id(args.task_id, args.project_id):
+                # A conversation has no tasks, and shows its work as one, under the project's id.
+                args.task_id = None
+            if args.task_id is None and project is None:
+                project = await Project.from_id(args.project_id)
+            if project is not None and project.conversation:
+                task, questions = await conversation.read(args.project_id)
+            else:
+                task = await self._find_task(args, project)
+                if task is None:
+                    return EXIT_NOT_FOUND if args.answer else None
 
-            # As on the web, an open question is awaiting an answer only while its run is live.
-            questions = await Question.list_for_task(task.agent_task_id, run_live=task.live)
+                # As on the web, an open question is awaiting an answer only while its run is live.
+                questions = await Question.list_for_task(task.agent_task_id, run_live=task.live)
 
         if args.answer:
             return await self._answer(args, task, questions)

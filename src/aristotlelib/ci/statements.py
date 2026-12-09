@@ -2,6 +2,7 @@
 checks before the upload, and what a run registered for each, which it checks against those files after the run."""
 
 import dataclasses
+import functools
 import os
 import re
 import stat
@@ -48,6 +49,23 @@ _COMMAND_IN = re.compile(r"\s*(?:open|set_option|omit|include|variable|attribute
 
 _CONTINUING = re.compile(r"\||(?:where|termination_by|decreasing_by|deriving)\b")
 """Starts a line that goes on with the declaration above it, even at the declaration's own indent."""
+
+_SCOPE = re.compile(
+    r"\s*(?:@\[(?:[^\[\]]|\[[^\[\]]*\])*\]\s*)*(?:(?:noncomputable|public|meta)\s+)*"
+    r"(?P<command>namespace|section|mutual|end)(?!\S)[ \t]*(?P<name>(?:«[^»]*»|[^\s«])*)(?P<rest>.*)"
+)
+"""A line that opens a scope, a ``namespace`` or a ``section``, perhaps named, and the section perhaps ``noncomputable``,
+``public`` or ``meta`` past attributes, or a ``mutual`` block, or that closes one with ``end``, perhaps named, and what
+follows the name."""
+
+_ESCAPE = re.compile(r"\\.")
+"""A backslash and the character it escapes, as in a string's ``\\"``."""
+
+_SCOPE_WORD = re.compile(r"\b(?:namespace|section|mutual|end)\b")
+"""A word that opens or closes a scope, wherever it stands in a line."""
+
+_RAW_STRING = re.compile(r'(?<![\w.])r#*"')
+"""Opens a raw string, as ``r"`` or ``r#"`` does, in which a backslash escapes nothing."""
 
 _SAYS_IT_DOES_NOT_BUILD = re.compile(
     r"[\s>#]*(?P<marks>[*_`]*)(?:doesn['\u2019]t|does\s+not)\s+build(?P=marks)?"
@@ -106,6 +124,59 @@ def occurrences(text: str, snippet: str) -> int:
     return len(_found(text, snippet)[0])
 
 
+def declared_name(snippet: str) -> str | None:
+    """The name that the first line of code of ``snippet``, Lean, declares, past comments, docstrings, attribute lines
+    and lines such as ``open Classical in``, as written; None where that line declares none."""
+    stripped = _without_comments(snippet).split("\n")
+    code = [
+        line for line in stripped if line.strip() and not (_ATTRIBUTE.fullmatch(line) or _COMMAND_IN.fullmatch(line))
+    ]
+    declared = _DECLARES.search(code[0]) if code else None
+    if declared is None:
+        return None
+    # A universe list, as in ``f.{u}``, leaves its dot on the name.
+    return declared["name"].rstrip(".")
+
+
+def declared_at(text: str, first: int, last: int) -> str | None:
+    """The name that lines ``first`` to ``last``, 1-based, of ``text``, Lean, declare, as declared_name() reads them alone
+    and with the file's comments taken out, which tells a line inside a comment that opens above them from code; None
+    where the two readings differ."""
+    alone = declared_name("\n".join(text.split("\n")[first - 1 : last]))
+    in_file = declared_name("\n".join(_without_comments(text).split("\n")[first - 1 : last]))
+    return alone if alone == in_file else None
+
+
+def namespace_at(text: str, line: int) -> str | None:
+    """The namespace that ``text``, Lean, has open at the start of its 1-based ``line``, as ``A.B``, each part as
+    written, by the scopes that the lines above it open and close, outside comments, one for each part of a name: ""
+    where none is, and None where it is unsure: where an ``end`` closes more than are open, a scope's line holds more
+    than its name, a ``namespace`` has none on its line, a word that opens or closes a scope stands anywhere but at the
+    start of its line, or a line above holds a string it doesn't close, which may hold what reads as a comment or a
+    scope, a raw string, or a character literal of a quote."""
+    # Each open scope's part of the namespace: "" for a section's or a mutual block's.
+    scopes: list[str] = []
+    for code in _without_comments(text).split("\n")[: line - 1]:
+        unescaped = _ESCAPE.sub("", code)
+        # A character literal of a quote or a raw string throws the count of a line's strings off.
+        if unescaped.count('"') % 2 or "'\"'" in unescaped or _RAW_STRING.search(code):
+            return None
+        if (scope := _SCOPE.match(code)) is None:
+            if _SCOPE_WORD.search(code):
+                return None
+            continue
+        if scope["rest"].strip() or (scope["command"] == "namespace" and not scope["name"]):
+            return None
+        parts = _MODULE_PART.findall(scope["name"]) or [""]
+        if scope["command"] == "end":
+            if len(parts) > len(scopes):
+                return None
+            del scopes[len(scopes) - len(parts) :]
+        else:
+            scopes += parts if scope["command"] == "namespace" else [""] * len(parts)
+    return ".".join(part for part in scopes if part)
+
+
 def whole_declaration(text: str, snippet: str, identifier: str) -> bool:
     """Whether ``snippet``, which occurs once in ``text``, is the whole declaration of ``identifier`` there: its first
     line of code, past comments, docstrings, attribute lines and lines such as ``open Classical in``, declares a name
@@ -116,15 +187,10 @@ def whole_declaration(text: str, snippet: str, identifier: str) -> bool:
     starts, wanted = _found(text, snippet)
     if len(starts) != 1:
         return False
-    stripped = _without_comments(snippet).split("\n")
-    code = [
-        line for line in stripped if line.strip() and not (_ATTRIBUTE.fullmatch(line) or _COMMAND_IN.fullmatch(line))
-    ]
-    declared = _DECLARES.search(code[0]) if code else None
+    declared = declared_name(snippet)
     if declared is None:
         return False
-    # A universe list, as in ``f.{u}``, leaves its dot on the name.
-    name = declared["name"].replace("«", "").replace("»", "").removeprefix("_root_.").rstrip(".")
+    name = declared.replace("«", "").replace("»", "").removeprefix("_root_.")
     whole = identifier.replace("«", "").replace("»", "")
     if whole != name and not whole.endswith(f".{name}"):
         return False
@@ -137,6 +203,8 @@ def whole_declaration(text: str, snippet: str, identifier: str) -> bool:
     return len(after) - len(after.lstrip(" \t")) <= depth and not _CONTINUING.match(after.lstrip(" \t"))
 
 
+# Cached: each of a specification's statements reads its whole file without comments.
+@functools.lru_cache(maxsize=16)
 def _without_comments(text: str) -> str:
     """``text``, Lean, with its ``--`` comments and nested ``/- -/`` comments, docstrings included, taken out; a comment
     left open runs to the end."""

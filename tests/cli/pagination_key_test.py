@@ -28,7 +28,7 @@ async def _run(command: str, error: AristotleAPIError, key: str | None = "not-a-
         with patch("aristotlelib.cli.command.list.Project.list_projects", AsyncMock(side_effect=error)):
             await action.run_action(action.parser.parse_args(paging))
         return
-    project = Mock(spec=Project, description=None)
+    project = Mock(spec=Project, conversation=False, description=None)
     project.project_id = "project-123"
     if command == "tasks":
         action = _action(TasksAction)
