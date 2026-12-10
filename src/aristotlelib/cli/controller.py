@@ -14,12 +14,13 @@ import re
 import sys
 import traceback
 from collections.abc import Iterable, Sequence
-from typing import Any, ClassVar, NoReturn
+from typing import Any, ClassVar, NoReturn, TextIO
 
 import aristotlelib.cli.command as _command_pkg
 from aristotlelib import progress_utils
 from aristotlelib.api_request import get_web_url, set_surface
 from aristotlelib.ci import context, github
+from aristotlelib.cli import update_notice
 from aristotlelib.cli.api_action import VERBOSE_HELP, APIAction, HelpFormatter, interrupt_newline, interrupted
 from aristotlelib.cli.version import get_version
 from aristotlelib.exit_codes import EXIT_BROKEN_PIPE, EXIT_INFRASTRUCTURE_ERROR, EXIT_USAGE_ERROR
@@ -246,9 +247,10 @@ def _configure_logging() -> None:
     logging.getLogger("httpcore").disabled = True
 
 
-def _discard_output() -> None:
-    """Point stdout and stderr at the null device, so the interpreter's flush at exit has no closed pipe to fail on."""
-    for stream in (sys.stdout, sys.stderr):
+def _discard_output(*streams: TextIO) -> None:
+    """Point ``streams``, stdout and stderr where none is named, at the null device, so the interpreter's flush at exit
+    has nothing left to fail on."""
+    for stream in streams or (sys.stdout, sys.stderr):
         try:
             os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
         except (AttributeError, OSError, ValueError):
@@ -269,11 +271,39 @@ def _flush_output() -> None:
             pass
 
 
+def _flushed(stream: TextIO | None) -> bool:
+    """Whether ``stream`` has written all it was given: it is None, or flushes without an error."""
+    try:
+        if stream is not None:
+            stream.flush()
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _show_update_notice() -> None:
+    """update_notice.show(), once what the command printed is out: a pipe nothing reads any more raises first. Where
+    stderr took the command's own output but fails to take the notice, the notice goes to the null device, so it never
+    changes the exit code."""
+    _flush_output()
+    took_output = _flushed(sys.stderr)
+    update_notice.show()
+    if took_output and not _flushed(sys.stderr):
+        _discard_output(sys.stderr)
+
+
 def main():
     """Main entry point for the Aristotle CLI; output to a pipe nothing reads any more ends it quietly with 141."""
     try:
         try:
-            return _main()
+            try:
+                code = _main()
+            except SystemExit:
+                # Some commands end an error so, after answers that may have named a release.
+                _show_update_notice()
+                raise
+            _show_update_notice()
+            return code
         finally:
             # Output still buffered fails here, rather than in the interpreter's flush at exit; logging keeps what it
             # could not write to stderr.

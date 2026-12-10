@@ -33,7 +33,7 @@ def _first_env(*names: str) -> str | None:
     return None
 
 
-def _turned_on(name: str) -> bool:
+def turned_on(name: str) -> bool:
     """Whether the variable ``name`` is set to anything but ``0`` or ``false``, the latter in any letter case: each CI
     system sets its own to ``true``."""
     return os.environ.get(name, "").lower() not in ("", "0", "false")
@@ -50,7 +50,7 @@ _JENKINS_VARIABLES = ("JENKINS_URL", "JENKINS_HOME", "JENKINS_NODE_COOKIE", "HUD
 def detect_system(*, set_to_false: bool = False) -> CISystem:
     """The CI system the environment names, from its variables alone; with ``set_to_false``, also one whose own
     variable is set to ``0`` or ``false``, which turns its reports off but not its runner."""
-    named = _set if set_to_false else _turned_on
+    named = _set if set_to_false else turned_on
     # Checked most-specific first: several systems also set the generic CI variable.
     if named("GITHUB_ACTIONS"):
         return CISystem.GITHUB

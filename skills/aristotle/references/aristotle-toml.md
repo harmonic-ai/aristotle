@@ -159,14 +159,19 @@ every run to prove exactly that statement, while the other kinds are formalized 
 
 - `aristotle ci setup` writes a `lean` property for each statement its run published, and saves the file that holds
   it under the folder the run checks, with the files in its folder that it imports, such as `Spec/Setup.lean`. It names
-  them in its `git add` line: commit those with the manifest, unchanged, and not the rest of the run's download.
+  them in its `git add` line: commit those with the manifest, unchanged, and not the rest of the run's download. A
+  statement that imports modules Lean finds only when its top folder is the root of the Lean sources, as `Fifo.Setup`
+  for `Spec/Fifo/Setup.lean`, isn't written as a `lean` property, with a warning that says why: `aristotle ci` builds
+  from the top of the repository, so it can't build such a statement.
 - Never edit those files, or write a `lean` property for Lean you or the user wrote: an edited statement is Lean you
   wrote, which Aristotle doesn't verify. To state a property differently, use another kind, or a statement from a new
   run that `ci setup --from` saves.
 - Before the upload, `aristotle ci` exits 2 when a `lean` property's file, or a file of its folder that it imports,
   isn't in the checkout, isn't tracked by git, is held back by an ignore rule, is a link or in a folder that is one,
   or isn't UTF-8. `--dry-run` lists the files the run is asked to leave as they are: those and the committed files of
-  their folder they import, never an interface Aristotle generates.
+  their folder they import, never an interface Aristotle generates. It also lists the modules they import that the
+  upload doesn't hold, libraries such as Mathlib aside: mostly interfaces the run is asked to generate under those
+  names, and never to write itself.
 
 ## Creating a manifest
 

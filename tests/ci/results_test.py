@@ -827,6 +827,68 @@ def test_a_lean_property_registered_with_another_statement_fails_whatever_its_ve
     assert results.exit_code(FailOn.FAILURE) == EXIT_VERIFICATION_FAILED
 
 
+CONVERSATION_LEAN = dataclasses.replace(LEAN, statement="fifo_no_overflow")
+"""LEAN as a conversation checks it: COMMITTED declares it at its root, which a conversation's lines show."""
+
+
+def _specified(lines: tuple[int, int] | None, status: DeclarationStatus = DeclarationStatus.PROVED) -> Declaration:
+    """What a conversation registered under LEAN's id: a label, no Lean text, and ``lines`` of Spec/Property.lean,
+    where the run published it, as its public specification."""
+    evidence = DeclarationEvidence.COUNTEREXAMPLE if status == DeclarationStatus.REFUTED else None
+    declaration = _declared("fifo_no_overflow", name="fifo label", status=status, evidence=evidence)
+    declaration._lean_lines = lines
+    return declaration
+
+
+def _conversation_results(
+    declaration: Declaration, requested: RequestedProperty = CONVERSATION_LEAN, changed_files: tuple[str, ...] = ()
+) -> RunResults:
+    return RunResults.from_declarations(
+        [declaration],
+        duration_seconds=1.0,
+        requested=[requested],
+        committed=COMMITTED,
+        changed_files=changed_files,
+        conversation=True,
+    )
+
+
+def test_a_conversation_s_lean_property_passes_on_the_lines_that_declare_the_committed_statement():
+    [row] = _conversation_results(_specified((5, 6))).properties
+
+    assert row.passed and row.statement_failure is None
+
+
+@pytest.mark.parametrize(
+    ("declaration", "requested", "changed_files", "reason"),
+    [
+        (
+            _specified((5, 6)),
+            LEAN,
+            (),
+            "Aristotle registered it as fifo_no_overflow, not as Fifo.fifo_no_overflow.",
+        ),
+        (
+            _specified((5, 6)),
+            CONVERSATION_LEAN,
+            ("Spec/Property.lean",),
+            "The run changed Spec/Property.lean, which its statement relies on, from the committed version.",
+        ),
+        (_specified((6, 6)), CONVERSATION_LEAN, (), "Aristotle registered no Lean statement for it."),
+        (_specified((5, 7)), CONVERSATION_LEAN, (), "Aristotle registered no Lean statement for it."),
+        (_specified(None), CONVERSATION_LEAN, (), "Aristotle registered no Lean statement for it."),
+    ],
+    ids=["another name", "its file changed", "part of its declaration", "past its end", "its file not published"],
+)
+def test_a_conversation_s_lean_property_fails_unless_its_published_lines_declare_the_committed_statement(
+    declaration: Declaration, requested: RequestedProperty, changed_files: tuple[str, ...], reason: str
+):
+    [row] = _conversation_results(declaration, requested, changed_files).properties
+
+    assert row.failed and row.label == statements.NOT_THE_COMMITTED_STATEMENT
+    assert row.statement_failure is not None and row.statement_failure.reason.startswith(reason)
+
+
 def test_a_lean_property_whose_statement_no_longer_builds_fails():
     results = _lean_results(_stated(DeclarationStatus.IN_PROGRESS, description="Doesn't build: unknown field `full`"))
     [row] = results.properties

@@ -284,6 +284,12 @@ def restore_surface(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
+def no_latest_cli_version(monkeypatch: pytest.MonkeyPatch):
+    """Forget the newest CLI release an answer named: a later test's command would end with the update notice."""
+    monkeypatch.setattr(api_request, "_latest_cli_version", None)
+
+
+@pytest.fixture(autouse=True)
 def no_retry_backoff(monkeypatch: pytest.MonkeyPatch):
     """Retry at once; a test of the delays sets RETRY_BACKOFF_SECONDS itself."""
     monkeypatch.setattr(api_request, "RETRY_BACKOFF_SECONDS", 0)

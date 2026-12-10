@@ -58,7 +58,7 @@ from aristotlelib.cli.login_flow import LoginError
 from aristotlelib.declaration import DeclarationStatus
 from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR
 from aristotlelib.project import Project, lookup_at_terminal
-from aristotlelib.shell import shell_commands, shell_hint
+from aristotlelib.shell import program_word, shell_commands, shell_hint
 from tests.ci.conftest import git, make_declaration
 from tests.cli.conftest import ci_setup_line
 from tests.conftest import (
@@ -550,6 +550,35 @@ def test_under_pwsh_outside_windows_the_hint_labels_both_forms(monkeypatch):
         "or, in PowerShell:\n"
         "  aristotle rename p-1 -- 'Bob''s proj'"
     )
+
+
+@pytest.mark.parametrize(
+    ("os_name", "path", "word"),
+    [
+        ("posix", "/usr/bin/python3", "/usr/bin/python3"),
+        ("posix", "/home/a user/.venv/bin/python", "'/home/a user/.venv/bin/python'"),
+        ("posix", "=python", "'=python'"),
+        ("nt", r"C:\Users\ana\.venv\Scripts\python.exe", r"C:\Users\ana\.venv\Scripts\python.exe"),
+        ("nt", r"C:\Program Files\Python312\python.exe", r'"C:\Program Files\Python312\python.exe"'),
+        ("nt", r"C:\Users\a=b\python.exe", r'"C:\Users\a=b\python.exe"'),
+        ("nt", r"C:\Users\100%\python.exe", r"& 'C:\Users\100%\python.exe'"),
+        ("nt", r"C:\Users\Bob's!\python.exe", r"& 'C:\Users\Bob''s!\python.exe'"),
+    ],
+    ids=[
+        "posix, plain",
+        "posix, a space",
+        "posix, a leading =",
+        "plain",
+        "a space",
+        "an =",
+        "a percent",
+        "a quote and !",
+    ],
+)
+def test_a_programs_path_is_quoted_as_the_first_word_of_a_command(monkeypatch, os_name, path, word):
+    monkeypatch.setattr("aristotlelib.shell.os.name", os_name)
+
+    assert program_word(path) == word
 
 
 def test_commands_given_together_are_split_for_every_shell_if_one_of_them_needs_it(monkeypatch):

@@ -1231,7 +1231,8 @@ def test_ci_setup_from_a_conversation_writes_a_lean_property_for_the_lines_of_it
 
     written = manifest.load(tmp_path / "aristotle.toml").properties
     assert [(p.id, p.kind, p.statement, p.file) for p in written] == [
-        ("p-proved", manifest.Kind.LEAN, "fifo_order", "Spec/Property.lean"),
+        # Under its label, where it has one.
+        ("queue_fifo", manifest.Kind.LEAN, "fifo_order", "Spec/Property.lean"),
         ("p-refuted", manifest.Kind.NATURAL_LANGUAGE, "The queue is refuted", None),
         ("p-unresolved", manifest.Kind.NATURAL_LANGUAGE, "The queue is unresolved", None),
     ]

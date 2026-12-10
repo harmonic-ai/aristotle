@@ -358,6 +358,7 @@ class RunResults:
         stopped_summary: str | None = None,
         committed: Mapping[str, str] | None = None,
         changed_files: Collection[str] = (),
+        conversation: bool = False,
     ) -> "RunResults":
         """Build results from a run's declarations.
 
@@ -366,7 +367,8 @@ class RunResults:
         is every registered, unwithdrawn property. Every property of a run that ran out of budget or time is unchecked,
         and every proof of one that failed or was cancelled. A ``lean`` property fails, whatever its checked verdict,
         as statements.failure() says, by ``committed``, which maps the run's read-only files to their committed text,
-        and ``changed_files``, those of them the run published changed.
+        and ``changed_files``, those of them the run published changed; a ``conversation``'s properties as
+        statements.registered() reads them.
         """
         reported = _reported_properties(declarations)
 
@@ -385,6 +387,8 @@ class RunResults:
             texts = committed or {}
             relied_on = statements.with_imports({p.file: texts[p.file]}, texts.get) if p.file in texts else {}
             changed = [file for file in relied_on if file in changed_files]
+            if conversation:
+                declaration = statements.registered(p, declaration, texts.get(p.file))
             return statements.failure(p, declaration, texts.get(p.file), changed)
 
         if requested is None:

@@ -243,7 +243,10 @@ that matches, line endings aside, it leaves as it is. A folder on the way that i
 which git tracks no file, stops it, even with `--force`. A property without such a statement, such as a
 claim Aristotle stated only in prose, is written as before, and so is one whose statement Aristotle
 reports doesn't build, or whose statement's file imports a file of its folder that the project doesn't
-hold, with a comment that says so.
+hold, or imports modules that Lean finds only when that folder is the root of the Lean sources, as
+`Fifo.Setup` for `Spec/Fifo/Setup.lean`, with a comment that says so. `aristotle ci` builds from the top
+of the repository, so such a statement wouldn't build in a run: `aristotle ci setup` also warns, naming
+each property.
 
 Before the upload, the step checks that each `lean` property's file, and each file of its folder that it
 imports, goes up as committed: one that isn't in the checkout, isn't tracked by git, is held back by an
@@ -251,8 +254,16 @@ ignore rule, is a link or in a folder that is one, or isn't UTF-8 stops the step
 it. The run is asked to register each statement under its id with that name, file and text, to prove or
 refute it as written, and to leave its file, and the committed files of its folder that it imports, as
 they are, and to state any other property in a file of its own. An interface Aristotle generates from
-your code is never among them, since a run must be free to build it again, even if you commit one. The
-run is also sent those files as read-only, which `--dry-run` lists. A file you edit is no longer one
+your code is never among them, since a run must be free to build it again, even if you commit one. On
+an account whose new projects are conversation projects, the run registers each statement under a UUID
+made from its id instead, with its file and the first and last lines of its declaration there, and it
+publishes that file unchanged. The run is also sent those files as read-only, which `--dry-run` lists, or,
+for a conversation project, which takes no read-only files, its prompt lists them. It's told which modules those files
+import that the upload doesn't hold, such as `clamp.Public`, which Aristotle generates from `clamp.c`.
+Libraries such as Mathlib aren't named. The run is asked to generate each such interface under the name
+they import it by, even where that isn't the one it would choose, never to write such a module itself,
+and, if a statement still imports a missing module once those interfaces are generated, to report it as
+one that no longer builds. `--dry-run` lists those modules too. A file you edit is no longer one
 Aristotle published, and the run gets it as Lean you wrote, which nothing yet stops from passing: review
 a change to one of those files in the pull request as you would a change to the manifest. Once Aristotle
 refuses a run over such a file, the step exits `2` with Aristotle's reason. When the account has used up
@@ -264,7 +275,8 @@ checked: Aristotle refuses it at once, and the step exits `2`, as for a manifest
 A `lean` property passes or fails on the statement it names alone. Whatever its verdict, it fails the
 build as `not the committed statement` when the run registered it under another name, in another file,
 or with text that isn't the whole of its declaration as the file holds it, or when the run published its
-file, or a file it imports, changed. It fails as `statement doesn't build` when Aristotle reports that the
+file, or a file it imports, changed. For a conversation project, it fails the same way when the lines the
+run registered don't declare the name the manifest gives, or when the run didn't publish its file. It fails as `statement doesn't build` when Aristotle reports that the
 statement no longer builds against the code, as when a signal it names was renamed, with Lean's error where
 Aristotle gives it. Then make the code fit the statement again, or replace the property: in plain
 language, or with a statement a new run publishes for the code as it is now, which `aristotle ci setup`
@@ -277,7 +289,7 @@ it makes without publishing it goes unseen.
 
 The GitLab and Jenkins recipes below pull the image `ghcr.io/harmonic-ai/aristotle:3`, which
 each release publishes. The GitHub Action runs the same image at its own release's version, so
-`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.7.0` stays on 3.7.0. The image is
+`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.8.0` stays on 3.8.0. The image is
 built for x86-64 (`linux/amd64`) only, so a runner on Arm needs x86-64 emulation to run it.
 
 Until Aristotle can re-check results it has already established, every `aristotle ci` run is a
@@ -636,8 +648,19 @@ whatever it reported, since its results are unchecked. With `--fail-on never`, a
 exits `0` even if it failed, while one the time budget cut exits `3`, as it hasn't finished; the other codes still report a run that could not be started or
 followed. A missing or invalid manifest exits `2`, and so does a tracked file the step can't read, as a
 repository it can't read does, but on Windows, where a file another program holds open gives the same error,
-it exits `3`. A `lean` property's file that can't go up as committed exits `2` too, as does a run Aristotle
-refuses over one, or a run that lists more read-only Lean files than an hour's budget admits. A run it
+it exits `3`. When the Rust workspace at the top of the upload, the one the `Cargo.toml` in the folder the step
+checks belongs to, lacks a path its `Cargo.toml` files ask for, such as a workspace member, a `path` dependency,
+a `[patch]` path or the workspace root a crate inherits from, the step exits `2` before anything goes up, as
+Cargo couldn't build it. So does an absolute path, or a workspace member, `exclude` entry, patch or
+`package.workspace` outside the folder the step uploads, in any `Cargo.toml` Aristotle reads, which leaves out
+those in the vendored sources a `.cargo/config.toml` names and any that starts with a byte-order mark, and a path
+into those vendored sources that a dependency, a patch or `package.workspace` gives, even one no crate uses, or a
+workspace member uploaded there that `exclude` doesn't leave out. The step names each missing path, with the
+`Cargo.toml` and the key in it that ask for it. It only warns of one that just a workspace deeper in the upload
+needs, of a dependency on a relative path outside the folder, which Aristotle leaves out of the workspace it
+prepares, and of each one when every property in the manifest is of kind `sva` or `c_function_no_ub`, which
+can't be about Rust code. A `lean` property's file that can't go up as committed exits `2` too, as does a run
+Aristotle refuses over one, or a run that lists more read-only Lean files than an hour's budget admits. A run it
 refuses once the account has used up its hourly budget of read-only Lean files exits `6`, as for a rate
 limit, at once, since no retry within the hour gets past it. Four
 things differ from the table for `aristotle ci` and `aristotle review`: an interrupted job

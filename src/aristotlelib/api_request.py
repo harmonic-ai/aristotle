@@ -29,7 +29,7 @@ import pydantic
 import socksio
 
 from aristotlelib import credentials
-from aristotlelib.cli.version import get_version
+from aristotlelib.cli.version import get_version, release_numbers
 from aristotlelib.endpoints import WEB_URL, get_web_url
 from aristotlelib.printable import printable
 
@@ -65,6 +65,8 @@ STREAM_OUTAGE_SECONDS = 600
 STREAM_READ_TIMEOUT_SECONDS = 90
 # Least time between the starts of two requests from this process: at most five a second, half the per-second limit.
 REQUEST_INTERVAL_SECONDS = 0.2
+# Header in which Aristotle's answers name the newest release of the CLI, such as 3.7.0.
+LATEST_CLI_VERSION_HEADER = "X-Aristotle-Latest-CLI-Version"
 # Header that makes a create or an ask safe to repeat on servers that take it; they answer 409 while its first copy runs.
 IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
 # How the detail of that 409 begins; a 409 with any other detail is final.
@@ -426,10 +428,36 @@ def set_surface(surface: Surface) -> None:
     _surface = surface
 
 
+def surface() -> Surface:
+    """What sends this process's requests, as set_surface() last named it."""
+    return _surface
+
+
 def user_agent() -> str:
     """The User-Agent of every request: ``aristotlelib/<version> (<surface>; python/<x.y>; <sys.platform>)``."""
     python = f"{sys.version_info.major}.{sys.version_info.minor}"
     return f"aristotlelib/{get_version()} ({_surface}; python/{python}; {sys.platform})"
+
+
+_latest_cli_version: tuple[tuple[int, ...], str] | None = None
+"""The release numbers and the text of the newest release of the CLI that an answer to this process has named."""
+
+
+def latest_cli_version() -> str | None:
+    """The newest release of the CLI that an answer to this process has named in LATEST_CLI_VERSION_HEADER, as named;
+    None until one names a release."""
+    return None if _latest_cli_version is None else _latest_cli_version[1]
+
+
+def _note_latest_cli_version(response: httpx.Response) -> None:
+    """Keep the release ``response`` names in LATEST_CLI_VERSION_HEADER if it is newer than any kept; a value that isn't
+    a release, as release_numbers() reads one, is ignored."""
+    global _latest_cli_version
+    named = response.headers.get(LATEST_CLI_VERSION_HEADER)
+    if named is None or (numbers := release_numbers(named)) is None:
+        return
+    if _latest_cli_version is None or numbers > _latest_cli_version[0]:
+        _latest_cli_version = (numbers, named)
 
 
 def new_http_client(
@@ -1483,6 +1511,7 @@ class AristotleRequestClient:
                             **body,
                         )
                     )
+                _note_latest_cli_version(response)
                 response.raise_for_status()
                 if (foreign := _foreign_body(response)) is not None:
                     raise _ForeignAnswer(foreign, request=response.request, response=response)
@@ -1581,6 +1610,7 @@ class AristotleRequestClient:
                 )
                 async with new_http_client(timeout=timeout) as client:
                     async with _streamed_get(client, url, headers) as response:
+                        _note_latest_cli_version(response)
                         if not response.is_success:
                             # Read the body for the server's detail before an error quoting the status line exists.
                             with _sending(headers.get("X-API-Key"), None):

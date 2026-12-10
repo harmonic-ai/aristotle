@@ -6204,6 +6204,19 @@ async def test_a_lean_run_asks_the_run_to_leave_the_statements_files_and_their_i
 
     assert run.code == EXIT_SUCCESS
     assert run.submit.await_args.kwargs["read_only_files"] == ["Spec/Property.lean", "Spec/Setup.lean"]
+    assert run.submit.await_args.kwargs["imports"] == ["AristotleHWOut.Public.Fifo"]
+
+
+async def test_a_lean_run_names_no_import_the_upload_holds_or_a_library_provides(action: CIAction, lean_repo: Path):
+    (lean_repo / "AristotleHWOut" / "Public").mkdir(parents=True)
+    (lean_repo / "AristotleHWOut" / "Public" / "Fifo.lean").write_text("module\n", encoding="utf-8")
+    git(lean_repo, "add", "-A")
+    git(lean_repo, "commit", "-qm", "interface")
+
+    run = await _run(action, ["--directory", str(lean_repo), "--no-junit"], declarations=[_stated()])
+
+    assert run.code == EXIT_SUCCESS
+    assert run.submit.await_args.kwargs["imports"] == []
 
 
 async def test_a_run_without_a_lean_property_has_no_read_only_files(action: CIAction, repo: Path):
@@ -6211,6 +6224,7 @@ async def test_a_run_without_a_lean_property_has_no_read_only_files(action: CIAc
 
     assert run.code == EXIT_SUCCESS
     assert run.submit.await_args.kwargs["read_only_files"] == []
+    assert run.submit.await_args.kwargs["imports"] == []
 
 
 async def test_a_dry_run_names_the_files_the_run_would_be_asked_to_leave_as_committed(
@@ -6224,7 +6238,19 @@ async def test_a_dry_run_names_the_files_the_run_would_be_asked_to_leave_as_comm
         "Dry run: would ask the run to leave the Lean statements' files as committed: Spec/Property.lean, "
         "Spec/Setup.lean" in caplog.messages
     )
+    assert (
+        "Dry run: would tell the run which modules those files import that the upload doesn't hold: "
+        "AristotleHWOut.Public.Fifo" in caplog.messages
+    )
     run.submit.assert_not_awaited()
+
+
+async def test_a_dry_run_names_no_module_without_a_lean_property(action: CIAction, repo: Path, caplog):
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--dry-run"])
+
+    assert run.code == EXIT_SUCCESS
+    assert "would tell the run which modules" not in caplog.text
 
 
 async def test_a_lean_propertys_file_git_does_not_track_stops_ci_before_anything_goes_up(
@@ -6554,19 +6580,343 @@ async def test_a_spec_file_a_lean_statement_imports_that_git_does_not_track_stop
     run.submit.assert_not_awaited()
 
 
-def test_ci_checks_a_lean_property_in_a_project_with_tasks_where_new_projects_are_conversations(
+def test_ci_checks_a_lean_property_in_a_conversation_where_new_projects_are_conversations(
     lean_repo: Path, api_server, conversations, monkeypatch
 ):
-    # A conversation takes no read-only files, and has no Lean text to compare with the committed statement, so the
-    # run isn't one. Aristotle's refusal of a file ends it at the create.
-    refusal = {
-        "detail": {"code": runner.READ_ONLY_REFUSAL_CODE, "message": "Aristotle didn't publish Spec/Setup.lean."}
-    }
-    requests = api_server(*[httpx.Response(400, json=refusal)] * 5)
+    answer = _conversation("idle", [])
+
+    def refuse_the_create(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/projects"):
+            return httpx.Response(400, json={"detail": "Refused here, to end the run."})
+        return answer(request)
+
+    requests = api_server(*[refuse_the_create] * 5)
 
     assert _main(monkeypatch, "ci", "--directory", str(lean_repo), "--no-junit") == EXIT_USAGE_ERROR
 
-    [create] = [request for request in requests if request.method == "POST"]
-    assert create.url.path.endswith("/project")
-    assert b'"read_only_files": ["Spec/Property.lean", "Spec/Setup.lean"]' in create.content
-    assert b"add_spec_declaration" in create.content
+    [create] = [json.loads(r.content) for r in requests if r.method == "POST" and r.url.path.endswith("/projects")]
+    # A conversation takes no read-only files; its prompt names them.
+    assert "read_only_files" not in create
+    assert "Leave Spec/Property.lean and Spec/Setup.lean as they are" in create["prompt"]
+    assert "the first and last lines of its declaration there as the public_spec" in create["prompt"]
+    assert "add_spec_declaration" not in create["prompt"]
+    assert "The statements import AristotleHWOut.Public.Fifo, which the upload doesn't hold" in create["prompt"]
+
+
+CARGO_ERROR = (
+    "The upload lacks paths that its Cargo.toml files ask for, so Cargo couldn't build the Rust code that needs them, "
+    "and a run would get no verdict on that code:\n{lines}\nUpload each one, or take it out of the workspace. The step "
+    "uploads the files git tracks in the folder it checks, less those a .gitignore rule matches."
+)
+"""The error for an upload whose Rust code Cargo couldn't build, around the lines naming what it lacks."""
+
+
+def _cargo_workspace(repo: Path) -> None:
+    """Commit to ``repo`` a Cargo workspace of crates/core and crates/cli, whose core has an optional path dependency,
+    behind a feature, on vendor/fast-math; crates/cli is written but not committed, and vendor/fast-math not written."""
+    files = {
+        "Cargo.toml": '[workspace]\nmembers = ["crates/core", "crates/cli"]\nresolver = "2"\n',
+        "crates/core/Cargo.toml": (
+            '[package]\nname = "core"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[dependencies]\nfast-math = { path = "../../vendor/fast-math", optional = true }\n'
+            '[features]\nfast = ["dep:fast-math"]\n'
+        ),
+        "crates/core/src/lib.rs": "pub fn push() {}\n",
+    }
+    for name, content in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        _commit(repo, name, content)
+    (repo / "crates" / "cli" / "src").mkdir(parents=True)
+    (repo / "crates" / "cli" / "Cargo.toml").write_text('[package]\nname = "cli"\nversion = "0.1.0"\n')
+    (repo / "crates" / "cli" / "src" / "main.rs").write_text("fn main() {}\n")
+
+
+@pytest.mark.parametrize("dry_run", [["--dry-run"], []], ids=["dry run", "run"])
+async def test_ci_stops_before_the_upload_when_cargo_could_not_load_the_rust_workspace(
+    action: CIAction, repo: Path, caplog, dry_run: list[str]
+):
+    _cargo_workspace(repo)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--no-junit", *dry_run])
+
+    assert run.code == EXIT_USAGE_ERROR
+    run.submit.assert_not_awaited()
+    assert caplog.messages[-1] == CARGO_ERROR.format(
+        lines="  crates/cli, which Cargo.toml asks for in workspace.members\n"
+        "  vendor/fast-math, which crates/core/Cargo.toml asks for in dependencies.fast-math"
+    )
+    assert not any(m.startswith("Dry run: would upload") for m in caplog.messages)
+
+
+async def test_a_member_an_ignore_rule_holds_back_stops_ci_after_the_warning_naming_the_rule(
+    action: CIAction, repo: Path, caplog
+):
+    _cargo_workspace(repo)
+    (repo / "vendor" / "fast-math").mkdir(parents=True)
+    _commit(repo, "vendor/fast-math/Cargo.toml", '[package]\nname = "fast-math"\nversion = "0.1.0"\n')
+    git(repo, "add", "crates/cli")
+    git(repo, "commit", "-qm", "cli")
+    _commit(repo, ".gitignore", "crates/cli/\n")
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--no-junit", "--dry-run"])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert caplog.messages[-2:] == [
+        local_file_utils.held_back_warning(
+            {
+                Path("crates/cli/Cargo.toml"): ".gitignore:1: crates/cli/",
+                Path("crates/cli/src/main.rs"): ".gitignore:1: crates/cli/",
+            }
+        ),
+        "The upload lacks a path that a Cargo.toml in it asks for, so Cargo couldn't build the Rust code that needs it, "
+        "and a run would get no verdict on that code:\n"
+        "  crates/cli, which Cargo.toml asks for in workspace.members\n"
+        "Upload it, or take it out of the workspace. The step uploads the files git tracks in the folder it checks, less "
+        "those a .gitignore rule matches.",
+    ]
+
+
+async def test_a_crate_checked_on_its_own_names_the_workspace_root_and_warns_of_the_crates_outside_it(
+    action: CIAction, repo: Path, caplog
+):
+    """With --directory, the folder above it doesn't go up, so neither does the root the crate inherits from, which
+    stops the step, nor a crate beside it, which the server leaves out of the workspace it prepares."""
+    _cargo_workspace(repo)
+    crate = repo / "crates" / "core"
+    _commit(
+        repo,
+        "crates/core/Cargo.toml",
+        '[package]\nname = "core"\nversion.workspace = true\n[dependencies]\nutil = { path = "../util" }\n',
+    )
+    _commit(repo, f"crates/core/{manifest.MANIFEST_NAME}", MANIFEST)
+
+    with caplog.at_level(logging.WARNING, logger="aristotle"):
+        run = await _run(action, ["--directory", str(crate), "--no-junit", "--dry-run"])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert caplog.messages[-2:] == [
+        "A Cargo.toml in the upload asks for a path the upload lacks, so Cargo couldn't build the Rust code that needs "
+        "it, and a run would get no verdict on that code:\n"
+        "  ../util, outside the folder the step uploads, which Cargo.toml asks for in dependencies.util\n"
+        "That path alone wouldn't stop the step, as Aristotle prepares the rest of the upload's Rust code without it.\n"
+        "Aristotle leaves a dependency on a relative path outside the folder the step uploads out of the workspace it "
+        "prepares, so the Rust code that needs it couldn't build: set --directory to a folder that holds that path, or "
+        "take out the key that asks for it.",
+        "The upload lacks a path that a Cargo.toml in it asks for, so Cargo couldn't build the Rust code that needs it, "
+        "and a run would get no verdict on that code:\n"
+        "  a workspace root above the folder the step uploads, which Cargo.toml asks for in package.version.workspace\n"
+        "A crate that takes values from its workspace root with `workspace = true` needs that root in the upload: set "
+        "--directory to the root's folder, or write the values in the crate's Cargo.toml in place of "
+        "`workspace = true`.",
+    ]
+
+
+def test_a_cargo_toml_linked_to_a_file_the_verilog_block_brings_goes_up(action: CIAction, repo: Path, caplog):
+    """As the archive takes a link whose target it holds, a file an ignore rule holds back that the block includes
+    among them."""
+    (repo / "manifests").mkdir()
+    _commit(repo, "manifests/dep.toml", '[package]\nname = "dep"\nversion = "0.1.0"\n')
+    _commit(repo, ".gitignore", "manifests/\n")
+    _commit(repo, "fifo.v", '`include "dep.toml"\nmodule fifo;\nendmodule\n')
+    _commit(repo, "aristotle.f", "-sv\n+incdir+manifests\nfifo.v\n")
+    (repo / "dep").mkdir()
+    (repo / "dep" / "Cargo.toml").symlink_to(Path("..") / "manifests" / "dep.toml")
+    git(repo, "add", "dep/Cargo.toml")
+    _commit(repo, "Cargo.toml", '[workspace]\nmembers = ["dep"]\n')
+
+    assert _dry_run(action, repo, caplog) == EXIT_SUCCESS
+    assert not any("Cargo.toml" in message for message in caplog.messages)
+
+
+FIXTURE_WARNING = (
+    "A Cargo.toml deeper in the upload asks for a path the upload lacks, so Cargo couldn't build the Rust code that "
+    "needs it, and a run would get no verdict on that code:\n"
+    "  tests/fixtures/nope, which tests/fixtures/broken/Cargo.toml asks for in dependencies.nope\n"
+    "The run goes ahead, as Aristotle prepares each Rust workspace on its own. To check that code, upload it, or take it "
+    "out of the workspace. The step uploads the files git tracks in the folder it checks, less those a .gitignore rule "
+    "matches."
+)
+"""The warning for _broken_fixture()'s Cargo.toml."""
+
+FIXTURE_WARNING_BESIDE_A_STOP = FIXTURE_WARNING.replace("The run goes ahead", "That path alone wouldn't stop the step")
+"""The same, where the workspace at the top stops the step."""
+
+
+def _broken_fixture(repo: Path) -> None:
+    """Commit to ``repo``, which holds _cargo_workspace(), a test fixture its workspace excludes, whose Cargo.toml asks
+    for a path that isn't there."""
+    _commit(repo, "Cargo.toml", '[workspace]\nmembers = ["crates/core", "crates/cli"]\nexclude = ["tests"]\n')
+    (repo / "tests" / "fixtures" / "broken").mkdir(parents=True)
+    _commit(
+        repo,
+        "tests/fixtures/broken/Cargo.toml",
+        '[package]\nname = "broken"\nversion = "0.1.0"\n[dependencies]\nnope = { path = "../nope" }\n',
+    )
+
+
+@pytest.mark.parametrize("dry_run", [["--dry-run"], []], ids=["dry run", "run"])
+async def test_a_cargo_toml_deeper_in_the_upload_that_cant_load_is_warned_of_and_the_run_goes_ahead(
+    action: CIAction, repo: Path, caplog, dry_run: list[str]
+):
+    """The server prepares the workspace at the top without the fixture."""
+    _cargo_workspace(repo)
+    git(repo, "add", "crates/cli")
+    (repo / "vendor" / "fast-math").mkdir(parents=True)
+    _commit(repo, "vendor/fast-math/Cargo.toml", '[package]\nname = "fast-math"\nversion = "0.1.0"\n')
+    _broken_fixture(repo)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--no-junit", *dry_run])
+
+    assert FIXTURE_WARNING in caplog.messages
+    assert not any(record.levelno >= logging.ERROR and "Cargo" in record.getMessage() for record in caplog.records)
+    if dry_run:
+        assert run.code == EXIT_SUCCESS
+        assert any(m.startswith("Dry run: would upload 9 files") for m in caplog.messages)
+    else:
+        run.submit.assert_awaited_once()
+
+
+async def test_what_the_workspace_at_the_top_lacks_stops_the_step_after_the_warning_of_what_one_deeper_does(
+    action: CIAction, repo: Path, caplog
+):
+    _cargo_workspace(repo)
+    _broken_fixture(repo)
+
+    with caplog.at_level(logging.WARNING, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--no-junit", "--dry-run"])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert caplog.messages[-2:] == [
+        FIXTURE_WARNING_BESIDE_A_STOP,
+        CARGO_ERROR.format(
+            lines="  crates/cli, which Cargo.toml asks for in workspace.members\n"
+            "  vendor/fast-math, which crates/core/Cargo.toml asks for in dependencies.fast-math"
+        ),
+    ]
+
+
+HARDWARE_MANIFEST = """\
+[requested_properties.no_overflow]
+kind = "sva"
+identifier = "fifo.a_no_overflow"
+
+[requested_properties.push_has_no_ub]
+kind = "c_function_no_ub"
+identifier = "push"
+"""
+"""A manifest whose properties are all of kinds that can't be about Rust code."""
+
+
+@pytest.mark.parametrize("dry_run", [["--dry-run"], []], ids=["dry run", "run"])
+async def test_what_the_workspace_at_the_top_lacks_only_gets_a_warning_when_no_property_can_be_about_rust_code(
+    action: CIAction, repo: Path, caplog, dry_run: list[str]
+):
+    """A failed Rust preparation costs no verdict on an sva or c_function_no_ub property."""
+    _cargo_workspace(repo)
+    _commit(repo, manifest.MANIFEST_NAME, HARDWARE_MANIFEST)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--no-junit", *dry_run])
+
+    assert (
+        "The upload lacks paths that its Cargo.toml files ask for, so Cargo couldn't build the Rust code that needs them:\n"
+        "  crates/cli, which Cargo.toml asks for in workspace.members\n"
+        "  vendor/fast-math, which crates/core/Cargo.toml asks for in dependencies.fast-math\n"
+        "The run goes ahead, as each property in the manifest is of kind sva or c_function_no_ub, which can't be about "
+        "Rust code. To check Rust code too, upload each one, or take it out of the workspace. The step uploads the files "
+        "git tracks in the folder it checks, less those a .gitignore rule matches."
+    ) in caplog.messages
+    assert not any(record.levelno >= logging.ERROR and "Cargo" in record.getMessage() for record in caplog.records)
+    if dry_run:
+        assert run.code == EXIT_SUCCESS
+    else:
+        run.submit.assert_awaited_once()
+
+
+async def test_a_property_that_could_be_about_rust_code_keeps_the_stop(action: CIAction, repo: Path, caplog):
+    _cargo_workspace(repo)
+    _commit(repo, manifest.MANIFEST_NAME, HARDWARE_MANIFEST + MANIFEST)
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--no-junit", "--dry-run"])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert caplog.messages[-1].startswith("The upload lacks paths that its Cargo.toml files ask for")
+
+
+async def test_a_rust_workspace_cargo_can_load_goes_up_as_before(action: CIAction, repo: Path, caplog):
+    _cargo_workspace(repo)
+    git(repo, "add", "crates/cli")
+    (repo / "vendor" / "fast-math").mkdir(parents=True)
+    _commit(repo, "vendor/fast-math/Cargo.toml", '[package]\nname = "fast-math"\nversion = "0.1.0"\n')
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--no-junit", "--dry-run"])
+
+    assert run.code == EXIT_SUCCESS
+    assert any(
+        re.fullmatch(r"Dry run: would upload 8 files \(\d+ bytes\); checking 2 properties\.", m)
+        for m in caplog.messages
+    )
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+
+async def test_an_upload_without_a_cargo_toml_reads_nothing_for_cargo(action: CIAction, repo: Path):
+    with patch("aristotlelib.cli.command.ci.cargo.missing_paths") as missing_paths:
+        run = await _run(action, ["--directory", str(repo), "--no-junit", "--dry-run"])
+
+    assert run.code == EXIT_SUCCESS
+    missing_paths.assert_not_called()
+
+
+async def test_a_run_already_started_reads_nothing_for_cargo(action: CIAction, repo: Path):
+    """It uploads nothing, so a workspace it couldn't load is the run's to report."""
+    _cargo_workspace(repo)
+
+    with patch("aristotlelib.cli.command.ci.cargo.missing_paths") as missing_paths:
+        (run, _) = await _follow(
+            action, ["--directory", str(repo), "--no-junit"], declarations=[_declaration("write_when_full")]
+        )
+
+    assert run.code == EXIT_SUCCESS
+    run.wait.assert_awaited_once()
+    missing_paths.assert_not_called()
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink") or os.name == "nt", reason="POSIX symlinks")
+async def test_a_member_whose_cargo_toml_is_a_link_that_does_not_go_up_lacks_it(
+    action: CIAction, repo: Path, tmp_path: Path, caplog
+):
+    """A link goes up only when the file it leads to does, so the check reads the upload as the archive makes it."""
+    _cargo_workspace(repo)
+    (tmp_path / "cli.toml").write_text('[package]\nname = "cli"\nversion = "0.1.0"\n')
+    (repo / "crates" / "cli" / "Cargo.toml").unlink()
+    (repo / "crates" / "cli" / "Cargo.toml").symlink_to(tmp_path / "cli.toml")
+    (repo / "vendor" / "fast-math").mkdir(parents=True)
+    _commit(repo, "vendor/fast-math/Cargo.toml", '[package]\nname = "fast-math"\nversion = "0.1.0"\n')
+    git(repo, "add", "crates/cli")
+    git(repo, "commit", "-qm", "cli")
+
+    with caplog.at_level(logging.ERROR, logger="aristotle"):
+        run = await _run(action, ["--directory", str(repo), "--no-junit", "--dry-run"])
+
+    assert run.code == EXIT_USAGE_ERROR
+    assert "\n  crates/cli/Cargo.toml, which Cargo.toml asks for in workspace.members\n" in caplog.messages[-1]
+
+
+def test_the_files_allow_untracked_lets_through_count_as_uploaded(action: CIAction, repo: Path, tmp_path: Path, caplog):
+    """gen/regs.v goes up with the block, so the upload holds the folder gen, but not its Cargo.toml."""
+    _generated(repo, tmp_path)
+    _commit(
+        repo, "Cargo.toml", '[package]\nname = "fifo"\nversion = "0.1.0"\n[dependencies]\nregs = { path = "gen" }\n'
+    )
+
+    assert _dry_run(action, repo, caplog, *ALLOWED) == EXIT_USAGE_ERROR
+
+    assert caplog.messages[-1].startswith(
+        "The upload lacks a path that a Cargo.toml in it asks for, so Cargo couldn't build the Rust code that needs it, "
+        "and a run would get no verdict on that code:\n  gen/Cargo.toml, which Cargo.toml asks for in dependencies.regs\n"
+    )

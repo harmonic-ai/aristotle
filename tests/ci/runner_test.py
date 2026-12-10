@@ -1263,13 +1263,34 @@ def test_the_manifest_prompt_states_a_lean_property_by_name_and_file_and_says_to
         "\n\n- id: fifo\n  Property: The Lean statement Fifo.fifo_no_overflow in Spec/Property.lean, exactly as that "
         "file states it.\n\n"
     ) in prompt
-    instruction = runner.LEAN_STATEMENTS_INSTRUCTION.format(files="Spec/Property.lean", they_are="it is")
-    assert f"\n\n{instruction}\n\nYou may also register other properties" in prompt
-    assert 'with a description that starts "Doesn\'t build:"' in runner.LEAN_STATEMENTS_INSTRUCTION
     assert (
-        "A refuted statement keeps that name, file and lean_code, with its counterexample in artifact_paths."
-        in runner.LEAN_STATEMENTS_INSTRUCTION
+        "committed unchanged. Register it with that name as the fully_qualified_name, that file as the filename, and "
+        "its declaration, copied exactly from the file, as the lean_code. Then prove or refute"
+    ) in prompt
+    assert "Leave Spec/Property.lean as it is" in prompt
+    assert "in a new file of your own. If a Lean statement no longer builds" in prompt
+    assert 'with a description that starts "Doesn\'t build:"' in prompt
+    assert (
+        "A refuted statement keeps that name, file and lean_code, with its counterexample in artifact_paths.\n\n"
+        "You may also register other properties"
+    ) in prompt
+
+
+def test_a_conversation_s_manifest_prompt_states_a_lean_property_by_the_lines_of_its_public_specification():
+    manifest = _manifest(
+        RequestedProperty(id="fifo", kind=Kind.LEAN, statement="Fifo.fifo_no_overflow", file="Spec/Property.lean"),
     )
+
+    prompt = runner.build_manifest_prompt(
+        manifest, scope.ScopeResult(upload_files=[], focus_files=[]), as_conversation=True
+    )
+
+    assert (
+        "committed unchanged. Register it with that file and the first and last lines of its declaration there as "
+        "the public_spec, and publish that file unchanged. Then prove or refute"
+    ) in prompt
+    assert "A refuted statement keeps that public_spec, with its counterexample in artifact_paths." in prompt
+    assert "lean_code" not in prompt
 
 
 def test_the_manifest_prompt_says_a_lean_statements_answers_go_in_the_code():
@@ -2619,3 +2640,52 @@ async def test_submit_names_the_read_only_files_in_the_prompt(git_repo: Path, tm
         )
 
     assert "Leave Spec/Property.lean and Spec/Setup.lean as they are" in create.await_args.kwargs["prompt"]
+
+
+@pytest.mark.parametrize(
+    ("imports", "named"),
+    [(["clamp.Public"], "clamp.Public"), (["Spec.Rust", "SepLogic.Public"], "Spec.Rust and SepLogic.Public")],
+)
+def test_the_prompt_asks_to_generate_each_interface_the_statements_import_and_to_write_none_of_those_modules(
+    imports: list[str], named: str
+):
+    manifest = _manifest(
+        RequestedProperty(id="clamp", kind=Kind.LEAN, statement="clamp.clamp_range", file="Spec/Clamp.lean"),
+    )
+
+    prompt = runner.build_manifest_prompt(
+        manifest, scope.ScopeResult(upload_files=[], focus_files=[]), None, ["Spec/Clamp.lean"], imports=imports
+    )
+
+    assert (
+        f"in a new file of your own. The statements import {named}, which the upload doesn't hold. Such a module must "
+        "be a library a run installs or an interface Aristotle's translators generate from the code: generate such an "
+        "interface under the name the statements import it by, even where that isn't the default, and never write "
+        "such a module yourself. If a statement still imports a missing module after you generate the interfaces, "
+        "report the statement as one that no longer builds. If a Lean statement no longer builds against the code"
+    ) in prompt
+
+
+def test_the_prompt_names_no_import_without_a_lean_property():
+    prompt = runner.build_manifest_prompt(
+        _manifest(), scope.ScopeResult(upload_files=[], focus_files=[]), imports=["clamp.Public"]
+    )
+
+    assert "clamp.Public" not in prompt
+
+
+async def test_submit_names_the_statements_imports_in_the_prompt(git_repo: Path, tmp_path: Path):
+    lean = _manifest(RequestedProperty(id="p", kind=Kind.LEAN, statement="clamp.p", file="Spec/Clamp.lean"))
+
+    with patch.object(runner.Project, "create", AsyncMock()) as create:
+        await runner.submit(
+            git_repo,
+            scope.resolve_checkout(git_repo),
+            tmp_path / "out.tar.gz",
+            resubmit_by=NO_DEADLINE,
+            manifest=lean,
+            read_only_files=["Spec/Clamp.lean"],
+            imports=["clamp.Public"],
+        )
+
+    assert "The statements import clamp.Public, which the upload doesn't hold" in create.await_args.kwargs["prompt"]

@@ -4,6 +4,70 @@ All notable changes to `aristotlelib`, the Aristotle Python SDK and `aristotle` 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.8.0] - 2026-12-10
+
+### Added
+
+- When Aristotle names a newer release of the CLI than yours, a command ends with one line on stderr that says so,
+  with the command that updates the CLI the way it was installed, as in
+  `Aristotle CLI 3.8.0 is out (you have 3.7.0). Update with: uv tool upgrade aristotlelib`. A uv tool installed as a
+  release candidate, with a version requirement other than a lowest version, such as `==3.7.0`, with an option that
+  can hold it back, such as a constraint, a date limit or an extra index, or from a folder, git or a URL gets
+  `uv tool install "aristotlelib>=3.8.0"`, pipx gets `pipx upgrade aristotlelib`, and any other install its own
+  Python's `-m pip install --upgrade aristotlelib`. The line shows at most once a day, as `update-notice.json` beside
+  the credentials file records, and after every command where that file can't be written. It never shows for
+  `aristotle ci` or `aristotle review`, in a CI job, as `CI` or the CI system's own variables tell, or wherever
+  `ARISTOTLE_NO_UPDATE_NOTICE=1` is set, as the Docker image sets it, so the GitHub Action is quiet too. The Python
+  library never prints it, and with `--json` it stays on stderr. The CLI reads the release from the
+  `X-Aristotle-Latest-CLI-Version` header of the answers it already gets, and sends no request for it. (#423)
+
+### Changed
+
+- On an account whose new projects are conversation projects, a run of `aristotle ci` that checks a `lean` property,
+  `aristotle ci setup`, and `Project.create(read_only_files=...)` create a conversation project too. Before, they
+  created a project with tasks. A conversation registers each `lean` property under a UUID made from its id, with the
+  first and last lines of its declaration in its file as the statement. The property passes only when its file is
+  published unchanged and those lines declare the name the manifest gives, in full. A conversation takes no read-only
+  files, so their paths go at the end of its prompt. `aristotle ci` already lists them in the prompt it sends.
+  `aristotle ci setup` asks a conversation to register each property it proposes with a UUID and a label, and names
+  the property in `aristotle.toml` after the label. Aristotle will soon answer an older CLI or SDK that creates a
+  project with tasks for such an account with an error that says to upgrade. (#426)
+- A run of `aristotle ci` that checks a `lean` property is told which modules the statements' files import that the
+  upload doesn't hold, such as `clamp.Public`, the interface Aristotle generates from `clamp.c`. Libraries such as
+  Mathlib aren't named. It's asked to generate each such interface under the name the statements import it by, even
+  where that isn't the name it would choose, never to write such a module itself, and, if a statement still imports a
+  missing module once those interfaces are generated, to report it as one that doesn't build. `aristotle ci --dry-run`
+  lists those modules. (#420)
+
+### Fixed
+
+- `aristotle ci` and `aristotle ci --dry-run` exit 2 before anything is uploaded when the Rust workspace at the top of
+  the upload, the one the `Cargo.toml` in the folder they check belongs to, lacks a path that its `Cargo.toml` files ask
+  for, so that Cargo couldn't build it. Such a run started, was billed, and ended minutes later with no verdict for that
+  code. The paths are a workspace member, named or matched by a `members` glob that `exclude` doesn't leave out, a glob
+  that matches nothing, which Cargo takes as written, a member's `path` dependency, optional, target-specific or taken
+  from `[workspace.dependencies]` with `workspace = true` included, one that a crate the workspace depends on always
+  needs, a `[patch]` path, a `package.workspace` folder, and the workspace root a crate inherits from with
+  `workspace = true`. An absolute path, or a workspace member, `exclude` entry, patch or `package.workspace` outside the
+  folder the step uploads, stops them too, in any `Cargo.toml` Aristotle reads, which leaves out those in the vendored
+  sources a `.cargo/config.toml` names and any that starts with a byte-order mark, and so does a path into those
+  vendored sources that a dependency, a patch or `package.workspace` gives, even one no crate uses, or a workspace
+  member uploaded there that `exclude` doesn't leave out, as Aristotle then prepares none of the upload's Rust code. The
+  error names each missing path, with the `Cargo.toml` and the key in it that ask for it, and says to upload it or take
+  it out of the workspace, or what to do instead for a path outside the upload, an absolute path, a path into vendored
+  sources or a workspace root above a crate. What only a workspace deeper in the upload needs, such as a test fixture's,
+  gets a warning that names it the same way, and alone doesn't stop the step. So does a dependency on a relative path
+  outside the folder the step uploads, which Aristotle leaves out of the workspace it prepares, and each missing path
+  when every property in the manifest is of kind `sva` or `c_function_no_ub`, which can't be about Rust code. The CLI
+  reads the `Cargo.toml` files without running Cargo, and an upload with none, or one Cargo can load and Aristotle can
+  prepare, goes up as before. (#414)
+- `aristotle ci setup` writes a property in plain language, or as an `sva` property on a labelled assertion, with a
+  comment and a warning that say why, where its statement imports modules that Lean finds only when the statement's
+  top folder is the root of the Lean sources, as `NibbleCrate.Operations` for `Spec/NibbleCrate/Operations.lean` in
+  Rust statements Aristotle published until early November 2026. It wrote a `lean` property for one, and saved only the
+  statement's file, so `aristotle ci`, which builds from the top of the repository, could never build it. It saves no
+  file for such a property. (#420)
+
 ## [3.7.0] - 2026-12-09
 
 3.6.0 was not published, so this release is the first with the changes listed under 3.6.0 below.

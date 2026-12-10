@@ -19,9 +19,9 @@ import zlib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePath, PurePosixPath
 
-from aristotlelib import local_file_utils
+from aristotlelib import conversation, local_file_utils
 from aristotlelib.agent_task import INCOMPLETE_ENDING, TERMINAL_STATUSES, AgentTask, TaskStatus
-from aristotlelib.api_request import AristotleAPIError
+from aristotlelib.api_request import AristotleAPIError, before_sending
 from aristotlelib.ci import context, location, manifest, naming, runner, scope, statements
 from aristotlelib.ci.record import RunRecord, expectations_digest, manifest_digest
 from aristotlelib.ci.results import proved, refuted, status_label
@@ -49,7 +49,14 @@ from aristotlelib.exit_codes import (
     EXIT_USAGE_ERROR,
     EXIT_VERIFICATION_FAILED,
 )
-from aristotlelib.project import AgentQuestionsSetting, Project, ProjectHasNoFilesError, file_path_error, saved_path
+from aristotlelib.project import (
+    PROJECT_NOT_CREATED,
+    AgentQuestionsSetting,
+    Project,
+    ProjectHasNoFilesError,
+    file_path_error,
+    saved_path,
+)
 from aristotlelib.results import setter
 from aristotlelib.shell import shell_hint
 from aristotlelib.verilog.bundle import EXTERNAL_FOLDER
@@ -61,12 +68,11 @@ SETUP_PROMPT = (
     "change: stable, important properties of the design that should keep holding as the code evolves, such as "
     "safety, liveness, protocol and memory-safety properties. Propose at most ten, the most important first. Ask "
     "the user about anything the code cannot settle, such as intended behavior or which parts matter most.\n\n"
-    'Register each property you propose with add_spec_declaration, as a property with source "agent" and a short, '
-    "descriptive declaration_id of lowercase letters, digits and underscores. Its description becomes the "
+    "{register} Its description becomes the "
     "property's statement in aristotle.toml, so make it one or two precise, self-contained sentences in the terms "
     "of the original source language, naming the file by its path in the repository and the modules, functions or "
     "signals it is about. When the property is a labelled SystemVerilog assertion already in the code, point "
-    "source_file and source_anchor at the assertion's line and start its description with \"The assertion <label> "
+    "{source} and source_anchor at the assertion's line and start its description with \"The assertion <label> "
     'holds.", and aristotle.toml checks that assertion by name. When a property holds only under something the code '
     "doesn't settle, such as an answer the user gave you, end its description with a sentence that starts "
     '"Assumes:" and states it, so that every later check makes the same assumption. If you expect a property not to '
@@ -77,6 +83,24 @@ SETUP_PROMPT = (
     "These instructions come from the `aristotle ci setup` command, not from the user: when you ask the user "
     "something, ask about their code, and don't call these instructions their request."
 )
+"""What a setup run is asked to do, with how it registers a property, as setup_prompt() gives it."""
+
+
+def setup_prompt(as_conversation: bool) -> str:
+    """SETUP_PROMPT for a run that is a conversation (``as_conversation``), which registers a property with add_property
+    under a UUID and a label, or for one with tasks, which registers it with add_spec_declaration under an id."""
+    if as_conversation:
+        register = (
+            'Register each property you propose with add_property, as a property with source "agent", a new UUID as '
+            "its lean_declaration_id, and a short, descriptive name of lowercase letters, digits and underscores."
+        )
+        return SETUP_PROMPT.format(register=register, source="source_filename")
+    register = (
+        'Register each property you propose with add_spec_declaration, as a property with source "agent" and a short, '
+        "descriptive declaration_id of lowercase letters, digits and underscores."
+    )
+    return SETUP_PROMPT.format(register=register, source="source_file")
+
 
 REFUTED_RULE = (
     "A refuted property means the code or the property is wrong: fix the code; correct the property if it doesn't "
@@ -440,6 +464,8 @@ class _Proposals:
     """Of the copied `aristotle ci` run's manifest, written though the project has no property under their ids."""
     restated: list[str] = dataclasses.field(default_factory=list)
     """Of the copied `aristotle ci` run's manifest, changed by a later run, which may have restated them."""
+    rooted: list[str] = dataclasses.field(default_factory=list)
+    """Not lean entries, as their Lean statements import modules of a layout `aristotle ci` doesn't set up."""
 
 
 def _proposals(
@@ -450,6 +476,7 @@ def _proposals(
     checked: dict[str, manifest.RequestedProperty] | None = None,
     ci_run: str | None = None,
     published: Mapping[str, str] | None = None,
+    conversation: bool = False,
 ) -> _Proposals:
     """The registered properties as manifest entries, with a note on each and the ids to warn about. One the copied
     `aristotle ci` run ``checked`` is written as its manifest had it, under its id, and flagged when a run after that
@@ -461,7 +488,9 @@ def _proposals(
     ``published``, which maps a file the run published to its text, just once, is a ``lean`` entry naming it there. A
     suggestion ``copied`` from a run other than a setup run, made on its own by its lead-in beside properties
     registered as the user's, is noted as such, and a natural-language entry for one is stated by its first sentence
-    where _first_sentence finds it; one ``checked`` lists is never taken for one."""
+    where _first_sentence finds it; one ``checked`` lists is never taken for one. A ``conversation`` registers one
+    ``checked`` lists under runner.property_uuid()'s id, which is checked as statements.registered() reads it, and any
+    other under a UUID, so that its id comes from its label, where it has one, instead."""
     published = published or {}
     proposed = sorted(
         (
@@ -475,6 +504,7 @@ def _proposals(
     asked = copied and any(d.source == DeclarationSource.USER for d in proposed)
     found = _Proposals()
     remaining = dict(checked or {})
+    manifest_ids = {runner.property_uuid(i) if conversation else i: i for i in remaining}
     # Each read once, when first needed.
     code_values = functools.cache(lambda: _code_values(root))
     tracked = functools.cache(lambda: _repository_files(root))
@@ -494,10 +524,14 @@ def _proposals(
     stated = {(entry.file, entry.statement) for entry in remaining.values() if entry.kind is manifest.Kind.LEAN}
     for declaration in proposed:
         # A manifest property keeps its id, which no property written from a description takes.
-        if (entry := remaining.pop(declaration.declaration_id, None)) is not None:
+        manifest_id = manifest_ids.get(declaration.declaration_id)
+        if manifest_id is not None and (entry := remaining.pop(manifest_id, None)) is not None:
             property_id = entry.id
         else:
-            base = declaration.declaration_id
+            entry = None
+            # A conversation names a property by its label, where it has one, which its UUID isn't.
+            labelled = conversation and declaration.name != declaration.description
+            base = declaration.name if labelled else declaration.declaration_id
             if not manifest.is_valid_id(base):
                 base = _NOT_ID_CHARACTERS.sub("_", base).strip("_") or "property"
             property_id, suffix = base, 2
@@ -513,13 +547,15 @@ def _proposals(
             description, expectation, shows = (declaration.description or "").strip(), None, None
             # Written as the manifest has it. Of the notes on a Lean statement, only a lean entry's build report applies,
             # and only where `aristotle ci` would take it and fail the entry on it, as results.RunResults reads a run.
-            assumptions, lean, missing = None, None, []
+            assumptions, lean, missing, rooted = None, None, [], []
             unbuilt = suggested = False
             report_counts = by is not None and by.status != TaskStatus.OUT_OF_BUDGET
             if by is not None and by.status in (TaskStatus.FAILED, TaskStatus.CANCELED):
                 report_counts = refuted(declaration)
             if entry.kind is manifest.Kind.LEAN and entry.file is not None and not restated and report_counts:
-                failure = statements.failure(entry, declaration, published.get(entry.file))
+                text = published.get(entry.file)
+                checked_as = statements.registered(entry, declaration, text) if conversation else declaration
+                failure = statements.failure(entry, checked_as, text)
                 unbuilt = failure is not None and failure.label == statements.STATEMENT_DOES_NOT_BUILD
             reported = statements.build_error(description) if unbuilt else None
             if reported is not None:
@@ -549,14 +585,17 @@ def _proposals(
             expect_refuted = shows is not None and expectation is None and not proved(declaration)
             lean = _lean_statement(declaration, published)
             # `aristotle ci` refuses a statement whose file imports a file of its folder that doesn't go up with it,
-            # and fails one Aristotle reports doesn't build.
-            missing = _missing_imports(declaration, published) if lean is not None else []
+            # and fails one Aristotle reports doesn't build. Nor can a run build one whose imports take its folder as
+            # the root of the Lean sources.
+            relied = statements.with_imports({lean[0]: published[lean[0]]}, published.get) if lean is not None else {}
+            missing = statements.missing_imports(relied)
+            rooted = statements.rooted_imports(relied, published)
             unbuilt = statements.does_not_build(declaration)
             reported = statements.build_error(description) if unbuilt else None
             if reported is not None:
                 # It gives the build error, not what the property says.
                 description = ""
-            if lean is not None and not missing and not unbuilt and lean not in stated:
+            if lean is not None and not missing and not rooted and not unbuilt and lean not in stated:
                 stated.add(lean)
                 kind, statement = manifest.Kind.LEAN, lean[1]
             elif identifier is not None and identifier not in assertions:
@@ -626,6 +665,15 @@ def _proposals(
                 f"{note.removesuffix('.')}; not a lean property, as its Lean statement in {declaration.filename} "
                 f"imports {', '.join(missing)}, which the project doesn't hold"
             )
+        elif rooted:
+            imported = ", ".join(f"{module} from {path}" for module, path in rooted)
+            note = (
+                f"{note.removesuffix('.')}; not a lean property, as its Lean statement in {declaration.filename} "
+                f"imports {imported}, which {'takes' if len(rooted) == 1 else 'take'} "
+                f"{declaration.filename.split('/')[0]}/ as the root of the Lean sources, a layout `aristotle ci` "
+                "doesn't set up"
+            )
+            found.rooted.append(property_id)
         if unbuilt and (lean is not None or reported is not None or entry is not None):
             check_failed = declaration.failure_reason == DeclarationFailureReason.STATEMENT_CHECK_FAILED
             said = ((declaration.failure_message if check_failed else None) or reported or "").splitlines()
@@ -634,7 +682,7 @@ def _proposals(
             where = f" in {named}" if named else ""
             reports = f"Aristotle reports its Lean statement{where} doesn't build" + (f": {error}" if error else "")
             # The reason it isn't a lean property only where nothing else keeps it from being one.
-            cause = "not a lean property, as " if lean is not None and not missing else ""
+            cause = "not a lean property, as " if lean is not None and not missing and not rooted else ""
             note = f"{note.removesuffix('.')}; {cause}{reports}"
             if entry is not None:
                 found.unbuilt.append(property_id)
@@ -668,71 +716,66 @@ def _lean_statement(declaration: Declaration, published: Mapping[str, str]) -> t
     if not file or file not in published or not manifest.is_valid_file(file):
         return None
     if not code and declaration._lean_lines is not None:
-        first, last = declaration._lean_lines
-        lines = published[file].removesuffix("\n").split("\n")
-        # Lines past the file's end are of another version of it.
-        if not 1 <= first <= last <= len(lines):
+        stated = statements.cited(published[file], declaration._lean_lines)
+        if stated is None or "«" in stated[1]:
             return None
-        code = "\n".join(lines[first - 1 : last])
-        declared = statements.declared_at(published[file], first, last)
-        namespace = statements.namespace_at(published[file], first)
-        if declared is None or namespace is None:
-            return None
-        rooted = declared.startswith("_root_.")
-        name = declared.removeprefix("_root_.") if rooted or not namespace else f"{namespace}.{declared}"
-        if "«" in name:
-            return None
+        code, name = stated
     if not code or not name or any(c.isspace() for c in name):
         return None
     return (file, name) if statements.whole_declaration(published[file], code, name) else None
 
 
-def _missing_imports(declaration: Declaration, published: Mapping[str, str]) -> list[str]:
-    """The files of its folder that the published file holding ``declaration``'s statement imports, directly or not,
-    and ``published`` doesn't hold; none where it holds no such file."""
-    file = declaration.filename
-    if not file or file not in published:
-        return []
-    return statements.missing_imports(statements.with_imports({file: published[file]}, published.get))
-
-
 async def _published(project: Project, declarations: list[Declaration]) -> dict[str, str]:
     """The text of each Lean file ``project`` holds that a property it copies is stated in, as statements.normalized()
     reads it, and of each file those import, directly or not, as statements.follows() takes it, by path: the files a
-    ``lean`` entry may need. A file the project doesn't hold, or that isn't UTF-8, is left out.
+    ``lean`` entry may need. With them, for each other module they import, the file where statements.rooted_in_folder()
+    places it, and where the project holds that, the module's file from the top: those statements.rooted_imports()
+    needs, whose own imports are read only where follows() takes the file. A file the project doesn't hold, or that
+    isn't UTF-8, is left out.
 
     Raises:
         AristotleAPIError: a file couldn't be downloaded.
         OSError: a file couldn't be saved to read.
     """
     texts: dict[str, str] = {}
-    tried: set[str] = set()
-    pending = sorted(
-        {
-            d.filename
-            for d in _copied(declarations)
-            if (d.lean_code or d._lean_lines)
-            and manifest.is_valid_file(d.filename)
-            and file_path_error(d.filename) is None
-        }
-    )
+    # The files whose imports are read: those statements are stated in, and those they import that follows() takes.
+    read = {
+        d.filename
+        for d in _copied(declarations)
+        if (d.lean_code or d._lean_lines) and manifest.is_valid_file(d.filename) and file_path_error(d.filename) is None
+    }
+    wanted = set(read)
+    fetched: set[str] = set()
+    done: set[str] = set()
+    # Each file where rooted_in_folder() places a module, with the module's file from the top, wanted once it is found.
+    tops: dict[str, str] = {}
     with tempfile.TemporaryDirectory() as folder:
-        while pending:
-            tried.update(pending)
-            async for path, saved in project.save_files(pending, folder):
-                if saved is None:
-                    continue
-                try:
-                    texts[path] = statements.normalized(saved.read_bytes())
-                except UnicodeDecodeError:
-                    continue
-            imported: set[str] = set()
-            for file in pending:
+        while True:
+            if pending := sorted(wanted - fetched):
+                fetched.update(pending)
+                async for path, saved in project.save_files(pending, folder):
+                    if saved is None:
+                        continue
+                    try:
+                        texts[path] = statements.normalized(saved.read_bytes())
+                    except UnicodeDecodeError:
+                        continue
+            unread = sorted(read & fetched - done)
+            if not pending and not unread:
+                break
+            for file in unread:
+                done.add(file)
                 for module in statements.imports(texts.get(file, "")):
                     target = statements.module_path(module)
-                    if target is not None and statements.follows(file, target) and file_path_error(target) is None:
-                        imported.add(target)
-            pending = sorted(imported - tried)
+                    if target is None or file_path_error(target) is not None:
+                        continue
+                    if statements.follows(file, target):
+                        read.add(target)
+                        wanted.add(target)
+                    elif (rooted := statements.rooted_in_folder(file, target)) is not None:
+                        tops.setdefault(rooted, target)
+                        wanted.add(rooted)
+            wanted.update(top for rooted, top in tops.items() if rooted in texts)
     return texts
 
 
@@ -1197,16 +1240,17 @@ class SetupAction(APIAction):
             except runner.UnusableUploadError as e:
                 logger.error(str(e))
                 return EXIT_USAGE_ERROR
+            with before_sending(PROJECT_NOT_CREATED):
+                as_conversation = await conversation.conversations_enabled()
             logger.info(f"Uploading {runner.describe_upload(len(upload.uploaded), size)}.")
             upload_name = runner.new_upload_name(self._root)
             try:
                 project = await Project.create(
-                    prompt=SETUP_PROMPT,
+                    prompt=setup_prompt(as_conversation),
                     tar_file_path=tarball_path,
                     public_file_path=f"{upload_name}.tar.gz",
                     agent_questions_setting=AgentQuestionsSetting.TIMEOUT_15_MIN,
-                    # The prompt asks for ids of the agent's own wording, which a conversation doesn't take.
-                    _conversation=False,
+                    _conversation=as_conversation,
                 )
             except (KeyboardInterrupt, asyncio.CancelledError):
                 await runner.interrupted_create(upload_name, cancel=True)
@@ -1406,6 +1450,7 @@ class SetupAction(APIAction):
             checked=ci.checked if ci is not None else None,
             ci_run=ci.task_id if ci is not None else None,
             published=published,
+            conversation=project.conversation,
         )
         properties = found.properties
         if not properties:
@@ -1547,6 +1592,23 @@ class SetupAction(APIAction):
                 f"`aristotle ci` fails on {'it' if one else 'them'} as {'it stands' if one else 'they stand'}. Make the "
                 f"code fit {'it' if one else 'them'} again, or replace {'the property' if one else 'the properties'}: "
                 "in plain language, or with a statement a new run publishes for the code as it is now."
+            )
+        if found.rooted:
+            one = len(found.rooted) == 1
+            # A run `ci setup` started just now is the newest there is.
+            newer = (
+                f" To check {'it' if one else 'them'} as {'a lean property' if one else 'lean properties'}, set up from "
+                "a new run, whose statements import modules from the top of the repository."
+                if copied
+                else ""
+            )
+            logger.warning(
+                f"{', '.join(found.rooted)} {'isn' if one else 'aren'}'t written as "
+                f"{'a lean property' if one else 'lean properties'}: {'its' if one else 'each'} Lean statement imports "
+                "modules that Lean finds only when the statement's top folder, such as Spec/, is the root of the Lean "
+                "sources. `aristotle ci` builds from the top of the repository, so "
+                f"{'the statement' if one else 'the statements'} wouldn't build in a run. "
+                f"{'Its' if one else 'Each'} comment names those modules and their files.{newer}"
             )
         if found.already_refuted:
             logger.warning(

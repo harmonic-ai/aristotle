@@ -6,7 +6,7 @@ description: Formally verify code with Harmonic's Aristotle through the `aristot
 # Aristotle
 
 Aristotle formally verifies code. You state a property in plain language, or name an assertion or a function in the
-code, and Aristotle either proves it or finds a counterexample. This skill targets **aristotlelib 3.7.0**. Its commands are for POSIX shells; in
+code, and Aristotle either proves it or finds a counterexample. This skill targets **aristotlelib 3.8.0**. Its commands are for POSIX shells; in
 Windows PowerShell, read [references/windows.md](references/windows.md) first.
 
 ## Before the first command

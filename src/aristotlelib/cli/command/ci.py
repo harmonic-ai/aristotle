@@ -22,7 +22,7 @@ from typing import TypeVar
 from aristotlelib import local_file_utils
 from aristotlelib.agent_task import TERMINAL_STATUSES, BudgetFailureReason, TaskStatus, billing_wait, follow_hint
 from aristotlelib.api_request import AristotleAPIError, ReadOnlyFileBudgetError, set_surface
-from aristotlelib.ci import console, context, github, junit, manifest, naming, results, runner, scope, statements
+from aristotlelib.ci import cargo, console, context, github, junit, manifest, naming, results, runner, scope, statements
 from aristotlelib.ci.record import RunRecord
 from aristotlelib.cli import ci_setup
 from aristotlelib.cli.api_action import CI_GUIDE_URL, APIAction, project_from_reference
@@ -63,6 +63,8 @@ READ_ONLY_BUDGET_USED_UP = (
     "and the files of its folder it imports, as read-only."
 )
 """Follows Aristotle's refusal of a run once the account's hourly budget of read-only Lean files is used up."""
+NOT_RUST_KINDS = frozenset({manifest.Kind.SVA, manifest.Kind.C_FUNCTION_NO_UB})
+"""The property kinds that can't be about Rust code, so that a run checking only those needs none of it to build."""
 SLOT_WAIT_NOTE = "Waiting for a free slot counts toward --timeout."
 """Said wherever the time budget ends a step: --timeout is the whole step's, a wait for a slot or in the queue
 included."""
@@ -428,13 +430,21 @@ class VerifyAction(APIAction):
         checked: manifest.Manifest | None = None,
         instructions: str | None = None,
         read_only_files: Sequence[str] = (),
+        imports: Sequence[str] = (),
     ) -> int:
-        """Archive the upload as a run would, to a temporary file, and say what would go up, or why nothing could, and
-        which files the run would be asked to leave as they are."""
+        """Archive the upload as a run would, to a temporary file, and say what would go up, or why nothing could,
+        which files the run would be asked to leave as they are, and which modules they import it would be told the
+        upload doesn't hold."""
         with tempfile.TemporaryDirectory() as temp_dir:
             try:
                 packaged = runner.package(
-                    root, scope_result, Path(temp_dir) / "aristotle-ci.tar.gz", checked, instructions, read_only_files
+                    root,
+                    scope_result,
+                    Path(temp_dir) / "aristotle-ci.tar.gz",
+                    checked,
+                    instructions,
+                    read_only_files,
+                    imports,
                 )
             except runner.UnusableUploadError as e:
                 logger.error(str(e))
@@ -451,6 +461,11 @@ class VerifyAction(APIAction):
         if read_only_files:
             files = ", ".join(read_only_files)
             logger.info(f"Dry run: would ask the run to leave the Lean statements' files as committed: {files}")
+        if imports:
+            modules = ", ".join(imports)
+            logger.info(
+                f"Dry run: would tell the run which modules those files import that the upload doesn't hold: {modules}"
+            )
         if packaged.record is not None:
             lines = "\n  ".join(packaged.record.lines)
             logger.info(f"Dry run: would end the prompt with the run's record:\n  {lines}")
@@ -634,10 +649,11 @@ class VerifyAction(APIAction):
         checked: manifest.Manifest | None = None,
         instructions: str | None = None,
         committed: Mapping[str, str] | None = None,
+        imports: Sequence[str] = (),
     ) -> int:
         """Run the checkout through Aristotle and report it: ``checked``'s properties, else whatever the run finds, its
         ``lean`` ones against ``committed``, the text of their files by path, which the run is asked to leave as they
-        are."""
+        are, telling it the modules they import that the upload doesn't hold, ``imports``."""
         read_only_files = list(committed or {})
         started = time.monotonic()
         budget = budget_minutes * 60
@@ -656,6 +672,7 @@ class VerifyAction(APIAction):
                     name=name,
                     cancel_on_interrupt=args.on_timeout == "cancel",
                     read_only_files=read_only_files,
+                    imports=imports,
                 )
             except runner.SlotTimeoutError as e:
                 logger.error(str(e))
@@ -748,6 +765,7 @@ class VerifyAction(APIAction):
             stopped_summary=stopped_summary,
             committed=committed,
             changed_files=changed,
+            conversation=project.conversation,
         )
         registered_none = not (
             run_results.properties or run_results.never_started or run_results.cut_short or run_results.stopped_summary
@@ -1057,6 +1075,17 @@ class CIAction(VerifyAction):
             logger.error(str(e))
             return EXIT_USAGE_ERROR
         scope.warn_held_back(self._root, scope_result)
+        missing = _missing_for_cargo(self._root, scope_result)
+        if all(requested.kind in NOT_RUST_KINDS for requested in self._manifest.properties):
+            # No verdict of the run's is lost to Rust code that doesn't build.
+            if every := missing.every:
+                logger.warning(cargo.warning_with_no_rust_property(every))
+        else:
+            if missing.nested:
+                logger.warning(cargo.warning(missing.nested, stopping=bool(missing.top)))
+            if missing.top:
+                logger.error(cargo.error(missing.top))
+                return EXIT_USAGE_ERROR
         try:
             committed = self._statements(self._root, scope_result)
         except (statements.StatementFileError, scope.ScopeError) as e:
@@ -1068,10 +1097,17 @@ class CIAction(VerifyAction):
         name = args.name or naming.default_name(
             self._root, self._build, scope_result.prefix, naming.ci_run(self._root, self._manifest_path)
         )
+        uploaded = {path.as_posix() for path in scope_result.upload_files} if committed else set()
+        imports = statements.unheld_imports(committed, uploaded)
 
         if args.dry_run:
             return self._dry_run(
-                self._root, scope_result, name, checked=self._manifest, read_only_files=list(committed)
+                self._root,
+                scope_result,
+                name,
+                checked=self._manifest,
+                read_only_files=list(committed),
+                imports=imports,
             )
 
         return await self._verify(
@@ -1083,6 +1119,7 @@ class CIAction(VerifyAction):
             name,
             checked=self._manifest,
             committed=committed,
+            imports=imports,
         )
 
     def _statements(self, root: Path, scope_result: scope.ScopeResult) -> dict[str, str]:
@@ -1139,6 +1176,20 @@ def _quietly() -> Generator[None, None, None]:
         yield
     finally:
         logger.setLevel(level)
+
+
+def _missing_for_cargo(root: Path, scope_result: scope.ScopeResult) -> cargo.Missing:
+    """What the Rust workspaces in ``scope_result``'s upload from ``root`` need that it lacks, as cargo.missing_paths()
+    reads the files the archive would hold: the block's, and the regular files and links scope.uploaded_paths() keeps,
+    a link to a block file among them."""
+    block = scope_result.block
+    members = {m.archive: m.path for m in block.members} if block is not None else {}
+    names = [*(posixpath.basename(path) for path in members), *(p.name for p in scope_result.upload_files)]
+    if cargo.MANIFEST_NAME not in names:
+        return cargo.Missing()
+    identities = {identity for path in members.values() if (identity := _identity(str(path))) is not None}
+    files = {p.as_posix(): root / p for p in scope.uploaded_paths(root, scope_result.upload_files, identities)}
+    return cargo.missing_paths({**files, **members})
 
 
 def _checkout_record(root: Path, scope_result: scope.ScopeResult, checked: manifest.Manifest) -> RunRecord:

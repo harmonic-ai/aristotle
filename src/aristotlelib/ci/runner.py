@@ -311,17 +311,30 @@ _REQUESTED_STATEMENTS = {
 }
 
 LEAN_STATEMENTS_INSTRUCTION = (
-    "Each Lean statement above is in a file Aristotle published in an earlier run, committed unchanged. Register it "
-    "with that name as the fully_qualified_name, that file as the filename, and its declaration, copied exactly from "
-    "the file, as the lean_code. Then prove or refute that statement as written. Leave {files} as {they_are}, don't "
-    "reword a statement or copy it into another file, and don't add hypotheses to it. State any other property, "
-    "those you suggest included, and any definition it needs, in a new file of your own. If a Lean statement no "
-    "longer builds against the code, leave the files as they are, register it all the same with a description that "
-    f'starts "{statements.DOES_NOT_BUILD}" and gives the build error, and say why in your summary. A refuted '
-    "statement keeps that name, file and lean_code, with its counterexample in artifact_paths."
+    "Each Lean statement above is in a file Aristotle published in an earlier run, committed unchanged. {register} "
+    "Then prove or refute that statement as written. Leave {files} as {they_are}, don't reword a statement or copy it "
+    "into another file, and don't add hypotheses to it. State any other property, those you suggest included, and any "
+    "definition it needs, in a new file of your own.{imports} If a Lean statement no longer builds against the code, "
+    "leave the files as they are, register it all the same with a description that starts "
+    f'"{statements.DOES_NOT_BUILD}" and gives the build error, and say why in your summary. A refuted statement keeps '
+    "{kept}, with its counterexample in artifact_paths."
 )
-"""Follows the instructions for registering a manifest's properties when any of them is a ``lean`` one, with the files
-the run is to leave as they are."""
+"""Follows the instructions for registering a manifest's properties when any of them is a ``lean`` one, with how to
+register a statement and what a refuted one keeps, the files the run is to leave as they are, and IMPORTS_INSTRUCTION,
+with a space before it, or nothing."""
+
+IMPORTS_INSTRUCTION = (
+    "The statements import {modules}, which the upload doesn't hold. Such a module must be a library a run installs or "
+    "an interface Aristotle's translators generate from the code: generate such an interface under the name the "
+    "statements import it by, even where that isn't the default, and never write such a module yourself. If a statement "
+    "still imports a missing module after you generate the interfaces, report the statement as one that no longer "
+    "builds."
+)
+"""Names the modules the statements' files import that the upload doesn't hold, in LEAN_STATEMENTS_INSTRUCTION."""
+
+
+def _listed(names: Sequence[str]) -> str:
+    return ", ".join(names[:-1]) + f" and {names[-1]}" if len(names) > 1 else "".join(names)
 
 
 def property_uuid(property_id: str) -> str:
@@ -346,29 +359,45 @@ def build_manifest_prompt(
     root: Path | None = None,
     read_only_files: Sequence[str] = (),
     as_conversation: bool = False,
+    imports: Sequence[str] = (),
 ) -> str:
     """Compose the instruction for a CI run that checks the manifest's properties, each under its own id, or in a
     conversation (``as_conversation``) under property_uuid's, naming the manifest by its path under ``root`` when it
     is there, else by its file name, and, for ``lean`` ones, the ``read_only_files`` the run is to leave as they are,
-    else each statement's file."""
+    else each statement's file, and the modules those files import that the upload doesn't hold, ``imports``."""
     listed = "\n".join(_requested_property(p, as_conversation) for p in manifest.properties)
     lean = statements.lean_properties(manifest)
     files = list(read_only_files) or list(dict.fromkeys(p.file for p in lean if p.file is not None))
-    named_files = ", ".join(files[:-1]) + f" and {files[-1]}" if len(files) > 1 else "".join(files)
+    named_files = _listed(files)
     they_are = "they are" if len(files) > 1 else "it is"
-    lean_instruction = f"{LEAN_STATEMENTS_INSTRUCTION.format(files=named_files, they_are=they_are)}\n\n" if lean else ""
-    lean_answers = ", and for a Lean statement in the code alone" if lean else ""
+    named_imports = f" {IMPORTS_INSTRUCTION.format(modules=_listed(imports))}" if imports else ""
     if as_conversation:
         register = (
             "Register each one with add_property, under the lean_declaration_id listed with it, exactly as written."
         )
         others = "under ids of your own"
+        # A conversation's project gives a statement as the lines of its public specification, not its Lean name.
+        register_statement = (
+            "Register it with that file and the first and last lines of its declaration there as the public_spec, and "
+            "publish that file unchanged."
+        )
+        kept = "that public_spec"
     else:
         register = (
             'Register each one with add_spec_declaration as a property with source "user", using its id above, '
             "exactly as written, as the declaration_id."
         )
         others = 'with source "agent" and ids not listed above'
+        register_statement = (
+            "Register it with that name as the fully_qualified_name, that file as the filename, and its declaration, "
+            "copied exactly from the file, as the lean_code."
+        )
+        kept = "that name, file and lean_code"
+    instruction = LEAN_STATEMENTS_INSTRUCTION.format(
+        register=register_statement, files=named_files, they_are=they_are, imports=named_imports, kept=kept
+    )
+    lean_instruction = f"{instruction}\n\n" if lean else ""
+    lean_answers = ", and for a Lean statement in the code alone" if lean else ""
     try:
         named = manifest.path.resolve().relative_to(root.resolve()).as_posix() if root else manifest.path.name
     except ValueError:
@@ -434,10 +463,11 @@ def package(
     manifest: Manifest | None = None,
     extra_instructions: str | None = None,
     read_only_files: Sequence[str] = (),
+    imports: Sequence[str] = (),
 ) -> Package:
     """Archive the upload to ``tarball_path`` and compose the run's instructions, as submit does, for either kind of
-    project; with ``manifest``, they name the ``read_only_files`` its ``lean`` properties rely on and end with the
-    run's record.
+    project; with ``manifest``, they name the ``read_only_files`` its ``lean`` properties rely on and the ``imports``
+    of those files that the upload doesn't hold, and end with the run's record.
 
     Raise UnusableUploadError if nothing to verify could be archived, a file can't be read, or the archive is too large;
     RunnerError if a file couldn't be archived otherwise, as when one of the block's changed or went away after it was
@@ -461,7 +491,7 @@ def package(
         # the run never checks.
         record = RunRecord.of_upload(root, tarball_path, upload.uploaded, manifest)
         prompt, conversation_prompt = (
-            f"{build_manifest_prompt(manifest, scope_result, root, read_only_files, as_conversation)}\n\n"
+            f"{build_manifest_prompt(manifest, scope_result, root, read_only_files, as_conversation, imports)}\n\n"
             f"{record.prompt_ending}"
             for as_conversation in (False, True)
         )
@@ -536,24 +566,24 @@ async def submit(
     name: str | None = None,
     cancel_on_interrupt: bool = True,
     read_only_files: Sequence[str] = (),
+    imports: Sequence[str] = (),
 ) -> Project:
     """Package the repository and create a project, waiting for a run slot until ``resubmit_by`` (monotonic).
 
     With ``manifest`` the run checks its properties and no FOCUS_MANIFEST is uploaded; otherwise it verifies the
     scope's focus files. The run is to leave ``read_only_files``, paths in the upload, as they are, as Project.create
-    takes them. With ``name``, the project is then renamed, as name_project does; an interrupt meanwhile
-    cancels the run unless ``cancel_on_interrupt`` is false, as one during the wait does, and so does one during the
-    create, as interrupted_create says. A project whose create response was lost is looked up by the name the server
+    takes them, and to generate each interface of their ``imports`` under the name they import it by. With ``name``,
+    the project is then renamed, as name_project does; an interrupt meanwhile cancels the run unless
+    ``cancel_on_interrupt`` is false, as one during the wait does, and so does one during the create, as
+    interrupted_create says. A project whose create response was lost is looked up by the name the server
     gives it, after its upload. Raise what package raises, SlotTimeoutError if no slot freed up in time, and
     AristotleOutcomeUnknownError if a lost create's project is not found, or several are.
     """
-    packaged = package(root, scope_result, tarball_path, manifest, extra_instructions, read_only_files)
-    # Where the account's new projects are conversations, the run is one, and its instructions say so. A run that
-    # checks a Lean statement isn't: a conversation takes no read-only files, and its properties have no Lean text.
-    # Asked once the upload is packed, so that what is wrong with the checkout shows first, without a request.
-    lean = manifest is not None and statements.lean_properties(manifest)
+    packaged = package(root, scope_result, tarball_path, manifest, extra_instructions, read_only_files, imports)
+    # Where the account's new projects are conversations, the run is one, and its instructions say so. Asked once the
+    # upload is packed, so that what is wrong with the checkout shows first, without a request.
     with before_sending(PROJECT_NOT_CREATED):
-        as_conversation = not (lean or read_only_files) and await conversation.conversations_enabled()
+        as_conversation = await conversation.conversations_enabled()
     logger.info(f"Uploading {packaged.summary}")
     prompt = packaged.conversation_prompt if as_conversation else packaged.prompt
 
@@ -566,7 +596,8 @@ async def submit(
             public_file_path=f"{upload_name}.tar.gz",
             # A CI run has nobody to answer questions.
             agent_questions_setting=AgentQuestionsSetting.DISABLED,
-            read_only_files=read_only_files,
+            # A conversation takes no read-only files: its instructions name them instead.
+            read_only_files=() if as_conversation else read_only_files,
             _conversation=as_conversation,
         )
 

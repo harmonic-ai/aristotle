@@ -44,8 +44,11 @@ The CLI needs Python 3.11 or later. Install it with [uv](https://docs.astral.sh/
 uv tool install "aristotlelib>=3"
 ```
 
-To update it, run `uv tool upgrade aristotlelib`. To install without uv, or to use the Python library in your own
-project, run `pip install "aristotlelib>=3"` in a virtual environment.
+To update it, run `uv tool upgrade aristotlelib`. When a newer release is out, a command ends with a line that says
+so, at most once a day, with the command that updates the CLI the way you installed it. The
+[CLI reference](https://github.com/harmonic-ai/aristotle/blob/main/docs/cli-reference.md#update-notice) says where it
+stays quiet. To install without uv, or to use the Python library in your own project, run
+`pip install "aristotlelib>=3"` in a virtual environment.
 
 ## Log in
 

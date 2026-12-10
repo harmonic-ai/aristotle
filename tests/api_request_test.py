@@ -37,6 +37,7 @@ from aristotlelib.api_request import (
     get_api_key,
     set_api_key,
 )
+from aristotlelib.cli.version import MAX_RELEASE_LENGTH
 from tests.conftest import (
     ACCOUNT_REFUSAL,
     BILLING_PAGE,
@@ -252,6 +253,104 @@ async def test_uploads_and_event_streams_send_the_user_agent_too(api_server):
     assert [request.headers["User-Agent"] for request in requests] == [user_agent_of("ci")] * 2
 
 
+def _naming(release: str | bytes, status: int = 200) -> httpx.Response:
+    """An answer whose header names ``release`` as the newest release of the CLI."""
+    named = release if isinstance(release, bytes) else release.encode("ascii")
+    return httpx.Response(status, json={}, headers=[(api_request.LATEST_CLI_VERSION_HEADER.encode("ascii"), named)])
+
+
+async def test_the_client_keeps_the_newest_cli_release_any_answer_names(api_server):
+    api_server(_naming("3.7.0"), _naming("3.10.0"), _naming("3.9.1"), httpx.Response(200, json={}))
+
+    async with AristotleRequestClient() as client:
+        assert api_request.latest_cli_version() is None
+        for _ in range(4):
+            await client.get("/project")
+
+    assert api_request.latest_cli_version() == "3.10.0"
+
+
+async def test_a_release_named_again_with_more_zeros_keeps_its_first_spelling(api_server):
+    api_server(_naming("3.8"), _naming("3.8.0"))
+
+    async with AristotleRequestClient() as client:
+        await client.get("/project")
+        await client.get("/project")
+
+    assert api_request.latest_cli_version() == "3.8"
+
+
+async def test_refusals_retried_answers_and_event_streams_name_the_newest_release_too(api_server):
+    named = api_request.LATEST_CLI_VERSION_HEADER
+    api_server(
+        _naming("3.8.0", 503),
+        _naming("3.7.0"),
+        httpx.Response(404, json={"detail": "Not found"}, headers={named: "3.9.0"}),
+        httpx.Response(200, content=b'data: {"event": "ready"}\n\n', headers={**EVENT_STREAM, named: "3.10.0"}),
+    )
+
+    async with AristotleRequestClient() as client:
+        await client.get("/project")
+        assert api_request.latest_cli_version() == "3.8.0"
+        with pytest.raises(AristotleAPIError):
+            await client.get("/project/p")
+        assert api_request.latest_cli_version() == "3.9.0"
+        assert [event async for event in client.stream_sse("/events")] == [{"event": "ready"}]
+
+    assert api_request.latest_cli_version() == "3.10.0"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        b"v3.8.0",
+        b"3.8.0rc1",
+        b"3.8.0-beta",
+        b"",
+        b"3..8",
+        b".3.8",
+        b"3.8.",
+        b"3.8.0, 3.8.0",
+        "３.８.０".encode("utf-8"),
+        b"9" * (MAX_RELEASE_LENGTH + 1),
+        b"9" * 5000,
+    ],
+    ids=[
+        "v prefix",
+        "release candidate",
+        "suffix",
+        "empty",
+        "empty number",
+        "leading dot",
+        "trailing dot",
+        "named twice",
+        "fullwidth digits",
+        "too long",
+        "past int's digit limit",
+    ],
+)
+async def test_a_value_that_isnt_a_release_names_none(api_server, value):
+    api_server(_naming(value), _naming("3.8.0"), _naming(value))
+
+    async with AristotleRequestClient() as client:
+        await client.get("/project")
+        assert api_request.latest_cli_version() is None
+        await client.get("/project")
+        await client.get("/project")
+
+    assert api_request.latest_cli_version() == "3.8.0"
+
+
+async def test_the_longest_release_read_is_named(api_server):
+    longest = "1." * (MAX_RELEASE_LENGTH // 2 - 1) + "10"
+    api_server(_naming(longest))
+
+    async with AristotleRequestClient() as client:
+        await client.get("/project")
+
+    assert (len(longest), api_request.latest_cli_version()) == (MAX_RELEASE_LENGTH, longest)
+
+
 async def test_non_loopback_http_is_rejected_before_sending_a_key(monkeypatch):
     monkeypatch.setenv("ARISTOTLE_WEB_URL", "http://alt.example.test")
     set_api_key("test-key")
@@ -338,6 +437,7 @@ async def test_request_client_delete():
 
     mock_response = Mock(spec=httpx.Response)
     mock_response.status_code = 204
+    mock_response.headers = httpx.Headers()
 
     mock_client = AsyncMock(spec=httpx.AsyncClient)
     mock_client.request = AsyncMock(return_value=mock_response)

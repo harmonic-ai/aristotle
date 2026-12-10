@@ -21,6 +21,21 @@ _POWERSHELL_ONLY = re.compile(r'[%!"\r\n]|\\$')
 """What cmd.exe can't be given literally in double quotes: it expands ``%`` and ``!``, ends the command at a line feed
 and drops a carriage return, and its C runtime reads a ``"`` or a backslash before the closing quote."""
 
+_PLAIN_PROGRAM_ON_WINDOWS = re.compile(r"[A-Za-z0-9_.:\\/-]+")
+"""Characters cmd.exe and PowerShell both take literally in a program's path outside quotes: a backslash among them,
+which neither reads specially there."""
+
+
+def _posix(word: str) -> str:
+    """``word`` quoted for a POSIX shell, and also where it starts with ``=``, which zsh replaces with a program's path."""
+    quoted = shlex.quote(word)
+    return f"'{word}'" if quoted.startswith("=") else quoted
+
+
+def _single_quoted(word: str) -> str:
+    """``word`` in PowerShell's single quotes, with its single quotes doubled, the curly ones included."""
+    return "'" + re.sub("['\u2018\u2019\u201a\u201b]", r"\g<0>\g<0>", word) + "'"
+
 
 def shell_commands(*commands: Sequence[str]) -> list[tuple[str | None, list[str]]]:
     """``commands``, each a list of words, as lines to paste, labelled with the shell they are quoted for, or None
@@ -36,10 +51,6 @@ def shell_commands(*commands: Sequence[str]) -> list[tuple[str | None, list[str]
     commands for PowerShell alone.
     """
 
-    def posix(word: str) -> str:
-        quoted = shlex.quote(word)
-        return f"'{word}'" if quoted.startswith("=") else quoted
-
     def plain(word: str) -> bool:
         whole = not word.startswith("-") or word.startswith("--") or _FLAG_LIKE.fullmatch(word)
         return bool(_PLAIN_ON_WINDOWS.fullmatch(word) and whole)
@@ -53,11 +64,11 @@ def shell_commands(*commands: Sequence[str]) -> list[tuple[str | None, list[str]
         if word == "--%":
             # PowerShell's stop-parsing token, which it drops even in quotes; an array hands it on.
             return "@('--%')"
-        return "'" + re.sub("['\u2018\u2019\u201a\u201b]", r"\g<0>\g<0>", word) + "'"
+        return _single_quoted(word)
 
     powershell = ("PowerShell", [" ".join(map(single, command)) for command in commands])
     if os.name != "nt":
-        lines = [" ".join(map(posix, command)) for command in commands]
+        lines = [" ".join(map(_posix, command)) for command in commands]
         if not os.environ.get("PSModulePath") or powershell[1] == lines:
             return [(None, lines)]
         return [("a POSIX shell", lines), powershell]
@@ -69,6 +80,19 @@ def shell_commands(*commands: Sequence[str]) -> list[tuple[str | None, list[str]
     if any(_POWERSHELL_ONLY.search(word) for word in words):
         return [powershell]
     return [("cmd.exe", cmd), powershell]
+
+
+def program_word(path: str) -> str:
+    """``path``, a program's, as the first word of a command to paste: quoted for a POSIX shell outside Windows; on
+    Windows bare where it is plain, else in double quotes, which cmd.exe runs and PowerShell runs only after ``&``, or,
+    holding what cmd.exe can't take in them, single-quoted after ``&``, for PowerShell alone."""
+    if os.name != "nt":
+        return _posix(path)
+    if _PLAIN_PROGRAM_ON_WINDOWS.fullmatch(path):
+        return path
+    if _POWERSHELL_ONLY.search(path):
+        return f"& {_single_quoted(path)}"
+    return f'"{path}"'
 
 
 def shell_hint(lead: str, *commands: Sequence[str]) -> str:

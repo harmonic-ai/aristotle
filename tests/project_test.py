@@ -7973,16 +7973,19 @@ async def test_a_create_sends_read_only_files_only_when_given(read_only_files, a
     assert body.get("read_only_files") == (list(read_only_files) or None)
 
 
-async def test_a_create_with_read_only_files_is_not_a_conversation_where_new_projects_are(api_server):
-    # A conversation takes no read-only files, so it would drop them.
-    requests = api_server(_record())
+async def test_a_conversation_s_prompt_lists_the_read_only_files_it_takes_no_field_for():
+    create = AsyncMock(return_value=Mock())
 
-    with patch("aristotlelib.conversation.conversations_enabled", AsyncMock(return_value=True)):
-        created = await Project.create(prompt="Prove it", read_only_files=["Spec/Property.lean"])
+    with (
+        patch("aristotlelib.conversation.conversations_enabled", AsyncMock(return_value=True)),
+        patch("aristotlelib.conversation.Conversation.create", create),
+        patch("aristotlelib.conversation.as_project"),
+    ):
+        await Project.create(prompt="Prove it", read_only_files=["Spec/Property.lean", "Spec/Setup.lean"])
 
-    [create] = requests
-    assert create.url.path.endswith("/project") and not created.conversation
-    assert _create_body(create)["read_only_files"] == ["Spec/Property.lean"]
+    assert create.await_args.args[0] == (
+        "Prove it\n\nThese files are read-only. Do not change them:\n- Spec/Property.lean\n- Spec/Setup.lean"
+    )
 
 
 @pytest.mark.parametrize(

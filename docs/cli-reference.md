@@ -11,7 +11,8 @@ The detail behind the [README](../README.md), in the order you meet it:
 7. [Scripts and `--non-interactive`](#scripts-and---non-interactive)
 8. [Property statuses](#property-statuses), and [proof coverage](#proof-coverage)
 9. [Proxies and private networks](#proxies-and-private-networks)
-10. For programs: [JSON output](#json-output), [exit codes](#exit-codes) and [retries](#retries-and-lost-requests)
+10. [The update notice](#update-notice)
+11. For programs: [JSON output](#json-output), [exit codes](#exit-codes) and [retries](#retries-and-lost-requests)
 
 To check credits before a run: [Checking your balance](#checking-your-balance).
 
@@ -413,10 +414,39 @@ refuses a change, such as a `continue` to someone else's project.
 page's title. Trusting the corporate CA lets HTTPS connect, but doesn't override the proxy's access policy. A proxy
 can return JSON too, so the format is a clue to the source, not proof.
 
-Each request's `User-Agent` header names the client, as in `aristotlelib/3.7.0 (cli; python/3.12; linux)`: the SDK's
+Each request's `User-Agent` header names the client, as in `aristotlelib/3.8.0 (cli; python/3.12; linux)`: the SDK's
 version; `cli` for a command, `ci` for `aristotle ci` and `aristotle review`, `action` when the GitHub Action runs
 them, or `library` for a Python program; then the Python version and operating system. Nothing else: no arguments,
 paths, host or user names, or anything about your projects.
+
+## Update notice
+
+When Aristotle names a newer release of the CLI than yours, a command ends with one line on stderr, such as:
+
+```text
+Aristotle CLI 3.8.0 is out (you have 3.7.0). Update with: uv tool upgrade aristotlelib
+```
+
+- The command it names matches how the CLI was installed: `uv tool upgrade aristotlelib` after a `uv tool install`
+  that names no version or only a lowest one, as `uv tool install "aristotlelib>=3"` does, without an option that can
+  hold the CLI back, such as `--constraints`, `--overrides`, `--exclude-newer`, `--resolution lowest`, or an extra
+  index without `--index-strategy unsafe-best-match`, since uv reads it before the default one. A release candidate,
+  and any other uv tool, gets `uv tool install "aristotlelib>=3.8.0"`, which moves the CLI wherever `uv tool upgrade`
+  might not: a version pinned, capped or excluding a release, one such an option holds back, or an install from a
+  folder, git or a URL. It installs the CLI afresh, without the `--with` packages and options of the install before.
+  After pipx, it's `pipx upgrade aristotlelib`, and otherwise the Python of the CLI's environment, as in
+  `/home/you/project/.venv/bin/python -m pip install --upgrade aristotlelib`.
+- It shows at most once a day on a machine: `update-notice.json`, beside the credentials file, records when it last
+  did. Where that file can't be written, it shows after every command that hears of a newer release.
+- A release candidate counts as older than its release. A release older than yours, or the same, shows nothing.
+- It never shows for `aristotle ci` or `aristotle review`, or in a CI job, which the CLI tells by `CI` set to anything
+  but `0` or `false`, or by the variables of the CI systems it knows, such as Jenkins and Azure Pipelines, which don't
+  set `CI`. Nor in the Docker image, which sets `ARISTOTLE_NO_UPDATE_NOTICE=1`, and so in the GitHub Action: that
+  variable turns it off anywhere. The Python library never prints it.
+- With `--json`, it goes to stderr like any other note, so stdout holds only the JSON. It never changes a command's
+  exit code, even where stderr can't take it.
+- The CLI reads the release from the `X-Aristotle-Latest-CLI-Version` header of the answers it gets anyway, so the
+  notice costs no request.
 
 ## JSON output
 

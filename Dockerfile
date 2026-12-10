@@ -20,6 +20,10 @@ COPY src /tmp/aristotle/src
 RUN pip install --no-cache-dir /tmp/aristotle \
     && rm -rf /tmp/aristotle
 
+# No update notice: the image and the action pin their release on purpose, and a CI job keeps no record of a notice it
+# showed, so the notice would print in every job.
+ENV ARISTOTLE_NO_UPDATE_NOTICE=1
+
 # Where CI systems mount the checkout.
 WORKDIR /workspace
 

@@ -914,6 +914,106 @@ def test_the_missing_imports_are_those_of_the_statements_folder_the_files_dont_h
     assert statements.missing_imports(texts) == ["Spec/Gone.lean", "Spec/Setup.lean"]
 
 
+ROOTED_STATEMENT = "module\n\npublic import Nibble.Operations\n\ndef nibble_below_16 : Prop := True\n"
+"""A statement in Spec/Nibble/Statements.lean of a layout whose Lean sources are rooted at Spec/."""
+
+
+@pytest.mark.parametrize(
+    ("importer", "path", "rooted"),
+    [
+        ("Spec/Nibble/Statements.lean", "Nibble/Operations.lean", "Spec/Nibble/Operations.lean"),
+        ("Spec/Clamp.lean", "clamp/Public.lean", "Spec/clamp/Public.lean"),
+        ("Spec/Property.lean", "Defs/Basic.lean", "Spec/Defs/Basic.lean"),
+        ("Spec/Property.lean", "Mathlib/Tactic.lean", None),
+        ("Spec/Property.lean", "Mathlib.lean", None),
+        ("Spec/Property.lean", "Std.lean", None),
+        ("Spec/Nibble.lean", "Aeneas.lean", None),
+        ("Spec/Cli/Statements/Parse.lean", "Cli/Operations.lean", "Spec/Cli/Operations.lean"),
+        ("Spec/Stmt.lean", "Cli/Operations.lean", None),
+        ("Spec/Foo/Basic.lean", "Foo/Basic.lean", None),
+        ("Spec/Std/Lemmas.lean", "Std.lean", None),
+        ("Spec/Clamp.lean", "SepLogic/Tactics.lean", None),
+        ("Spec/Clamp.lean", "C2lean.lean", None),
+        ("Spec/Property.lean", "AristotleHWLib/Clocks.lean", None),
+        ("Spec/Property.lean", "Spec/Setup.lean", None),
+        ("Spec/Property.lean", "Spec/Rust.lean", None),
+        ("Spec/Property.lean", "SepLogic/Public.lean", None),
+        ("Spec/Property.lean", "C2lean/Public.lean", None),
+        ("Property.lean", "Helpers.lean", None),
+        ("Property.lean", "Spec/Setup.lean", None),
+    ],
+)
+def test_an_import_is_placed_under_the_importers_folder_as_the_root_of_the_lean_sources(
+    importer: str, path: str, rooted: str | None
+):
+    assert statements.rooted_in_folder(importer, path) == rooted
+
+
+@pytest.mark.parametrize(
+    ("held", "rooted"),
+    [
+        (["Spec/Nibble/Operations.lean"], [("Nibble.Operations", "Spec/Nibble/Operations.lean")]),
+        # Lean finds the module at its path from the top first.
+        (["Spec/Nibble/Operations.lean", "Nibble/Operations.lean"], []),
+        ([], []),
+    ],
+    ids=["rooted", "also-at-the-top", "nowhere"],
+)
+def test_a_module_only_a_file_under_the_statements_folder_holds_is_rooted_there(
+    held: list[str], rooted: list[tuple[str, str]]
+):
+    texts = {"Spec/Nibble/Statements.lean": ROOTED_STATEMENT}
+
+    assert statements.rooted_imports(texts, ["Spec/Nibble/Statements.lean", *held]) == rooted
+
+
+def test_the_rooted_imports_are_named_once_in_the_order_they_are_imported():
+    texts = {
+        "Spec/Nibble/Statements.lean": "import Nibble.Rust\nimport Nibble.Operations\nimport Mathlib\n",
+        "Spec/Nibble/Other.lean": "import Nibble.Operations\n",
+    }
+    held = [*texts, "Spec/Nibble/Operations.lean", "Spec/Nibble/Rust.lean"]
+
+    assert statements.rooted_imports(texts, held) == [
+        ("Nibble.Rust", "Spec/Nibble/Rust.lean"),
+        ("Nibble.Operations", "Spec/Nibble/Operations.lean"),
+    ]
+
+
+def test_a_statements_imports_that_the_upload_does_not_hold_are_named_once_in_order():
+    texts = {
+        "Spec/Clamp.lean": "module\n\npublic import clamp.Public\npublic import Spec.Setup\n",
+        "Spec/Setup.lean": "import Defs.Basic\nimport clamp.Public\nimport max3.Public\n",
+    }
+
+    assert statements.unheld_imports(texts, ["clamp.c", "max3.c", "max3/Public.lean"]) == [
+        "clamp.Public",
+        "Defs.Basic",
+    ]
+
+
+def test_a_librarys_module_is_named_only_where_aristotle_generates_its_file():
+    texts = {
+        "Spec/Nibble.lean": "import Mathlib\nimport Mathlib.Tactic\nimport Std.Data.HashMap\nimport Lean.Elab\n"
+        "import Batteries\nimport Init.Data.List\nimport SepLogic.Tactics\nimport SepLogic.Public\nimport Spec.Rust\n",
+    }
+
+    assert statements.unheld_imports(texts, ["src/lib.rs"]) == ["SepLogic.Public", "Spec.Rust"]
+
+
+def test_a_module_held_under_another_folder_than_the_statements_is_not_named_but_one_under_theirs_is():
+    texts = {"Spec/Props.lean": "import Foo.Basic\nimport Nibble.Operations\nimport Foo.Basic\n"}
+    held = ["src/Foo/Basic.lean", "Spec/Nibble/Operations.lean"]
+
+    assert statements.unheld_imports(texts, held) == ["Nibble.Operations"]
+
+
+def test_every_folder_counts_as_another_for_a_statement_at_the_top():
+    texts = {"Property.lean": "import Foo.Basic\nimport clamp.Public\n"}
+
+    assert statements.unheld_imports(texts, ["src/Foo/Basic.lean", "Property.lean"]) == ["clamp.Public"]
+
+
 @pytest.mark.parametrize(
     "path",
     [

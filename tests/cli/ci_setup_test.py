@@ -28,7 +28,6 @@ from aristotlelib.ci import context, manifest, runner, scope
 from aristotlelib.ci.record import RunRecord, expectations_digest, manifest_digest
 from aristotlelib.cli.ci_setup import (
     REFUTED_RULE,
-    SETUP_PROMPT,
     SetupAction,
     _assertion,
     _code,
@@ -40,6 +39,7 @@ from aristotlelib.cli.ci_setup import (
     _path_arg,
     _recorded_manifest,
     _without_attributes,
+    setup_prompt,
 )
 from aristotlelib.cli.command.ci import CIAction
 from aristotlelib.declaration import (
@@ -233,6 +233,33 @@ async def _setup(
         return await action.run_action(args), create
 
 
+async def test_setup_on_an_account_with_conversations_starts_one_and_names_its_properties_by_their_labels(repo: Path):
+    project = _project().model_copy(update={"conversation": True})
+    registered = _proposal("never_overflows", "The FIFO never accepts a write while full.", 1)
+    registered = registered.model_copy(
+        update={"declaration_id": "5d3f1c9e-8c47-4a54-9b2e-0f6a1e7d2c31", "name": "never_overflows"}
+    )
+    args, action = _parse(["setup"])
+    assert action.preflight(args) is None
+
+    with (
+        patch("aristotlelib.conversation.conversations_enabled", AsyncMock(return_value=True)),
+        patch.object(Project, "create", AsyncMock(return_value=project)) as create,
+        patch.object(Project, "rename", AsyncMock()),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([_task()], None))),
+        patch.object(Project, "get_declarations", AsyncMock(return_value=[registered])),
+    ):
+        code = await action.run_action(args)
+
+    assert code == EXIT_SUCCESS
+    kwargs = create.await_args.kwargs
+    assert kwargs["_conversation"] is True
+    assert kwargs["prompt"] == setup_prompt(True)
+    assert "add_property" in kwargs["prompt"] and "add_spec_declaration" not in kwargs["prompt"]
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.id, written.statement) == ("never_overflows", "The FIFO never accepts a write while full.")
+
+
 async def test_setup_writes_the_proposed_properties_as_a_valid_manifest(repo: Path, caplog):
     declarations = [
         _proposal("never_overflows", "The FIFO never accepts a write while full.", 1, source_file="fifo.v"),
@@ -283,9 +310,8 @@ async def test_setup_asks_for_proposals_with_questions_on_and_uploads_no_secret(
 
     assert f"Uploading {runner.describe_upload(1, sizes[0])}." in caplog.messages
     kwargs = create_mock.await_args.kwargs
-    assert kwargs["prompt"] == SETUP_PROMPT
+    assert kwargs["prompt"] == setup_prompt(False)
     assert kwargs["agent_questions_setting"] == AgentQuestionsSetting.TIMEOUT_15_MIN
-    # Its prompt asks for ids a conversation can't take, so setup never asks whether the account has those.
     assert kwargs["_conversation"] is False
     assert uploaded == ["fifo.v"]
 
@@ -963,9 +989,11 @@ async def _setup_from(
     task: MagicMock | None = None,
     uploaded: dict[str, str] | bytes | None = None,
     published: dict[str, str | bytes] | None = None,
+    conversation: bool = False,
 ) -> str:
-    """Track ``files`` in ``repo``, run ``ci setup --from`` on ``declarations`` of a project whose one run is ``task``,
-    whose files are ``uploaded`` and that ``published`` Lean files, and return the manifest it wrote."""
+    """Track ``files`` in ``repo``, run ``ci setup --from`` on ``declarations`` of a project, a ``conversation`` or one
+    with tasks, whose one run is ``task``, whose files are ``uploaded`` and that ``published`` Lean files, and return
+    the manifest it wrote."""
     for name, text in files.items():
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
@@ -973,7 +1001,9 @@ async def _setup_from(
         subprocess.run(["git", "-C", str(repo), "add", *files], check=True)
     with (
         patch.object(Project, "_resolve", AsyncMock(return_value=(PROJECT_ID, None))),
-        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
+        patch.object(
+            Project, "from_id", AsyncMock(return_value=_project().model_copy(update={"conversation": conversation}))
+        ),
     ):
         code, _ = await _setup(
             ["--from", PROJECT_ID], declarations, task=task or _task(), uploaded=uploaded, published=published
@@ -3768,6 +3798,30 @@ async def test_from_an_aristotle_ci_project_keeps_its_manifests_lean_entry_as_co
     assert "check it before you commit" not in text
 
 
+async def test_from_an_aristotle_ci_conversation_keeps_its_lean_entry_under_the_uuid_it_registered_it_with(
+    repo: Path,
+):
+    entry = manifest.RequestedProperty("no_overflow", manifest.Kind.LEAN, "no_overflow", file="Spec/Property.lean")
+    # A conversation reports a property under its UUID and label, and its statement as lines of its file.
+    registered = _stating(lean_code=None).model_copy(
+        update={"declaration_id": runner.property_uuid("no_overflow"), "name": "fifo_no_overflow"}
+    )
+    registered._lean_lines = (6, 8)
+
+    text = await _setup_from(
+        repo,
+        {},
+        [_helper(), registered],
+        task=_ci_run(entry),
+        uploaded=_uploaded(entry),
+        published=PUBLISHED,
+        conversation=True,
+    )
+
+    assert manifest.load(repo / "aristotle.toml").properties == [entry]
+    assert "check it before you commit" not in text
+
+
 async def test_from_an_aristotle_ci_project_writes_no_second_lean_entry_for_a_statement_its_manifest_names(repo: Path):
     again = _stating("no_overflow_again", minute=2).model_copy(update={"name": "Fifo.no_overflow"})
 
@@ -4266,6 +4320,366 @@ async def test_from_gives_a_build_report_after_the_missing_import_that_keeps_a_s
         "Spec/Property.lean:5:31: unknown identifier 'count'\n"
     ) in text
     assert text.count("not a lean property, as") == 1
+
+
+ROOTED_STATEMENT = (
+    "/-- nibble returns a digit below 16. -/\ndef nibble_below_16 (operations : Operations) : Prop :=\n  True"
+)
+ROOTED_FILE = "Spec/Nibble/Statements.lean"
+ROOTED = {
+    ROOTED_FILE: f"module\n\npublic import Nibble.Operations\n\n{ROOTED_STATEMENT}\n",
+    "Spec/Nibble/Operations.lean": "module\n\npublic import Nibble.Rust\n\nstructure Operations where\n",
+    "Spec/Nibble/Rust.lean": "module\n\npublic import Std\n",
+}
+"""The files a run published whose statement's imports take Spec/ as the root of the Lean sources, as in
+``Nibble.Operations`` for Spec/Nibble/Operations.lean."""
+
+
+def _rooted(declaration_id: str = "nibble_below_16", lean_code: str = ROOTED_STATEMENT, **kwargs):
+    """A property whose Lean statement is ``lean_code`` in the file of ROOTED that imports the others."""
+    return _proposal(
+        declaration_id, "nibble returns a digit below 16.", 1, lean_code=lean_code, filename=ROOTED_FILE, **kwargs
+    )
+
+
+async def test_from_writes_prose_for_a_statement_whose_imports_take_its_folder_as_the_root_of_the_lean_sources(
+    repo: Path, caplog
+):
+    asked: list[str] = []
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        code = await _from([_rooted()], ROOTED, asked=asked)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.statement, written.file) == (
+        manifest.Kind.NATURAL_LANGUAGE,
+        "nibble returns a digit below 16.",
+        None,
+    )
+    assert (
+        "; not a lean property, as its Lean statement in Spec/Nibble/Statements.lean imports Nibble.Operations from "
+        "Spec/Nibble/Operations.lean, which takes Spec/ as the root of the Lean sources, a layout `aristotle ci` "
+        "doesn't set up\n"
+    ) in (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert (
+        "nibble_below_16 isn't written as a lean property: its Lean statement imports modules that Lean finds only "
+        "when the statement's top folder, such as Spec/, is the root of the Lean sources. `aristotle ci` builds from "
+        "the top of the repository, so the statement wouldn't build in a run. Its comment names those modules and their "
+        "files. To check it as a lean property, set up from a new run, whose statements import modules from the top of "
+        "the repository."
+    ) in caplog.messages
+    assert "Saved the files of its Lean statements" not in caplog.text
+    assert not (repo / "Spec").exists()
+    # The module is looked for under the folder, then, found there, from the top, and neither file's imports are followed.
+    assert asked == [ROOTED_FILE, "Spec/Nibble/Operations.lean", "Nibble/Operations.lean"]
+
+
+async def test_from_names_each_property_and_import_that_a_layout_rooted_at_its_folder_keeps_out(repo: Path, caplog):
+    second = "def nibble_total (operations : Operations) : Prop :=\n  True"
+    files = {
+        **ROOTED,
+        ROOTED_FILE: f"module\n\npublic import Nibble.Operations\npublic import Nibble.Rust\n\n{ROOTED_STATEMENT}\n\n"
+        f"{second}\n",
+    }
+
+    with caplog.at_level(logging.WARNING, logger="aristotle"):
+        code = await _from([_rooted(), _rooted("nibble_total", second)], files)
+
+    assert code == EXIT_SUCCESS
+    assert [p.kind for p in manifest.load(repo / "aristotle.toml").properties] == [manifest.Kind.NATURAL_LANGUAGE] * 2
+    assert (repo / "aristotle.toml").read_text(encoding="utf-8").count(
+        "imports Nibble.Operations from Spec/Nibble/Operations.lean, Nibble.Rust from Spec/Nibble/Rust.lean, which "
+        "take Spec/ as the root of the Lean sources, a layout `aristotle ci` doesn't set up\n"
+    ) == 2
+    assert (
+        "nibble_below_16, nibble_total aren't written as lean properties: each Lean statement imports modules that "
+        "Lean finds only when the statement's top folder, such as Spec/, is the root of the Lean sources. "
+        "`aristotle ci` builds from the top of the repository, so the statements wouldn't build in a run. Each comment "
+        "names those modules and their files. To check them as lean properties, set up from a new run, whose "
+        "statements import modules from the top of the repository."
+    ) in caplog.messages
+
+
+async def test_from_gives_a_build_report_after_the_rooted_imports_that_keep_a_statement_out(repo: Path):
+    unbuilt = _rooted(**CHECK_FAILED).model_copy(update={"failure_message": "unknown identifier 'Operations'"})
+
+    code = await _from([unbuilt], ROOTED)
+
+    assert code == EXIT_SUCCESS
+    text = (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert (
+        "a layout `aristotle ci` doesn't set up; Aristotle reports its Lean statement in Spec/Nibble/Statements.lean "
+        "doesn't build: unknown identifier 'Operations'\n"
+    ) in text
+    assert text.count("not a lean property, as") == 1
+
+
+async def test_from_notes_only_the_missing_import_of_a_statement_that_also_imports_from_a_rooted_layout(
+    repo: Path, caplog
+):
+    files = {
+        **ROOTED,
+        ROOTED_FILE: f"module\n\npublic import Spec.Gone\npublic import Nibble.Operations\n\n{ROOTED_STATEMENT}\n",
+    }
+
+    with caplog.at_level(logging.WARNING, logger="aristotle"):
+        code = await _from([_rooted()], files)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.kind == manifest.Kind.NATURAL_LANGUAGE
+    text = (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert (
+        "; not a lean property, as its Lean statement in Spec/Nibble/Statements.lean imports Spec/Gone.lean, which the "
+        "project doesn't hold\n"
+    ) in text
+    assert "root of the Lean sources" not in text
+    assert "written as a lean property" not in caplog.text
+
+
+async def test_a_setup_run_writes_prose_for_a_statement_whose_imports_take_its_folder_as_the_root(repo: Path, caplog):
+    args, action = _parse(["setup"])
+    assert action.preflight(args) is None
+    with (
+        caplog.at_level(logging.WARNING, logger="aristotle"),
+        patch.object(Project, "create", AsyncMock(return_value=_project())),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([_task()], None))),
+        patch.object(Project, "get_declarations", AsyncMock(return_value=[_rooted()])),
+        patch.object(Project, "save_files", _serving(ROOTED)),
+    ):
+        code = await action.run_action(args)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.kind == manifest.Kind.NATURAL_LANGUAGE
+    assert caplog.messages[-1] == (
+        "nibble_below_16 isn't written as a lean property: its Lean statement imports modules that Lean finds only "
+        "when the statement's top folder, such as Spec/, is the root of the Lean sources. `aristotle ci` builds from "
+        "the top of the repository, so the statement wouldn't build in a run. Its comment names those modules and their "
+        "files."
+    )
+    assert not (repo / "Spec").exists()
+
+
+async def test_from_an_aristotle_ci_project_keeps_its_manifests_lean_entry_whose_imports_are_rooted(repo: Path):
+    entry = manifest.RequestedProperty("nibble_below_16", manifest.Kind.LEAN, "Fifo.nibble_below_16", file=ROOTED_FILE)
+
+    await _setup_from(repo, {}, [_rooted()], task=_ci_run(entry), uploaded=_uploaded(entry), published=ROOTED)
+
+    assert manifest.load(repo / "aristotle.toml").properties == [entry]
+
+
+async def test_from_writes_a_lean_property_for_a_rust_statement_that_imports_its_interface_from_the_top(repo: Path):
+    statement = "def nibble_below_16 : Property := fun S =>\n  True"
+    files = {
+        "Spec/Nibble.lean": f"module\n\npublic import Spec.Rust\npublic import SepLogic.Public\npublic import "
+        f"Mathlib.Tactic\n\n{statement}\n",
+        "Spec/Rust.lean": "-- Generated each run from the crate.\n",
+        "SepLogic/Public.lean": "-- Installed each run.\n",
+    }
+    asked: list[str] = []
+
+    code = await _from(
+        [_proposal("nibble_below_16", "It returns a digit.", 1, lean_code=statement, filename="Spec/Nibble.lean")],
+        files,
+        asked=asked,
+    )
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.file) == (manifest.Kind.LEAN, "Spec/Nibble.lean")
+    assert asked == ["Spec/Nibble.lean"]
+    assert sorted(path.relative_to(repo).as_posix() for path in (repo / "Spec").rglob("*")) == ["Spec/Nibble.lean"]
+
+
+async def test_from_writes_a_lean_property_for_a_statement_whose_module_is_also_at_its_path_from_the_top(repo: Path):
+    statement = "def clamp_range : Prop :=\n  True"
+    files = {
+        "Spec/Clamp/Range.lean": f"module\n\npublic import Clamp.Public\n\n{statement}\n",
+        "Clamp/Public.lean": "-- Generated each run from clamp.c.\n",
+        "Spec/Clamp/Public.lean": "-- Another file of the folder.\n",
+    }
+    asked: list[str] = []
+
+    code = await _from(
+        [_proposal("clamp_range", "It clamps.", 1, lean_code=statement, filename="Spec/Clamp/Range.lean")],
+        files,
+        asked=asked,
+    )
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.file) == (manifest.Kind.LEAN, "Spec/Clamp/Range.lean")
+    assert asked == ["Spec/Clamp/Range.lean", "Spec/Clamp/Public.lean", "Clamp/Public.lean"]
+
+
+async def test_from_reads_the_imports_of_a_statement_file_another_one_imports_from_a_rooted_layout(repo: Path):
+    first = "def a_holds : Prop :=\n  True"
+    second = "def b_holds : Prop :=\n  True"
+    files = {
+        "Spec/Crate/Statements/A.lean": f"module\n\npublic import Crate.Statements.B\n\n{first}\n",
+        "Spec/Crate/Statements/B.lean": f"module\n\npublic import Crate.Ops\n\n{second}\n",
+        "Spec/Crate/Ops.lean": "module\n",
+    }
+    declarations = [
+        _proposal("a_holds", "A holds.", 1, lean_code=first, filename="Spec/Crate/Statements/A.lean"),
+        _proposal("b_holds", "B holds.", 2, lean_code=second, filename="Spec/Crate/Statements/B.lean"),
+    ]
+
+    code = await _from(declarations, files)
+
+    assert code == EXIT_SUCCESS
+    written = manifest.load(repo / "aristotle.toml").properties
+    assert [(p.id, p.kind) for p in written] == [
+        ("a_holds", manifest.Kind.NATURAL_LANGUAGE),
+        ("b_holds", manifest.Kind.NATURAL_LANGUAGE),
+    ]
+    assert "imports Crate.Ops from Spec/Crate/Ops.lean, which takes Spec/" in (repo / "aristotle.toml").read_text(
+        encoding="utf-8"
+    )
+
+
+async def test_from_looks_for_a_followed_file_from_the_top_once_a_module_is_found_there_too(repo: Path):
+    statement = "def holds : Prop :=\n  True"
+    files = {
+        "Spec/Stmt.lean": f"module\n\npublic import Spec.Setup\n\n{statement}\n",
+        "Spec/Setup.lean": "module\n\npublic import Spec.Other\n",
+        "Spec/Other.lean": "module\n\npublic import Setup\n",
+        "Setup.lean": "module\n",
+    }
+    asked: list[str] = []
+
+    code = await _from(
+        [_proposal("holds", "It holds.", 1, lean_code=statement, filename="Spec/Stmt.lean")], files, asked=asked
+    )
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.file) == (manifest.Kind.LEAN, "Spec/Stmt.lean")
+    assert asked == ["Spec/Stmt.lean", "Spec/Setup.lean", "Spec/Other.lean", "Setup.lean"]
+
+
+async def test_from_reads_the_imports_of_a_followed_file_that_a_module_is_also_rooted_at(repo: Path):
+    statement = "def holds : Prop :=\n  True"
+    files = {
+        "Spec/Stmt.lean": f"module\n\npublic import Spec.Setup\npublic import Setup\n\n{statement}\n",
+        "Spec/Setup.lean": "module\n\npublic import Spec.Types\n",
+        "Spec/Types.lean": "module\n",
+    }
+
+    code = await _from([_proposal("holds", "It holds.", 1, lean_code=statement, filename="Spec/Stmt.lean")], files)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.kind == manifest.Kind.NATURAL_LANGUAGE
+    text = (repo / "aristotle.toml").read_text(encoding="utf-8")
+    assert "imports Setup from Spec/Setup.lean, which takes Spec/ as the root of the Lean sources" in text
+    assert "doesn't hold" not in text
+
+
+async def test_from_writes_an_sva_property_whose_statement_is_rooted_and_says_why_it_isnt_lean(repo: Path, caplog):
+    on_assertion = _proposal(
+        "nibble_below_16",
+        "The assertion a_no_overflow holds.",
+        1,
+        lean_code=ROOTED_STATEMENT,
+        filename=ROOTED_FILE,
+        source_file="rtl/fifo.v",
+        source_anchor="a_no_overflow: assert property (@(posedge clk) !(push && full));",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="aristotle"):
+        code = await _from([on_assertion], ROOTED)
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.statement) == (manifest.Kind.SVA, "a_no_overflow")
+    assert "; not a lean property, as its Lean statement in Spec/Nibble/Statements.lean imports Nibble.Operations" in (
+        repo / "aristotle.toml"
+    ).read_text(encoding="utf-8")
+    assert "nibble_below_16 isn't written as a lean property" in caplog.text
+
+
+async def test_from_writes_a_lean_property_for_a_statement_importing_a_library_named_like_a_file_of_its_folder(
+    repo: Path,
+):
+    statement = "def holds : Prop :=\n  True"
+    files = {
+        "Spec/Stmt.lean": f"module\n\nimport Std\nimport Spec.Std\n\n{statement}\n",
+        "Spec/Std.lean": "module\n",
+    }
+    asked: list[str] = []
+
+    code = await _from(
+        [_proposal("holds", "It holds.", 1, lean_code=statement, filename="Spec/Stmt.lean")], files, asked=asked
+    )
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.file) == (manifest.Kind.LEAN, "Spec/Stmt.lean")
+    assert asked == ["Spec/Stmt.lean", "Spec/Std.lean"]
+
+
+async def test_from_writes_prose_for_a_rooted_statement_whose_crate_is_named_like_a_library(repo: Path):
+    statement = "def parses : Prop :=\n  True"
+    files = {
+        "Spec/Cli/Statements/Parse.lean": f"module\n\npublic import Cli.Operations\n\n{statement}\n",
+        "Spec/Cli/Operations.lean": "module\n",
+    }
+
+    code = await _from(
+        [_proposal("parses", "It parses.", 1, lean_code=statement, filename="Spec/Cli/Statements/Parse.lean")], files
+    )
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written.kind == manifest.Kind.NATURAL_LANGUAGE
+    assert "imports Cli.Operations from Spec/Cli/Operations.lean, which takes Spec/" in (
+        repo / "aristotle.toml"
+    ).read_text(encoding="utf-8")
+
+
+async def test_from_writes_a_lean_property_for_a_statement_named_like_the_module_it_imports(repo: Path):
+    statement = "def basic_holds : Prop :=\n  True"
+    files = {"Spec/Foo/Basic.lean": f"module\n\npublic import Foo.Basic\n\n{statement}\n"}
+    asked: list[str] = []
+
+    code = await _from(
+        [_proposal("basic_holds", "It holds.", 1, lean_code=statement, filename="Spec/Foo/Basic.lean")],
+        files,
+        asked=asked,
+    )
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert (written.kind, written.file) == (manifest.Kind.LEAN, "Spec/Foo/Basic.lean")
+    assert asked == ["Spec/Foo/Basic.lean"]
+
+
+async def test_from_writes_a_lean_property_for_a_statement_in_a_folder_importing_an_interface_from_the_top(
+    repo: Path,
+):
+    statement = "def clamp_range : Prop :=\n  True"
+    files = {
+        "Spec/Clamp/Range.lean": f"module\n\npublic import Clamp.Public\n\n{statement}\n",
+        "Clamp/Public.lean": "-- Generated each run from clamp.c.\n",
+    }
+    asked: list[str] = []
+
+    code = await _from(
+        [_proposal("clamp_range", "It clamps.", 1, lean_code=statement, filename="Spec/Clamp/Range.lean")],
+        files,
+        asked=asked,
+    )
+
+    assert code == EXIT_SUCCESS
+    [written] = manifest.load(repo / "aristotle.toml").properties
+    assert written == manifest.RequestedProperty(
+        "clamp_range", manifest.Kind.LEAN, "Fifo.clamp_range", file="Spec/Clamp/Range.lean"
+    )
+    assert asked == ["Spec/Clamp/Range.lean", "Spec/Clamp/Public.lean"]
+    assert not (repo / "Clamp").exists()
 
 
 @pytest.mark.parametrize(

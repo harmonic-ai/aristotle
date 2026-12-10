@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Collection
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -602,11 +603,12 @@ def is_source_file(path: Path) -> bool:
     return path.suffix.lower() in SOURCE_EXTENSIONS
 
 
-def uploaded_paths(root: Path, paths: list[Path]) -> list[Path]:
-    """The ``paths`` runner.build_tarball uploads: regular files but credentials, and links to a regular file it uploads."""
+def uploaded_paths(root: Path, paths: list[Path], also_archived: Collection[tuple[int, int]] = ()) -> list[Path]:
+    """The ``paths`` runner.build_tarball uploads: regular files but credentials, and links to a regular file it uploads,
+    one of them or one whose identity is in ``also_archived``, such as a file the Verilog block brings."""
     regular: list[Path] = []
     links: list[Path] = []
-    archived: set[tuple[int, int]] = set()
+    archived: set[tuple[int, int]] = set(also_archived)
     for path in paths:
         if local_file_utils.is_secret_path(path, root):
             continue

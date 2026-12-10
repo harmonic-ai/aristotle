@@ -9,6 +9,7 @@ from pathlib import Path
 from packaging.version import Version
 
 from aristotlelib._vendor import tomli
+from aristotlelib.cli import update_notice
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -90,3 +91,9 @@ def test_the_image_build_copies_the_package_page():
     ]
 
     assert any(_project()["readme"] in sources for sources in copies)
+
+
+def test_the_image_turns_the_update_notice_off():
+    lines = (REPO / "Dockerfile").read_text(encoding="utf-8").splitlines()
+
+    assert f"ENV {update_notice.SILENCE_VARIABLE}=1" in lines

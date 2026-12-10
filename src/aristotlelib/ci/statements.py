@@ -11,7 +11,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping
 from pathlib import Path
 
 from aristotlelib import local_file_utils
-from aristotlelib.ci.manifest import MAX_LISTED_PROPERTIES, Kind, Manifest, RequestedProperty, generated
+from aristotlelib.ci.manifest import LEAN_SUFFIX, MAX_LISTED_PROPERTIES, Kind, Manifest, RequestedProperty, generated
 from aristotlelib.declaration import Declaration, DeclarationFailureReason, DeclarationStatus
 
 DOES_NOT_BUILD = "Doesn't build:"
@@ -34,6 +34,26 @@ _HEADER_MODIFIERS = ("public", "meta")
 
 _MODULE_PART = re.compile(r"«[^»]*»|[^.«»]+")
 """One dot-separated part of a Lean module's name, ``«»``-quoted or not."""
+
+_LIBRARIES = (
+    "Aesop",
+    "Batteries",
+    "Cli",
+    "ImportGraph",
+    "Init",
+    "Iris",
+    "Lake",
+    "Lean",
+    "LeanSearchClient",
+    "Mathlib",
+    "Plausible",
+    "ProofWidgets",
+    "Qq",
+    "SepLogic",
+    "Std",
+)
+"""The packages whose modules Lean's toolchain, Mathlib and the libraries Aristotle's translators use provide, by the
+first part of their names."""
 
 _DECLARING = ("def", "theorem", "lemma", "abbrev", "structure", "inductive", "class", "instance", "opaque", "axiom")
 """Keywords that declare a name in Lean."""
@@ -175,6 +195,23 @@ def namespace_at(text: str, line: int) -> str | None:
         else:
             scopes += parts if scope["command"] == "namespace" else [""] * len(parts)
     return ".".join(part for part in scopes if part)
+
+
+def cited(text: str, lines: tuple[int, int]) -> tuple[str, str] | None:
+    """The Lean text of ``lines``, the first and last, 1-based, of ``text``, as a conversation's property cites its
+    statement, and the name the declaration there gives in full, with the namespace around it; None where ``text`` has
+    no such lines, as another version of the file has, or declared_at() or namespace_at() is unsure of the name."""
+    first, last = lines
+    held = text.removesuffix("\n").split("\n")
+    if not 1 <= first <= last <= len(held):
+        return None
+    declared = declared_at(text, first, last)
+    namespace = namespace_at(text, first)
+    if declared is None or namespace is None:
+        return None
+    rooted = declared.startswith("_root_.")
+    name = declared.removeprefix("_root_.") if rooted or not namespace else f"{namespace}.{declared}"
+    return "\n".join(held[first - 1 : last]), name
 
 
 def whole_declaration(text: str, snippet: str, identifier: str) -> bool:
@@ -335,6 +372,64 @@ def missing_imports(texts: Mapping[str, str]) -> list[str]:
             if path is not None and path not in texts and requires(importer, path):
                 missing.add(path)
     return sorted(missing)
+
+
+def rooted_in_folder(importer: str, path: str) -> str | None:
+    """Where ``path``, the source of a module that ``importer`` imports as module_path() places it, is when
+    ``importer``'s top folder is the root of the Lean sources, as ``Spec/Fifo/Setup.lean`` for ``Fifo/Setup.lean``
+    imported from ``Spec/Fifo/Property.lean``. None for an importer at the top, for a ``path`` that follows() takes or
+    that Aristotle generates, for the root module of a folder Aristotle generates, for one in a package of _LIBRARIES
+    unless the importer is in that package's folder and ``path`` isn't the package's root module, and where that is the
+    importer itself, which no module imports."""
+    if "/" not in importer or follows(importer, path) or generated(path):
+        return None
+    top, package = importer.split("/")[0], path.split("/")[0].removesuffix(LEAN_SUFFIX)
+    if "/" not in path and generated(f"{package}/"):
+        return None
+    if package in _LIBRARIES and ("/" not in path or not importer.startswith(f"{top}/{package}/")):
+        return None
+    rooted = f"{top}/{path}"
+    return None if rooted == importer else rooted
+
+
+def rooted_imports(texts: Mapping[str, str], held: Collection[str]) -> list[tuple[str, str]]:
+    """Each module that ``texts``, which maps files to their text, import, and that a file of ``held``, by path, holds
+    only where rooted_in_folder() places it, with that file, in the order they import them: modules of a layout whose
+    Lean sources are rooted at a folder, such as ``Spec/``, which `aristotle ci` doesn't set up."""
+    found: dict[str, str] = {}
+    for importer, text in texts.items():
+        for module in imports(text):
+            path = module_path(module)
+            if path is None or path in held:
+                continue
+            rooted = rooted_in_folder(importer, path)
+            if rooted is not None and rooted in held:
+                found.setdefault(module, rooted)
+    return list(found.items())
+
+
+def unheld_imports(texts: Mapping[str, str], held: Collection[str]) -> list[str]:
+    """The modules that ``texts``, which maps files to their text, import, in the order they import them, whose sources,
+    as module_path() places them, neither ``texts`` nor ``held``, files by path, holds, there or under a folder other
+    than the statements' own, as a package's source folder holds them, leaving out a module of a package of _LIBRARIES
+    unless generated() names its file: the interfaces and libraries a run generates or installs in the project, and any
+    other module the upload lacks."""
+    folders = tuple(f"{file.split('/')[0]}/" for file in texts if "/" in file)
+    # Each held file outside the statements' folders by its path below each folder on its way.
+    below: set[str] = set()
+    for file in held:
+        if not file.startswith(folders):
+            parts = file.split("/")
+            below.update("/".join(parts[depth:]) for depth in range(1, len(parts)))
+    modules: dict[str, None] = {}
+    for text in texts.values():
+        for module in imports(text):
+            path = module_path(module)
+            if path is None or (path.split("/")[0].removesuffix(LEAN_SUFFIX) in _LIBRARIES and not generated(path)):
+                continue
+            if path not in texts and path not in held and path not in below:
+                modules[module] = None
+    return list(modules)
 
 
 def lean_properties(manifest: Manifest) -> list[RequestedProperty]:
@@ -532,6 +627,18 @@ def does_not_build(declaration: Declaration) -> bool:
         return True
     verdict = declaration.status in (DeclarationStatus.PROVED, DeclarationStatus.REFUTED)
     return not verdict and build_error(declaration.description or "") is not None
+
+
+def registered(requested: RequestedProperty, declaration: Declaration, text: str | None) -> Declaration:
+    """``declaration``, what a conversation registered under a ``lean`` property's id, as failure() takes what a run with
+    tasks registers: with the Lean text and name of the lines its public specification cites in ``text``, the
+    committed text of the file ``requested`` names, as cited() reads them. Where it cites none, as when the run didn't
+    publish that file, it has no Lean text, and ``requested``'s statement as its name, since the label a conversation
+    registers a property under is no Lean name."""
+    lines = declaration._lean_lines
+    stated = cited(text, lines) if lines is not None and text is not None else None
+    code, name = stated or ("", requested.statement)
+    return declaration.model_copy(update={"lean_code": code, "name": name})
 
 
 def failure(

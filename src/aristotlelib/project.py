@@ -1102,8 +1102,8 @@ class Project(AristotleObject):
         name: str | None = None,
         read_only_files: Sequence[str] = (),
         *,
-        # Private, for the CLI: whether to create the project as a conversation, which takes no name and no read-only
-        # files; None asks the server.
+        # Private, for the CLI: whether to create the project as a conversation, which takes no name; None asks the
+        # server.
         _conversation: bool | None = None,
     ) -> "Project":
         """Create a project from a prompt and a tar file.
@@ -1117,7 +1117,8 @@ class Project(AristotleObject):
             name: The project's name, without surrounding whitespace; a server that doesn't take one names it as
                 it would without, which the returned project's ``description`` shows.
             read_only_files: Files in the upload, by their paths in it, that the run is to leave as they are, as
-                `aristotle ci` names the files of the Lean statements it checks. Aristotle records them with the run.
+                `aristotle ci` names the files of the Lean statements it checks. Aristotle records them with the run,
+                or, for a conversation, which takes none, the prompt lists them.
 
         Returns:
             The created Project instance.
@@ -1142,11 +1143,13 @@ class Project(AristotleObject):
         from aristotlelib import conversation
 
         if _conversation is None:
-            # Where the account's new projects are conversations, this one is created as one, unless it has read-only
-            # files.
+            # Where the account's new projects are conversations, this one is created as one.
             with api_request.before_sending(PROJECT_NOT_CREATED):
-                _conversation = not read_only_files and await conversation.conversations_enabled()
+                _conversation = await conversation.conversations_enabled()
         if _conversation:
+            if read_only_files:
+                listed = "\n".join(f"- {file_path}" for file_path in read_only_files)
+                prompt = f"{prompt}\n\nThese files are read-only. Do not change them:\n{listed}"
             asks = agent_questions_setting != AgentQuestionsSetting.DISABLED
             return conversation.as_project(
                 await conversation.Conversation.create(prompt, tar_file_path, enable_user_questions=asks)
