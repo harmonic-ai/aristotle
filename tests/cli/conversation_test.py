@@ -1,30 +1,38 @@
 """Tests for the CLI's commands on a conversation, a project that has no tasks, against a mock server."""
 
+import asyncio
 import base64
+import errno
 import io
 import json
 import logging
 import os
 import tarfile
+import tempfile
 import uuid
+import warnings
 from pathlib import Path
+from typing import Annotated, NoReturn
 from unittest.mock import patch
 
 import httpx
 import pytest
+from pydantic import Field
 
-from aristotlelib import api_request, local_file_utils
-from aristotlelib.agent_task import TaskStatus
+from aristotlelib import api_request, local_file_utils, progress_utils
+from aristotlelib.agent_task import TERMINAL_STATUSES, TaskStatus
 from aristotlelib.ci import manifest
 from aristotlelib.cli.controller import main
-from aristotlelib.conversation import Conversation
-from aristotlelib.conversation_models import ProjectFileLineRange
+from aristotlelib.conversation import Conversation, as_project
+from aristotlelib.conversation_models import ProjectDatedProperty, ProjectFileLineRange
 from aristotlelib.declaration import DeclarationStatus
 from aristotlelib.project import AgentQuestionsSetting, Project, ProjectStatus
 from tests.cli.conftest import ctrl_c_before_answering
+from tests.conftest import BUY_CREDITS, MEMBER_BUDGET, OUT_OF_CREDITS, RAISE_BUDGET, SIGNUP_GRANT_PENDING, Terminal
 
 PROJECT_ID = "3f1002f7-0b6c-4c1e-9d8e-2a4b5c6d7e8f"
 QUESTION_ID = "8a1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d"
+TASK_ID = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a"
 UPLOAD_ID = "0d9c8b7a-6f5e-4d3c-8b2a-1f0e9d8c7b6a"
 UPLOAD_URL = "https://storage.example/upload?session=abc"
 # As the server sends a project's times: in UTC, without a zone. An event's time ends in Z.
@@ -35,6 +43,7 @@ MARK = Project.model_fields["conversation"].validation_alias.choices[0]
 ENABLED = httpx.Response(422, json={"detail": [{"loc": ["body", "prompt"], "msg": "Field required"}]})
 NOT_ENABLED = httpx.Response(403, json={"detail": "Projects are not enabled for this organization"})
 NOT_OFFERED = httpx.Response(404, json={"detail": "Not Found"})
+FAILED_REFRESH = [httpx.Response(503)] * api_request.RETRY_ATTEMPTS
 UPLOAD = httpx.Response(201, json={"upload_id": UPLOAD_ID, "upload_url": UPLOAD_URL})
 SENT = httpx.Response(200, json={"index": 4})
 CHECK_IN = {"credits_used": 1200, "credits_per_check_in": 1000}
@@ -97,7 +106,7 @@ def project(**fields) -> httpx.Response:
 
 
 def snapshot(status: str = "running", *, index: int = 3, **fields) -> httpx.Response:
-    """A conversation as its own routes give it."""
+    """A conversation as its own routes give it, without its properties, which the route of its properties gives."""
     body = {
         "project_id": PROJECT_ID,
         "title": "Prove the queue is FIFO",
@@ -109,7 +118,6 @@ def snapshot(status: str = "running", *, index: int = 3, **fields) -> httpx.Resp
         "has_files": False,
         "visibility": "private",
         "questions": [],
-        "properties": [],
         "index": index,
         "owner_name": None,
         "restoring_files": False,
@@ -165,6 +173,22 @@ def events(*page: dict, next_after: int | None = None, next_before: int | None =
     return httpx.Response(200, json=body)
 
 
+def property_page(*properties: dict, next_page_token: str | None = None, total: int | None = None) -> httpx.Response:
+    """A page of a conversation's properties, as the route of its properties gives it: each with the fields the route
+    sends that stated() leaves out, where it doesn't give them, and ``total`` the count over every page, this page's
+    unless given. The SDK reads neither the total nor the counts."""
+    sent = {"source": None, "created_at": CREATED_AT, "updated_at": CREATED_AT, "finalized": False}
+    body = {
+        "properties": [sent | listed for listed in properties],
+        "total": len(properties) if total is None else total,
+        "counts": dict.fromkeys(("in_progress", "proved", "refuted", "unresolved", "definition"), 0),
+        "sort": "created",
+        "next_page_token": next_page_token,
+        "groups": [],
+    }
+    return httpx.Response(200, json=body)
+
+
 PROMPTED = events(message(1, "user", "Prove it"), status_event(2, "running"))
 DONE = events(
     message(1, "user", "Prove it"),
@@ -179,7 +203,7 @@ def paths(requests: list[httpx.Request]) -> list[str]:
 
 
 def test_submit_starts_a_conversation_where_the_account_s_new_projects_are_conversations(api_server, capsys, caplog):
-    requests = api_server(ENABLED, snapshot(), snapshot(), PROMPTED)
+    requests = api_server(ENABLED, snapshot(), snapshot(), PROMPTED, property_page())
 
     assert run("submit", "Prove it", "--json") == 0
 
@@ -188,6 +212,7 @@ def test_submit_starts_a_conversation_where_the_account_s_new_projects_are_conve
         "POST /projects",
         f"GET /projects/{PROJECT_ID}",
         f"GET /projects/{PROJECT_ID}/events",
+        f"GET /projects/{PROJECT_ID}/properties",
     ]
     assert json.loads(requests[0].content) == {}
     created = json.loads(requests[1].content)
@@ -217,7 +242,7 @@ async def test_the_library_creates_and_follows_a_conversation_where_the_account_
     api_server,
 ):
     # As the README's example does: create, wait for the project's one task, read the results, then ask again.
-    idle = snapshot("idle", index=4, properties=[stated("proved")])
+    idle = snapshot("idle", index=4)
     requests = api_server(
         ENABLED,
         snapshot(),
@@ -231,6 +256,7 @@ async def test_the_library_creates_and_follows_a_conversation_where_the_account_
         DONE,
         idle,
         DONE,
+        property_page(stated("proved")),
         SENT,
         snapshot(index=5),
         events(message(5, "user", "Now prove it is bounded"), status_event(6, "running")),
@@ -252,10 +278,32 @@ async def test_the_library_creates_and_follows_a_conversation_where_the_account_
         {"after": "3", "limit": "200", "wait": "25"},
         {"after": "4", "limit": "200", "wait": "25"},
     ]
-    assert paths(requests)[11] == f"POST /projects/{PROJECT_ID}/messages"
+    assert paths(requests)[12] == f"POST /projects/{PROJECT_ID}/messages"
     # The task's events are the project's, newest first unless asked otherwise.
     latest, older = await again.get_events(limit=2)
     assert ([shown.content for shown in latest], older) == (["Now prove it is bounded", "FIFO holds."], "3")
+
+
+async def test_a_conversation_says_whose_credits_ran_out_where_the_server_says(api_server):
+    paused = snapshot("paused", index=5, pause_reason="out_of_credits", out_of_credits_scope="member")
+    # An older server's event says nothing of whose credits ran out.
+    api_server(paused, events(event(4, "out_of_credits"), event(5, "out_of_credits", scope="member")))
+
+    conversation = await Conversation.from_id(PROJECT_ID)
+    page = await conversation.get_events()
+
+    assert conversation.out_of_credits_scope == "member"
+    assert [ran_out.scope for ran_out in page.events] == [None, "member"]
+
+
+async def test_the_task_the_sdk_gives_for_a_conversation_says_whose_credits_ran_out(api_server):
+    paused = snapshot("paused", index=4, pause_reason="out_of_credits", out_of_credits_scope="member")
+    api_server(project(), paused, PROMPTED)
+
+    listed = await Project.from_id(PROJECT_ID)
+    [task], _ = await listed.get_tasks(limit=1)
+
+    assert (task.status, task.out_of_credits_scope) == (TaskStatus.PAUSED, "member")
 
 
 @pytest.mark.parametrize("refusal", [NOT_OFFERED, NOT_ENABLED], ids=["production", "flag off"])
@@ -298,7 +346,7 @@ def test_submit_says_what_is_wrong_with_the_folder_before_it_asks_the_server_any
 def test_submit_uploads_the_folder_then_attaches_it(api_server, tmp_path: Path, capsys):
     (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
     (tmp_path / ".env").write_text("SECRET=1\n")
-    requests = api_server(ENABLED, UPLOAD, httpx.Response(200), snapshot(), snapshot(), PROMPTED)
+    requests = api_server(ENABLED, UPLOAD, httpx.Response(200), snapshot(), snapshot(), PROMPTED, property_page())
 
     assert run("submit", "Prove it", "--project-dir", str(tmp_path), "--json") == 0
 
@@ -420,6 +468,22 @@ def test_submit_names_the_project_once_it_is_created(api_server, caplog):
             "Aristotle paused because your organization ran out of credits.",
         ),
         (
+            "paused",
+            event(5, "out_of_credits", scope="organization"),
+            {"pause_reason": "out_of_credits", "out_of_credits_scope": "organization"},
+            10,
+            "Aristotle paused because your organization ran out of credits.",
+        ),
+        (
+            "paused",
+            event(5, "out_of_credits", scope="member"),
+            {"pause_reason": "out_of_credits", "out_of_credits_scope": "member"},
+            10,
+            "Aristotle paused because you reached your monthly credit budget. It keeps what it did. Nothing runs until "
+            "an organization admin raises that budget or the month ends in UTC, and you resume the project, or you "
+            "cancel it.",
+        ),
+        (
             # It finished with work it couldn't finish on its own, as a task that Aristotle stopped for the user.
             "idle",
             status_event(5, "idle"),
@@ -439,6 +503,8 @@ def test_submit_names_the_project_once_it_is_created(api_server, caplog):
         "failed",
         "check-in",
         "out of credits",
+        "out of credits, the organization's",
+        "a member's monthly budget",
         "blocked",
         "a status of a newer server",
         "a stop the server names",
@@ -455,8 +521,9 @@ def test_submit_wait_exits_by_how_the_project_stopped(api_server, capsys, caplog
         events(*history[2:]),
         snapshot(status, index=5, **fields),
         events(*history),
-        # The wait's own read of the project, and the read that finds no files to save.
+        # The wait's own read of the project, its properties, and the read that finds no files to save.
         project(),
+        property_page(),
         project(),
     )
 
@@ -489,11 +556,13 @@ def test_submit_wait_saves_the_files_the_project_published(api_server, tmp_path,
         published,
         published,
         archive,
+        property_page(stated("proved")),
     )
 
     assert run("submit", "Prove it", "--wait", "--json") == 0
 
     result = json.loads(capsys.readouterr().out)
+    assert [listed["declaration_id"] for listed in result["properties"]] == ["p-proved"]
     assert (tmp_path / "fifo.tar.gz").read_bytes() == b"files"
     assert result["result_path"] == "fifo.tar.gz"
     assert result["task"]["status"] == "COMPLETE"
@@ -532,7 +601,7 @@ def test_a_wait_ends_with_10_once_aristotle_stopped_to_wait_for_an_answer(api_se
     history = events(message(1, "user", "Prove it"), event(3, "question", question=question()), status_event(5, "idle"))
     # As the server gives a prompt that stopped to wait for an answer: it has not ended, so nothing says how it did.
     waiting = snapshot("idle", index=5, questions=[question()], unresolved_reason=None, blocked=False)
-    requests = api_server(project(), waiting, history)
+    requests = api_server(project(), waiting, history, property_page())
 
     assert run("show", PROJECT_ID, *flags) == 10
 
@@ -547,8 +616,8 @@ def test_a_wait_ends_with_10_once_aristotle_stopped_to_wait_for_an_answer(api_se
         assert result["result_path"] is None
     if printed is not None:
         assert sorted(json.loads(out)) == printed
-    # Nothing is followed: it doesn't run.
-    assert len(requests) == 3
+    # Nothing is followed: it doesn't run. Only a wait shows what it states.
+    assert paths(requests)[3:] == ([] if printed else [f"GET /projects/{PROJECT_ID}/properties"])
 
 
 def test_an_answer_reaches_a_conversation_that_stopped_to_wait_for_it(api_server, caplog):
@@ -571,7 +640,7 @@ def test_a_question_left_from_an_earlier_prompt_holds_up_nothing(api_server, cap
         message(4, "agent", "It is bounded."),
         status_event(5, "idle"),
     )
-    api_server(project(), snapshot("idle", index=5, questions=[question()]), history)
+    api_server(project(), snapshot("idle", index=5, questions=[question()]), history, property_page())
 
     assert run("show", PROJECT_ID, "--wait", "--json") == 0
 
@@ -600,6 +669,7 @@ def test_a_wait_that_began_after_the_reply_still_prints_it(api_server, caplog):
         snapshot("idle", index=4),
         DONE,
         project(),
+        property_page(),
     )
 
     assert run("show", PROJECT_ID, "--wait") == 0
@@ -622,6 +692,7 @@ def test_a_wait_goes_on_while_a_subagent_works_after_the_main_agent_stopped(api_
         snapshot("idle", index=4),
         DONE,
         project(),
+        property_page(),
     )
 
     assert run("show", PROJECT_ID, "--wait", "--json", "--limit", "0") == 0
@@ -631,7 +702,16 @@ def test_a_wait_goes_on_while_a_subagent_works_after_the_main_agent_stopped(api_
 
 
 def test_a_wait_reads_the_project_again_when_no_event_comes(api_server, capsys):
-    api_server(project(), snapshot(), PROMPTED, events(next_after=3), snapshot("idle", index=4), DONE, project())
+    api_server(
+        project(),
+        snapshot(),
+        PROMPTED,
+        events(next_after=3),
+        snapshot("idle", index=4),
+        DONE,
+        project(),
+        property_page(),
+    )
 
     assert run("show", PROJECT_ID, "--wait", "--json", "--limit", "0") == 0
 
@@ -643,7 +723,7 @@ def test_a_wait_reads_on_past_the_events_it_has_no_use_for(api_server, capsys):
     # requests, one of them for its latest 500 events.
     tool_calls = events(event(4, "tool_call", name="exec"), event(5, "tool_result", call_id="call-1"))
     stopped = [events(status_event(6, "idle")), snapshot("idle", index=6), DONE]
-    requests = api_server(project(), snapshot(), PROMPTED, tool_calls, *stopped, project())
+    requests = api_server(project(), snapshot(), PROMPTED, tool_calls, *stopped, project(), property_page())
 
     assert run("show", PROJECT_ID, "--wait", "--json", "--limit", "0") == 0
 
@@ -662,9 +742,151 @@ def test_an_interrupted_wait_says_how_to_follow_the_project_and_still_prints_it(
     assert (result["task"]["status"], result["properties"]) == ("IN_PROGRESS", None)
 
 
+def test_an_interrupt_while_the_properties_are_read_still_prints_the_result(api_server, capsys):
+    stopped = [events(status_event(4, "idle")), snapshot("idle", index=4), DONE, project()]
+    api_server(project(), snapshot(), PROMPTED, *stopped, ctrl_c_before_answering)
+
+    assert run("show", PROJECT_ID, "--wait", "--json", "--limit", "0") == 130
+
+    result = json.loads(capsys.readouterr().out)
+    assert (result["task"]["status"], result["properties"], result["property_counts"]) == ("COMPLETE", None, None)
+
+
+@pytest.mark.parametrize("flags", [["--wait"], [], ["--limit", "1"]], ids=["wait", "no-wait", "no-wait-in-the-events"])
+def test_an_interrupt_while_show_reads_an_ended_run_prints_the_result_only_for_a_wait(api_server, capsys, flags):
+    # Cut short at the read of its properties, or with --limit at the read of its events.
+    api_server(project(), snapshot("idle", index=4), DONE, ctrl_c_before_answering)
+
+    assert run("show", PROJECT_ID, "--json", *flags) == 130
+
+    # As for a task: only a wait cut short prints the result it has.
+    out = capsys.readouterr().out
+    if "--wait" in flags:
+        assert (json.loads(out)["task"]["status"], json.loads(out)["properties"]) == ("COMPLETE", None)
+    else:
+        assert out == ""
+
+
+@pytest.mark.parametrize("has_files", [True, False], ids=["files", "no-files"])
+def test_an_interrupt_while_the_properties_are_read_says_the_files_were_not_saved(
+    api_server, tmp_path, monkeypatch, caplog, has_files
+):
+    monkeypatch.chdir(tmp_path)
+    published = project(has_files=has_files)
+    stopped = [events(status_event(4, "idle")), snapshot("idle", index=4, has_files=has_files), DONE, published]
+    api_server(ENABLED, snapshot(), snapshot(), PROMPTED, *stopped, ctrl_c_before_answering)
+
+    assert run("submit", "Prove it", "--wait") == 130
+
+    assert not list(tmp_path.iterdir())
+    hinted = any(f"aristotle download {PROJECT_ID}" in logged for logged in caplog.messages)
+    assert hinted == has_files
+    if has_files:
+        assert caplog.messages[-1].startswith("The project's files were not saved, since the command was interrupted.")
+
+
+@pytest.mark.parametrize("flags", [["--json"], []], ids=["json", "text"])
+@pytest.mark.parametrize("cut", ["refresh", "save"])
+def test_an_interrupt_after_a_wait_says_the_files_were_not_saved_and_json_still_prints_the_result(
+    api_server, tmp_path, monkeypatch, capsys, caplog, flags, cut
+):
+    monkeypatch.chdir(tmp_path)
+    published = project(has_files=True)
+    stopped = [events(status_event(4, "idle")), snapshot("idle", index=4, has_files=True), DONE]
+    # The refresh after the follow, or the save after it: text reads the properties for its counts before the save.
+    answers = (
+        [ctrl_c_before_answering]
+        if cut == "refresh"
+        else [published, *([] if flags else [property_page()]), published, published, ctrl_c_before_answering]
+    )
+    api_server(ENABLED, snapshot(), snapshot(), PROMPTED, *stopped, *answers)
+
+    assert run("submit", "Prove it", "--wait", *flags) == 130
+
+    assert not list(tmp_path.iterdir())
+    assert caplog.messages[-1].startswith("The project's files were not saved, since the command was interrupted.")
+    assert f"aristotle download {PROJECT_ID}" in caplog.messages[-1]
+    if flags:
+        result = json.loads(capsys.readouterr().out)
+        assert (result["task"]["status"], result["properties"], result["result_path"]) == ("COMPLETE", None, None)
+
+
+@pytest.mark.parametrize(
+    "flags,cut",
+    [([], "properties"), (["--json"], "save"), ([], "save")],
+    ids=["properties-text", "save-json", "save-text"],
+)
+def test_an_interrupt_after_a_failed_refresh_still_says_the_files_were_not_saved(
+    api_server, tmp_path, monkeypatch, capsys, caplog, flags, cut
+):
+    monkeypatch.chdir(tmp_path)
+    published = project(has_files=True)
+    stopped = [events(status_event(4, "idle")), snapshot("idle", index=4, has_files=True), DONE]
+    # The project keeps the create's answer, with no files; text reads the properties for its counts before the save.
+    answers = [] if cut == "properties" else [*([] if flags else [property_page()]), published, published]
+    api_server(ENABLED, snapshot(), snapshot(), PROMPTED, *stopped, *FAILED_REFRESH, *answers, ctrl_c_before_answering)
+
+    assert run("submit", "Prove it", "--wait", *flags) == 130
+
+    assert not list(tmp_path.iterdir())
+    assert caplog.messages[-1].startswith("The project's files were not saved, since the command was interrupted.")
+    assert f"aristotle download {PROJECT_ID}" in caplog.messages[-1]
+    if flags:
+        result = json.loads(capsys.readouterr().out)
+        assert (result["task"]["status"], result["properties"], result["result_path"]) == ("COMPLETE", None, None)
+
+
+def test_an_interrupt_while_the_project_is_refreshed_names_no_download_for_a_run_that_published_no_files(
+    api_server, tmp_path, monkeypatch, capsys, caplog
+):
+    monkeypatch.chdir(tmp_path)
+    stopped = [events(status_event(4, "idle")), snapshot("idle", index=4), DONE]
+    api_server(ENABLED, snapshot(), snapshot(), PROMPTED, *stopped, ctrl_c_before_answering)
+
+    assert run("submit", "Prove it", "--wait", "--json") == 130
+
+    assert not any("aristotle download" in logged for logged in caplog.messages)
+    assert json.loads(capsys.readouterr().out)["task"]["status"] == "COMPLETE"
+
+
+@pytest.mark.parametrize(
+    "flags,refreshed",
+    [(["--json"], True), (["--json"], False), ([], True)],
+    ids=["json", "json-failed-refresh", "text"],
+)
+def test_an_interrupt_while_show_reads_the_events_says_the_files_were_not_saved(
+    api_server, tmp_path, capsys, caplog, flags, refreshed
+):
+    published = project(has_files=True)
+    ended = snapshot("idle", index=4, has_files=True)
+    # --json follows the run to its end, then refreshes the project; text shows it once it has ended.
+    refresh = [published] if refreshed else FAILED_REFRESH
+    followed = [project(), snapshot(), PROMPTED, events(status_event(4, "idle")), ended, DONE, *refresh]
+    api_server(*(followed if flags else [published, ended, DONE]), ctrl_c_before_answering)
+
+    assert run("show", PROJECT_ID, "--wait", "--limit", "1", "--destination", str(tmp_path), *flags) == 130
+
+    assert not list(tmp_path.iterdir())
+    assert caplog.messages[-1].startswith("The project's files were not saved, since the command was interrupted.")
+    if flags:
+        result = json.loads(capsys.readouterr().out)
+        assert (result["task"]["status"], result["events"], result["result_path"]) == ("COMPLETE", [], None)
+
+
+def test_an_interrupt_while_show_reads_the_events_names_the_download_without_a_destination(api_server, capsys, caplog):
+    ended = snapshot("idle", index=4, has_files=True)
+    followed = [project(), snapshot(), PROMPTED, events(status_event(4, "idle")), ended, DONE, project(has_files=True)]
+    api_server(*followed, ctrl_c_before_answering)
+
+    assert run("show", PROJECT_ID, "--wait", "--limit", "1", "--json") == 130
+
+    assert caplog.messages[-1] == f"Get the project's files with:\n  aristotle download {PROJECT_ID}"
+    assert json.loads(capsys.readouterr().out)["events"] == []
+
+
 def test_show_prints_a_conversation_as_a_task(api_server, caplog):
     properties = [stated("proved", name="Queue.fifo"), stated("unresolved", "out_of_budget"), stated("definition")]
-    api_server(project(), snapshot("idle", index=4, properties=properties), DONE)
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(*properties))
 
     assert run("show", PROJECT_ID) == 0
 
@@ -678,7 +900,7 @@ def test_show_prints_a_conversation_as_a_task(api_server, caplog):
 
 def test_show_json_gives_the_properties_as_a_task_s_result_does(api_server, capsys):
     properties = [stated("proved"), stated("refuted"), stated("in_progress"), stated("unresolved", "canceled")]
-    api_server(project(has_files=True), snapshot("idle", index=4, properties=properties), DONE)
+    api_server(project(has_files=True), snapshot("idle", index=4), DONE, property_page(*properties))
 
     assert run("show", PROJECT_ID, "--json") == 0
 
@@ -700,8 +922,98 @@ def test_show_json_gives_the_properties_as_a_task_s_result_does(api_server, caps
     assert "conversation" not in out
 
 
+OUT_OF_CREDITS_PAUSE = (
+    "Aristotle paused because your organization ran out of credits. It keeps what it did. Nothing runs until the "
+    "organization has credits and you resume the project, or you cancel it."
+)
+
+
+@pytest.mark.parametrize(
+    ("fields", "scope", "said"),
+    [
+        (
+            {"pause_reason": "out_of_credits", "out_of_credits_scope": "member"},
+            "member",
+            "Aristotle paused because you reached your monthly credit budget. It keeps what it did. Nothing runs until "
+            "an organization admin raises that budget or the month ends in UTC, and you resume the project, or you "
+            "cancel it.",
+        ),
+        (
+            {"pause_reason": "out_of_credits", "out_of_credits_scope": "organization"},
+            "organization",
+            OUT_OF_CREDITS_PAUSE,
+        ),
+        ({"pause_reason": "out_of_credits"}, None, OUT_OF_CREDITS_PAUSE),
+        ({"pause_reason": "out_of_credits", "out_of_credits_scope": "team"}, "team", OUT_OF_CREDITS_PAUSE),
+        (
+            {"pause_reason": "credit_check_in", "credit_check_in": CHECK_IN, "out_of_credits_scope": None},
+            None,
+            "Aristotle paused at a credit check-in after using 1,200 credits. Nothing runs until you resume the project "
+            "or cancel it.",
+        ),
+    ],
+    ids=[
+        "a member's monthly budget",
+        "the organization's credits",
+        "an older server",
+        "a scope this version doesn't know",
+        "a check-in",
+    ],
+)
+def test_show_json_says_whose_credits_ran_out_where_a_conversation_paused_for_them(
+    api_server, capsys, caplog, fields, scope, said
+):
+    api_server(project(), snapshot("paused", index=4, **fields), PROMPTED, property_page())
+
+    assert run("show", PROJECT_ID, "--json") == 0
+
+    task = json.loads(capsys.readouterr().out)["task"]
+    assert (task["status"], task["out_of_credits_scope"], task["output_summary"]) == ("PAUSED", scope, said)
+    assert caplog.messages[-1] == (
+        f"Resume it on the same project with:\n  aristotle continue {PROJECT_ID} Continue --wait --json\n"
+        f"Cancel it with: aristotle cancel {PROJECT_ID}"
+    )
+    assert "buy credits" not in caplog.text
+
+
+def test_a_wait_that_a_members_monthly_budget_pauses_says_so_and_whose_credits_ran_out(api_server, capsys, caplog):
+    paused = snapshot("paused", index=4, pause_reason="out_of_credits", out_of_credits_scope="member")
+    api_server(
+        project(),
+        snapshot(),
+        PROMPTED,
+        events(event(4, "out_of_credits", scope="member")),
+        paused,
+        PROMPTED,
+        project(),
+        property_page(),
+    )
+
+    assert run("show", PROJECT_ID, "--wait", "--json", "--limit", "0") == 10
+
+    task = json.loads(capsys.readouterr().out)["task"]
+    assert (task["status"], task["out_of_credits_scope"]) == ("PAUSED", "member")
+    assert task["output_summary"].startswith("Aristotle paused because you reached your monthly credit budget.")
+    assert f"Cancel it with: aristotle cancel {PROJECT_ID}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("command", "served"),
+    [(["submit", "Prove it"], [ENABLED]), (["continue", PROJECT_ID, "Go on"], [project()])],
+    ids=["submit", "continue"],
+)
+def test_a_prompt_refused_at_a_members_monthly_budget_says_an_admin_can_raise_it(api_server, caplog, command, served):
+    requests = api_server(*served, httpx.Response(402, json={"detail": MEMBER_BUDGET}))
+
+    assert run(*command) == 6
+
+    assert caplog.messages[-1] == f"{MEMBER_BUDGET['message']} {RAISE_BUDGET}"
+    assert "buy credits" not in caplog.text
+    assert len(requests) == 2
+
+
 def test_show_counts_no_properties_while_aristotle_works(api_server, capsys):
-    api_server(project(), snapshot(properties=[stated("in_progress")]), PROMPTED)
+    api_server(project(), snapshot(), PROMPTED, property_page(stated("in_progress")))
 
     assert run("show", PROJECT_ID, "--json", "--limit", "0") == 0
 
@@ -709,9 +1021,86 @@ def test_show_counts_no_properties_while_aristotle_works(api_server, capsys):
     assert (result["property_counts"], len(result["properties"])) == (None, 1)
 
 
+@pytest.mark.parametrize("flags", [["--json"], []], ids=["json", "text"])
+def test_a_wait_saves_the_files_and_ends_as_the_run_did_where_the_properties_cannot_be_read(
+    api_server, tmp_path, monkeypatch, capsys, caplog, flags
+):
+    monkeypatch.chdir(tmp_path)
+    headers = {"content-type": "application/octet-stream", "content-disposition": 'attachment; filename="fifo.tar.gz"'}
+    published = project(has_files=True)
+    saved = [published, published, httpx.Response(200, content=b"files", headers=headers)]
+    unread = [httpx.Response(500, json={"detail": "Internal Server Error"})] * api_request.RETRY_ATTEMPTS
+    stopped = [events(status_event(4, "idle")), snapshot("idle", index=4, has_files=True), DONE, published]
+    # Text reads them for its counts, before the save, and --json for its result, after it.
+    api_server(
+        ENABLED, snapshot(), snapshot(), PROMPTED, *stopped, *([*saved, *unread] if flags else [*unread, *saved])
+    )
+
+    assert run("submit", "Prove it", "--wait", *flags) == 0
+
+    assert (tmp_path / "fifo.tar.gz").read_bytes() == b"files"
+    if flags:
+        result = json.loads(capsys.readouterr().out)
+        # As for a project with tasks whose properties can't be read.
+        assert (result["properties"], result["property_counts"], result["requested_counts"]) == (None, None, None)
+        assert (result["task"]["status"], result["result_path"]) == ("COMPLETE", "fifo.tar.gz")
+    else:
+        assert "Task complete!" in caplog.messages
+        assert not any(logged.startswith("Properties:") for logged in caplog.messages)
+
+
+PAUSED = snapshot("paused", index=4, pause_reason="credit_check_in", credit_check_in=CHECK_IN)
+
+
+@pytest.mark.parametrize(
+    ("flags", "served", "code"),
+    [
+        ([], [snapshot(), PROMPTED, PROMPTED], 0),
+        ([], [PAUSED, PROMPTED], 0),
+        (
+            ["--wait"],
+            [snapshot(), PROMPTED, events(event(4, "credit_check_in", **CHECK_IN)), PAUSED, PROMPTED, project()],
+            10,
+        ),
+    ],
+    ids=["while Aristotle works", "paused", "a wait that ends paused"],
+)
+def test_show_reads_no_properties_of_a_conversation_where_its_text_shows_none(api_server, caplog, flags, served, code):
+    requests = api_server(project(), *served)
+
+    # Off a terminal, where show doesn't follow it without a wait.
+    with patch.object(progress_utils, "stdout_is_terminal", return_value=False):
+        assert run("show", PROJECT_ID, *flags) == code
+
+    # Its text counts them only once the run ends.
+    assert not any(path.endswith("/properties") for path in paths(requests))
+    assert len(requests) == 1 + len(served)
+
+
+def test_a_wait_reads_a_conversation_s_properties_once_aristotle_stops(api_server, capsys):
+    requests = api_server(
+        project(),
+        snapshot(),
+        PROMPTED,
+        events(status_event(4, "idle")),
+        snapshot("idle", index=4),
+        DONE,
+        project(),
+        property_page(stated("proved"), next_page_token="after-proved"),
+        property_page(stated("refuted")),
+    )
+
+    assert run("show", PROJECT_ID, "--wait", "--json", "--limit", "0") == 0
+
+    result = json.loads(capsys.readouterr().out)
+    assert [listed["declaration_id"] for listed in result["properties"]] == ["p-proved", "p-refuted"]
+    # Not at each read of the project while it was followed.
+    assert [path.endswith("/properties") for path in paths(requests)] == [False] * 7 + [True] * 2
+
+
 def test_show_pages_through_the_events(api_server, capsys, caplog):
     page = events(message(28, "user", "Prove it"), message(29, "agent", "FIFO holds."), next_before=28)
-    requests = api_server(project(), snapshot("idle", index=30), DONE, page)
+    requests = api_server(project(), snapshot("idle", index=30), DONE, page, property_page())
 
     assert run("show", PROJECT_ID, "--limit", "2", "--pagination-key", "30") == 0
 
@@ -737,7 +1126,7 @@ def test_show_reads_earlier_events_until_it_has_as_many_as_asked_for(api_server,
         message(3, "user", "And that it is bounded"),
         event(4, "tool_call", tool_call_id="c-1", activity="Ran a command"),
     )
-    requests = api_server(project(), snapshot("idle", index=9), DONE, latest, earlier)
+    requests = api_server(project(), snapshot("idle", index=9), DONE, latest, earlier, property_page())
 
     assert run("show", PROJECT_ID, "--limit", "2") == 0
 
@@ -759,7 +1148,7 @@ def test_show_refuses_a_pagination_key_that_is_not_one_of_its_own(api_server, ca
 
 
 def test_show_takes_the_project_s_id_as_its_task_s(api_server, capsys):
-    requests = api_server(project(), snapshot("idle", index=4), DONE)
+    requests = api_server(project(), snapshot("idle", index=4), DONE, property_page())
 
     assert run("show", PROJECT_ID, "--task", PROJECT_ID.upper(), "--json") == 0
 
@@ -792,7 +1181,8 @@ def test_show_says_a_newer_version_may_be_needed_for_a_conversation_it_cannot_re
 
 
 def test_show_reads_the_answer_of_an_older_server_without_the_fields_that_may_be_null(api_server, caplog):
-    # A server that predates such a field leaves it out, where a newer one sends null.
+    # A server that predates such a field leaves it out, where a newer one sends null. This one predates the route of
+    # a project's properties too, and sends them with the project.
     proved = {name: value for name, value in stated("proved").items() if name not in ("name", "unresolved_reason")}
     proved["files"] = [{"kind": "source", "file": {"path": "queue.c"}}]
     body = json.loads(snapshot("idle", index=4, properties=[proved]).content)
@@ -803,7 +1193,7 @@ def test_show_reads_the_answer_of_an_older_server_without_the_fields_that_may_be
         message(3, "agent", "FIFO holds."),
         event(4, "status", status="idle"),
     )
-    api_server(project(), httpx.Response(200, json=body), history, history)
+    api_server(project(), httpx.Response(200, json=body), history, history, NOT_OFFERED)
 
     assert run("show", PROJECT_ID, "--limit", "4") == 0
 
@@ -820,9 +1210,9 @@ def test_show_reads_an_answer_with_values_of_a_newer_server_and_without_fields_i
     # The API adds values and fields, and an older server sends fewer fields than the API's document names.
     proof = {"kind": "proof", "file": {"path": "proofs/fifo.txt", "size": 9}, "anchor": None, "line_range": None}
     properties = [stated("proved") | {"files": [proof], "of_a_newer_server": 1}, stated("assumed")]
-    body = json.loads(snapshot("idle", index=4, properties=properties, of_a_newer_server=[1]).content)
+    body = json.loads(snapshot("idle", index=4, of_a_newer_server=[1]).content)
     del body["visibility"], body["owner_name"], body["restoring_files"]
-    api_server(project(), httpx.Response(200, json=body), DONE)
+    api_server(project(), httpx.Response(200, json=body), DONE, property_page(*properties))
 
     assert run("show", PROJECT_ID) == 0
 
@@ -834,15 +1224,16 @@ def test_show_reads_an_answer_with_values_of_a_newer_server_and_without_fields_i
 async def test_a_property_says_whether_it_is_finalized_and_where_its_specification_is_where_the_server_says(api_server):
     spec = {"kind": "spec", "file": {"path": "Spec/Queue.lean"}, "anchor": None}
     sent = stated("proved") | {"finalized": True, "files": [spec | {"line_range": {"start_line": 3, "end_line": 9}}]}
-    # A server that predates the fields leaves them out, though finalized is never null.
+    # A server that predates the fields leaves them out, though finalized is never null. It predates the route of a
+    # project's properties too, and sends them with the project.
     unsent = {
         name: value for name, value in stated("proved").items() if name != "lean_declaration_fully_qualified_name"
     }
-    api_server(snapshot("idle", index=4, properties=[sent, unsent | {"files": [spec]}]))
+    api_server(snapshot("idle", index=4, properties=[sent, unsent | {"files": [spec]}]), NOT_OFFERED)
 
-    read = await Conversation.from_id(PROJECT_ID)
+    read = await (await Conversation.from_id(PROJECT_ID)).get_properties()
 
-    assert [(listed.finalized, listed.files[0].line_range) for listed in read.properties] == [
+    assert [(listed.finalized, listed.files[0].line_range) for listed in read] == [
         (True, ProjectFileLineRange(start_line=3, end_line=9)),
         (None, None),
     ]
@@ -859,7 +1250,7 @@ def test_show_reads_past_the_events_it_has_no_use_for(api_server, caplog):
         message(5, "reviewer", "Checked."),
         status_event(6, "idle"),
     )
-    api_server(project(), snapshot("idle", index=6), page, page)
+    api_server(project(), snapshot("idle", index=6), page, page, property_page())
 
     assert run("show", PROJECT_ID, "--limit", "10") == 0
 
@@ -870,7 +1261,7 @@ def test_show_reads_past_the_events_it_has_no_use_for(api_server, caplog):
 
 def test_a_conversation_stopped_before_its_reply_reads_as_canceled(api_server, caplog):
     stopped = events(message(1, "user", "Prove it"), status_event(2, "running"), status_event(3, "idle"))
-    api_server(project(), snapshot("idle", index=3, properties=[stated("proved")]), stopped)
+    api_server(project(), snapshot("idle", index=3), stopped, property_page(stated("proved")))
 
     assert run("show", PROJECT_ID, "--wait") == 3
 
@@ -887,7 +1278,7 @@ def test_a_conversation_idle_before_its_reply_is_not_canceled_where_the_server_s
 ):
     # A null from the server, where one that predates the field leaves it out: the prompt may wait to go on.
     idle = events(message(1, "user", "Prove it"), status_event(2, "running"), status_event(3, "idle"))
-    api_server(project(), snapshot("idle", index=3, unresolved_reason=None), idle)
+    api_server(project(), snapshot("idle", index=3, unresolved_reason=None), idle, property_page())
 
     assert run("show", PROJECT_ID, "--wait") == 0
 
@@ -912,6 +1303,7 @@ def test_a_wait_tells_a_cancel_from_a_wait_for_an_answer_where_the_server_does_n
         snapshot("idle", index=4, questions=questions),
         events(message(1, "user", "Prove it"), status_event(2, "running"), *last),
         project(),
+        property_page(),
     )
 
     assert run("show", PROJECT_ID, "--wait", "--json", "--limit", "0") == code
@@ -936,6 +1328,7 @@ def test_a_name_or_an_id_prefix_finds_a_conversation(api_server, capsys, referen
         project(),
         snapshot("idle", index=4),
         DONE,
+        property_page(),
     )
 
     assert run("show", reference, "--json") == 0
@@ -1004,6 +1397,7 @@ def test_a_conversation_s_exact_name_wins_over_a_project_with_tasks_named_in_ano
         project(),
         snapshot("idle", index=4),
         DONE,
+        property_page(),
     )
 
     assert run("show", "fifo", "--json") == 0
@@ -1040,6 +1434,7 @@ def test_a_name_finds_once_a_project_that_both_lists_hold(api_server):
         project(),
         snapshot("idle", index=4),
         DONE,
+        property_page(),
     )
 
     assert run("show", "fifo", "--json") == 0
@@ -1061,7 +1456,7 @@ def test_properties_lists_what_a_conversation_states(api_server, capsys):
         status_event(5, "idle"),
     )
     properties = [proved, stated("refuted"), stated("unresolved", "out_of_budget"), stated("definition")]
-    requests = api_server(project(), snapshot("idle", index=5, properties=properties), history)
+    requests = api_server(project(), snapshot("idle", index=5), history, property_page(*properties))
 
     assert run("properties", PROJECT_ID, "--json", "--sort", "name") == 0
 
@@ -1090,6 +1485,7 @@ def test_properties_lists_what_a_conversation_states(api_server, capsys):
         f"GET /project/{PROJECT_ID}",
         f"GET /projects/{PROJECT_ID}",
         f"GET /projects/{PROJECT_ID}/events",
+        f"GET /projects/{PROJECT_ID}/properties",
     ]
 
 
@@ -1102,7 +1498,7 @@ def test_properties_says_who_stated_each_of_a_conversation_s_properties(api_serv
         # A value this version doesn't know, as the field's description says more can come.
         stated("unresolved", name="Unknown") | {"source": "reviewer"},
     ]
-    api_server(project(), snapshot("idle", index=4, properties=properties), DONE)
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(*properties))
 
     assert run("properties", PROJECT_ID, "--json", "--status", "ALL", "--sort", "name") == 0
 
@@ -1123,7 +1519,7 @@ def test_show_counts_the_ones_you_asked_for_apart_from_those_aristotle_proposed(
         stated("refuted") | {"source": "agent"},
         stated("unresolved", "canceled"),
     ]
-    served = (project(), snapshot("idle", index=4, properties=properties), DONE)
+    served = (project(), snapshot("idle", index=4), DONE, property_page(*properties))
     api_server(*served, *served)
 
     assert run("show", PROJECT_ID, "--json") == 0
@@ -1138,9 +1534,160 @@ def test_show_counts_the_ones_you_asked_for_apart_from_those_aristotle_proposed(
     ]
 
 
+REASON = "A lost item corrupts every message after it."
+
+
+def rated(status: str, name: str, priority: str | None, unresolved_reason: str | None = None) -> dict:
+    """A property stated under ``name``, with the ``priority`` Aristotle rated, if any, as the server sends it to a
+    viewer the web app shows priority to."""
+    reason = None if priority is None else REASON
+    return stated(status, unresolved_reason, name) | {
+        "property_id": f"p-{name}",
+        "priority": priority,
+        "priority_reason": reason,
+    }
+
+
+RATED = [
+    rated("proved", "Pushes.low", "low"),
+    rated("in_progress", "Pops.high", "high"),
+    rated("proved", "Unrated", None),
+    rated("refuted", "Wraps.high", "high"),
+    rated("unresolved", "Grows.medium", "medium", "out_of_budget"),
+]
+
+
+def test_properties_lists_a_conversation_s_properties_by_priority_where_aristotle_rated_them(api_server, capsys):
+    served = (project(), snapshot("idle", index=4), DONE, property_page(*RATED))
+    api_server(*served, *served, *served)
+
+    assert run("properties", PROJECT_ID, "--json") == 0
+    listed = json.loads(capsys.readouterr().out)["declarations"]
+    # High first, the refuted before the in progress, then medium, low and the unrated.
+    assert [(declared["name"], declared["priority"], declared["priority_reason"]) for declared in listed] == [
+        ("Wraps.high", "high", REASON),
+        ("Pops.high", "high", REASON),
+        ("Grows.medium", "medium", REASON),
+        ("Pushes.low", "low", REASON),
+        ("Unrated", None, None),
+    ]
+
+    assert run("properties", PROJECT_ID) == 0
+    header, _, *rows = capsys.readouterr().out.splitlines()
+    assert header.split()[:3] == ["NAME", "PRIORITY", "STATUS"]
+    assert [row.split()[:2] for row in rows] == [
+        ["Wraps.high", "High"],
+        ["Pops.high", "High"],
+        ["Grows.medium", "Medium"],
+        ["Pushes.low", "Low"],
+        ["Unrated", "-"],
+    ]
+
+    assert run("properties", PROJECT_ID, "--json", "--sort", "name") == 0
+    listed = json.loads(capsys.readouterr().out)["declarations"]
+    assert [declared["name"] for declared in listed] == [
+        "Grows.medium",
+        "Pops.high",
+        "Pushes.low",
+        "Unrated",
+        "Wraps.high",
+    ]
+
+
+def test_properties_lists_a_conversation_without_priorities_as_before(api_server, capsys):
+    unrated = [rated("proved", "Pushes", None), rated("refuted", "Wraps", None)]
+    served = (project(), snapshot("idle", index=4), DONE, property_page(*unrated))
+    api_server(*served, *served)
+
+    assert run("properties", PROJECT_ID) == 0
+    header = capsys.readouterr().out.splitlines()[0]
+    assert "PRIORITY" not in header.split()
+
+    # --sort priority still takes it: the refuted first, as no property has a priority.
+    assert run("properties", PROJECT_ID, "--json", "--sort", "priority") == 0
+    listed = json.loads(capsys.readouterr().out)["declarations"]
+    assert [(declared["name"], declared["priority"]) for declared in listed] == [("Wraps", None), ("Pushes", None)]
+
+
+def test_property_shows_the_priority_aristotle_rated_and_why(api_server, capsys):
+    served = (project(), snapshot("idle", index=4), DONE, property_page(*RATED))
+    api_server(*served, *served)
+
+    assert run("property", PROJECT_ID, "Wraps.high") == 0
+    record = capsys.readouterr().out.splitlines()
+    at = record.index("Priority:")
+    assert record[at + 1] == f"  High. {REASON}"
+
+    assert run("property", PROJECT_ID, "Unrated") == 0
+    assert "Priority:" not in capsys.readouterr().out.splitlines()
+
+
+def test_properties_keeps_the_priority_order_and_column_when_the_filters_leave_only_unrated_rows(api_server, capsys):
+    # Listed newest first, Pops would come before Pushes: every property here was stated at the project's start.
+    properties = [
+        rated("refuted", "Wraps.high", "high"),
+        rated("in_progress", "Pops", None),
+        rated("proved", "Pushes", None),
+    ]
+    served = (project(), snapshot("idle", index=4), DONE, property_page(*properties))
+    api_server(*served, *served)
+    narrowed = ("--status", "PROVED", "--status", "IN_PROGRESS")
+
+    assert run("properties", PROJECT_ID, *narrowed) == 0
+    header, _, *rows = capsys.readouterr().out.splitlines()
+    # The project has a rated property, so the order is by priority and the column says so.
+    assert header.split()[:3] == ["NAME", "PRIORITY", "STATUS"]
+    assert [row.split()[:2] for row in rows] == [["Pushes", "-"], ["Pops", "-"]]
+
+    assert run("properties", PROJECT_ID, *narrowed, "--json") == 0
+    listed = json.loads(capsys.readouterr().out)["declarations"]
+    assert [(declared["name"], declared["priority"]) for declared in listed] == [("Pushes", None), ("Pops", None)]
+
+
+def test_properties_lists_a_priority_this_version_doesnt_know_after_low_and_before_the_unrated(api_server, capsys):
+    properties = [
+        rated("proved", "Unrated", None),
+        # By name alone, it would list after Unrated.
+        rated("proved", "Wraps.critical", "critical"),
+        rated("proved", "Pushes.low", "low"),
+    ]
+    served = (project(), snapshot("idle", index=4), DONE, property_page(*properties))
+    api_server(*served)
+
+    assert run("properties", PROJECT_ID) == 0
+    _, _, *rows = capsys.readouterr().out.splitlines()
+    assert [row.split()[:2] for row in rows] == [
+        ["Pushes.low", "Low"],
+        ["Wraps.critical", "critical"],
+        ["Unrated", "-"],
+    ]
+
+
+def test_a_definition_has_no_priority_whatever_the_server_sends(api_server, capsys):
+    definition = stated("definition") | {"priority": "high", "priority_reason": REASON}
+    served = (project(), snapshot("idle", index=4), DONE, property_page(stated("proved"), definition))
+    api_server(*served, *served)
+
+    assert run("properties", PROJECT_ID, "--kind", "definition", "--json") == 0
+    [listed] = json.loads(capsys.readouterr().out)["declarations"]
+    assert (listed["priority"], listed["priority_reason"]) == (None, None)
+
+    assert run("properties", PROJECT_ID, "--kind", "definition") == 0
+    assert "PRIORITY" not in capsys.readouterr().out.splitlines()[0].split()
+
+
+def test_property_shows_a_priority_without_a_reason_as_its_level_alone(api_server, capsys):
+    unexplained = rated("refuted", "Wraps.high", "high") | {"priority_reason": None}
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(unexplained))
+
+    assert run("property", PROJECT_ID, "Wraps.high") == 0
+    record = capsys.readouterr().out.splitlines()
+    assert record[record.index("Priority:") + 1] == "  High."
+
+
 def test_properties_lists_a_conversation_s_definitions(api_server, capsys):
     properties = [stated("proved"), stated("definition")]
-    api_server(project(), snapshot("idle", index=4, properties=properties), DONE)
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(*properties))
 
     assert run("properties", PROJECT_ID, "--kind", "definition", "--json") == 0
 
@@ -1159,7 +1706,7 @@ def test_properties_of_a_project_with_tasks_asks_nothing_of_a_conversation(api_s
 
 def test_property_shows_one_a_conversation_states(api_server, capsys, caplog):
     properties = [stated("proved", name="Queue.fifo"), stated("refuted")]
-    api_server(project(), snapshot("idle", index=4, properties=properties), DONE)
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(*properties))
 
     assert run("property", PROJECT_ID, "fifo") == 0
 
@@ -1180,13 +1727,146 @@ def test_property_shows_one_a_conversation_states(api_server, capsys, caplog):
 
 
 def test_property_shows_a_dash_for_each_file_a_conversation_s_property_lacks(api_server, capsys):
-    api_server(project(), snapshot("idle", index=4, properties=[stated("in_progress") | {"files": []}]), DONE)
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(stated("in_progress") | {"files": []}))
 
     assert run("property", PROJECT_ID, "p-in_progress") == 0
 
     record = capsys.readouterr().out.splitlines()
     for line in ("Source:        -", "Generated:     -", "Artifacts:     -"):
         assert line in record
+
+
+def test_properties_reads_each_page_of_a_conversation_s_properties(api_server, capsys):
+    requests = api_server(
+        project(),
+        snapshot("idle", index=4),
+        DONE,
+        property_page(stated("proved"), stated("refuted"), next_page_token="after-refuted"),
+        property_page(stated("unresolved", "out_of_budget")),
+    )
+
+    assert run("properties", PROJECT_ID, "--json") == 0
+
+    listed_properties = json.loads(capsys.readouterr().out)["declarations"]
+    assert sorted(declared["declaration_id"] for declared in listed_properties) == [
+        "p-proved",
+        "p-refuted",
+        "p-unresolved",
+    ]
+    assert paths(requests)[3:] == [f"GET /projects/{PROJECT_ID}/properties"] * 2
+    # By creation time, which does not change, so a property that changes during the read keeps its place.
+    assert [dict(request.url.params) for request in requests[3:]] == [
+        {"sort": "created", "limit": "100"},
+        {"sort": "created", "limit": "100", "page_token": "after-refuted"},
+    ]
+
+
+def test_each_read_of_a_conversation_asks_the_server_to_leave_out_its_properties(api_server):
+    stopped = [events(status_event(4, "idle")), snapshot("idle", index=4), DONE]
+    requests = api_server(project(), snapshot(), PROMPTED, *stopped, project(), property_page(stated("proved")))
+
+    assert run("show", PROJECT_ID, "--wait", "--json", "--limit", "0") == 0
+
+    # The read at the start, and the refresh when the run stops.
+    reads = [request for request in requests if paths([request]) == [f"GET /projects/{PROJECT_ID}"]]
+    assert [dict(request.url.params) for request in reads] == [{"properties": "false"}] * 2
+
+
+@pytest.mark.parametrize("flags", [["--json"], []], ids=["json", "text"])
+def test_show_lists_a_conversation_s_properties_where_the_project_answer_has_none(api_server, capsys, caplog, flags):
+    # As a server that knows the parameter answers: an empty list, with the properties on their route.
+    properties = [stated("proved"), stated("refuted")]
+    api_server(project(), snapshot("idle", index=4, properties=[]), DONE, property_page(*properties))
+
+    assert run("show", PROJECT_ID, *flags) == 0
+
+    if flags:
+        result = json.loads(capsys.readouterr().out)
+        assert [listed["declaration_id"] for listed in result["properties"]] == ["p-proved", "p-refuted"]
+        assert result["property_counts"] == {"proved": 1, "refuted": 1, "in_progress": 0, "unresolved": 0}
+    else:
+        assert caplog.messages[-1] == "Properties: 1 proved · 1 refuted · 0 in progress"
+
+
+@pytest.mark.parametrize("properties", [[stated("proved"), stated("refuted")], []], ids=["some", "none"])
+def test_properties_lists_those_the_project_holds_from_a_server_without_their_route(api_server, capsys, properties):
+    # As an older server, such as a private deployment may run: it sends a project's properties with the project.
+    requests = api_server(project(), snapshot("idle", index=4, properties=properties), DONE, NOT_OFFERED)
+
+    assert run("properties", PROJECT_ID, "--json") == 0
+
+    listed_properties = json.loads(capsys.readouterr().out)["declarations"]
+    assert sorted(declared["declaration_id"] for declared in listed_properties) == [
+        listed["property_id"] for listed in properties
+    ]
+    assert len(requests) == 4
+    # It sends them though the read asked it to leave them out.
+    assert dict(requests[1].url.params) == {"properties": "false"}
+
+
+@pytest.mark.parametrize(
+    "served",
+    [
+        # A server that sends no properties with a project has their route, so its 404 is about the project.
+        [snapshot("idle", index=4), DONE, NOT_OFFERED],
+        # One that answered the first page has the route too, whatever the project holds.
+        [
+            snapshot("idle", index=4, properties=[stated("proved")]),
+            DONE,
+            property_page(stated("refuted"), next_page_token="after-refuted"),
+            NOT_OFFERED,
+        ],
+    ],
+    ids=["a project without its properties", "a later page"],
+)
+def test_a_conversation_whose_properties_the_server_cannot_find_is_not_found(api_server, caplog, served):
+    api_server(project(), *served)
+
+    assert run("properties", PROJECT_ID) == 4
+
+    assert caplog.messages == [f"Project {PROJECT_ID} not found or not accessible."]
+
+
+def test_properties_take_none_from_the_project_where_a_404_on_their_route_is_not_the_server_s(
+    api_server, capsys, caplog
+):
+    # A 404 without the server's JSON, as a proxy answers, says nothing of whether the server has the route.
+    proxied = httpx.Response(404, text="<html>Not Found</html>", headers={"content-type": "text/html"})
+    api_server(project(), snapshot("idle", index=4, properties=[stated("proved")]), DONE, proxied)
+
+    assert run("properties", PROJECT_ID, "--json") == 4
+
+    assert capsys.readouterr().out == ""
+    assert caplog.messages[-1].startswith("Error: request refused (404 Not Found)")
+
+
+class DeprecatedProperties(Conversation):
+    """A conversation as the models read it once they are generated from an API document that marks a project's
+    properties deprecated."""
+
+    properties: Annotated[list[ProjectDatedProperty] | None, Field(deprecated=True)] = None
+
+
+@pytest.mark.parametrize(
+    "route", [property_page(stated("proved")), NOT_OFFERED], ids=["paged", "a server without the route"]
+)
+def test_the_sdk_reads_no_deprecated_attribute_of_a_conversation_s_properties(api_server, route):
+    sent = snapshot("idle", index=4, properties=[stated("proved")])
+    api_server(sent, sent, route)
+
+    async def read() -> tuple[DeprecatedProperties, list[ProjectDatedProperty]]:
+        conversation = await DeprecatedProperties.from_id(PROJECT_ID)
+        await conversation.refresh()
+        return conversation, await conversation.get_properties()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        conversation, properties = asyncio.run(read())
+
+    assert [listed.property_id for listed in properties] == ["p-proved"]
+    # A caller that reads the field itself is still told.
+    with pytest.deprecated_call():
+        assert conversation.properties is not None
 
 
 def test_ci_setup_from_a_conversation_writes_a_lean_property_for_the_lines_of_its_public_specification(
@@ -1223,7 +1903,9 @@ def test_ci_setup_from_a_conversation_writes_a_lean_property_for_the_lines_of_it
             return project(has_files=True)
         if request.url.path.endswith("/events"):
             return DONE
-        return snapshot("idle", index=4, has_files=True, properties=properties)
+        if request.url.path.endswith("/properties"):
+            return property_page(*properties)
+        return snapshot("idle", index=4, has_files=True)
 
     requests = api_server(*[serve] * 20)
 
@@ -1251,10 +1933,35 @@ def test_continue_sends_the_prompt_as_a_message(api_server, caplog):
     assert paths(requests)[1] == f"POST /projects/{PROJECT_ID}/messages"
     sent = json.loads(requests[1].content)
     assert (sent["text"], sent["upload_id"]) == ("Now prove it is bounded", None)
+    assert requests[1].extensions["timeout"]["read"] == api_request.DEFAULT_TIMEOUT_SECONDS
     assert caplog.messages == [
         f"Prompt submitted to project {PROJECT_ID}, task {PROJECT_ID}",
         f"If Aristotle asks anything, answer with:\n  aristotle questions {PROJECT_ID}",
     ]
+
+
+def test_continue_names_the_download_of_files_a_run_published_after_a_failed_refresh(api_server, caplog):
+    stopped = [events(status_event(5, "idle")), snapshot("idle", index=5, has_files=True), DONE]
+    api_server(project(), SENT, snapshot(index=4), PROMPTED, *stopped, *FAILED_REFRESH, property_page())
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--wait") == 0
+
+    assert f"Get the project's files with:\n  aristotle download {PROJECT_ID}" in caplog.messages
+
+
+@pytest.mark.parametrize("cut", ["refresh", "properties"])
+@pytest.mark.parametrize("has_files", [True, False], ids=["files", "no-files"])
+def test_an_interrupt_after_continue_waits_still_names_any_download(api_server, caplog, has_files, cut):
+    stopped = [events(status_event(5, "idle")), snapshot("idle", index=5, has_files=has_files), DONE]
+    # Cut short in the refresh of the project, or in the read of the properties for the counts after it.
+    refreshed = [] if cut == "refresh" else [project(has_files=has_files)]
+    api_server(project(), SENT, snapshot(index=4), PROMPTED, *stopped, *refreshed, ctrl_c_before_answering)
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--wait") == 130
+
+    hint = f"Get the project's files with:\n  aristotle download {PROJECT_ID}"
+    assert (caplog.messages[-1] == hint) is has_files
+    assert (hint in caplog.messages) is has_files
 
 
 def test_continue_says_that_a_conversation_keeps_the_questions_setting_it_was_created_with(api_server, caplog):
@@ -1291,6 +1998,708 @@ def test_continue_sends_files_with_the_message(api_server, tmp_path, monkeypatch
     assert json.loads(sent.content)["upload_id"] == UPLOAD_ID
 
 
+def with_tasks(**fields) -> httpx.Response:
+    """An idle project with tasks whose latest task completed, as the account's projects were before its new ones were
+    conversations."""
+    return project(**{MARK: False, "latest_run_status": "COMPLETE", **fields})
+
+
+def task(status: str) -> httpx.Response:
+    """The task a prompt to a project with tasks starts or steers."""
+    body = {
+        "project_id": PROJECT_ID,
+        "agent_task_id": TASK_ID,
+        "status": status,
+        "created_at": CREATED_AT,
+        "last_updated_at": CREATED_AT,
+        "file_name": None,
+        "description": "Now prove it is bounded",
+        "output_summary": None,
+    }
+    return httpx.Response(200, json=body)
+
+
+MOVES = (
+    f"This prompt makes project {PROJECT_ID} a conversation project for good, as a follow-up in the web app does. "
+    "Aristotle copies its files first, which can take minutes for a large project. From then on, the CLI shows its "
+    "work as one task, whose id is the project's: `aristotle tasks` no longer lists the earlier ones, which the web app "
+    f"still shows, and `aristotle show {PROJECT_ID} --task <task-id>` still shows one."
+)
+
+
+@pytest.mark.parametrize("latest", [None, *sorted(status.value for status in TERMINAL_STATUSES)])
+def test_continue_makes_an_idle_project_with_tasks_a_conversation_where_the_account_s_new_projects_are(
+    latest, api_server, capsys, caplog
+):
+    # As a follow-up in the web app does, once each task has ended: the message moves the project, which reads as a
+    # conversation from then on.
+    requests = api_server(
+        with_tasks(latest_run_status=latest), ENABLED, SENT, snapshot(index=4), PROMPTED, project(), property_page()
+    )
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--json") == 0
+
+    assert paths(requests) == [
+        f"GET /project/{PROJECT_ID}",
+        "POST /projects",
+        f"POST /projects/{PROJECT_ID}/messages",
+        f"GET /projects/{PROJECT_ID}",
+        f"GET /projects/{PROJECT_ID}/events",
+        # Its record again, for the result: read before the prompt, it no longer stands.
+        f"GET /project/{PROJECT_ID}",
+        f"GET /projects/{PROJECT_ID}/properties",
+    ]
+    sent = json.loads(requests[2].content)
+    assert (sent["text"], sent["upload_id"]) == ("Now prove it is bounded", None)
+    # Aristotle answers once it has copied the project's files, which a retry would copy again.
+    assert requests[2].extensions["timeout"]["read"] == api_request.UPLOAD_READ_TIMEOUT_MAX_SECONDS
+    result = json.loads(capsys.readouterr().out)
+    assert (result["task"]["agent_task_id"], result["task"]["status"]) == (PROJECT_ID, "IN_PROGRESS")
+    assert caplog.messages == [
+        MOVES,
+        f"Prompt submitted to project {PROJECT_ID}, task {PROJECT_ID}",
+        f"If Aristotle asks anything, answer with:\n  aristotle questions {PROJECT_ID}",
+    ]
+
+
+def test_continue_wait_follows_the_project_it_made_a_conversation_until_aristotle_stops(api_server, capsys):
+    history = [
+        message(1, "user", "Now prove it is bounded"),
+        status_event(2, "running"),
+        message(4, "agent", "The queue is bounded."),
+        status_event(5, "idle"),
+    ]
+    requests = api_server(
+        with_tasks(),
+        ENABLED,
+        SENT,
+        snapshot(index=3),
+        events(*history[:2]),
+        events(*history[2:]),
+        snapshot("idle", index=5),
+        events(*history),
+        # The project read again once the wait ends, a conversation now.
+        project(),
+        property_page(stated("proved")),
+    )
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--wait", "--json") == 0
+
+    assert paths(requests)[5] == f"GET /projects/{PROJECT_ID}/events"
+    assert requests[5].url.params["after"] == "3"
+    result = json.loads(capsys.readouterr().out)
+    assert (result["task"]["agent_task_id"], result["task"]["status"]) == (PROJECT_ID, "COMPLETE")
+    assert result["task"]["output_summary"] == "The queue is bounded."
+    assert result["property_counts"]["proved"] == 1
+    assert len(requests) == 10
+
+
+@pytest.mark.parametrize("flags", [["--files", "queue.c"], ["--send-folder"]], ids=["files", "folder"])
+def test_continue_sends_files_with_the_message_that_makes_a_project_with_tasks_a_conversation(
+    api_server, tmp_path, monkeypatch, flags
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    (tmp_path / "notes.txt").write_text("notes\n")
+    requests = api_server(with_tasks(), ENABLED, UPLOAD, httpx.Response(200), SENT, snapshot(index=4), PROMPTED)
+
+    assert run("continue", PROJECT_ID, "Use these", "--project-dir", str(tmp_path), *flags) == 0
+
+    put, sent = requests[3:5]
+    with tarfile.open(fileobj=io.BytesIO(put.content)) as tar:
+        names = sorted(Path(name).name for name in tar.getnames())
+    assert names == (["queue.c"] if "--files" in flags else ["notes.txt", "queue.c"])
+    assert paths([sent]) == [f"POST /projects/{PROJECT_ID}/messages"]
+    assert json.loads(sent.content)["upload_id"] == UPLOAD_ID
+
+
+@pytest.mark.parametrize("refusal", [NOT_OFFERED, NOT_ENABLED], ids=["not offered", "not enabled"])
+def test_continue_starts_a_task_on_a_project_with_tasks_where_the_account_has_no_conversations(api_server, refusal):
+    requests = api_server(with_tasks(), refusal, task("QUEUED"))
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--no-questions") == 0
+
+    assert paths(requests) == [f"GET /project/{PROJECT_ID}", "POST /projects", f"POST /project/{PROJECT_ID}/ask"]
+    assert b'name="agent_questions_setting"\r\n\r\n1' in requests[2].content
+
+
+def test_continue_starts_a_task_on_an_idle_project_whose_latest_task_has_not_ended(api_server):
+    # As in the web app, which moves a project only once each of its tasks has ended, here one whose upload never did.
+    requests = api_server(with_tasks(latest_run_status="NOT_STARTED"), task("QUEUED"))
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded") == 0
+
+    assert paths(requests) == [f"GET /project/{PROJECT_ID}", f"POST /project/{PROJECT_ID}/ask"]
+
+
+def test_continue_steers_the_running_task_of_a_project_with_tasks_without_asking_about_conversations(
+    api_server, caplog
+):
+    # As in the web app, where a message to a running run steers it, and one after it finishes moves the project.
+    requests = api_server(with_tasks(status=1), task("IN_PROGRESS"), httpx.Response(200, json=[]))
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded") == 0
+
+    assert paths(requests) == [
+        f"GET /project/{PROJECT_ID}",
+        f"POST /project/{PROJECT_ID}/ask",
+        f"GET /task/{TASK_ID}/questions",
+    ]
+    assert MOVES not in caplog.messages
+
+
+def test_no_questions_does_not_carry_over_to_the_conversation_a_prompt_makes_of_a_project_with_tasks(
+    api_server, caplog
+):
+    requests = api_server(with_tasks(), ENABLED, SENT, snapshot(index=4), PROMPTED)
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--no-questions") == 0
+
+    # A message has no questions setting: the conversation lets Aristotle ask, as one created without --no-questions.
+    assert sorted(json.loads(requests[2].content)) == ["operation_id", "text", "upload_id"]
+    assert caplog.messages[:2] == [
+        f"WARNING: --no-questions doesn't carry over to the conversation project this prompt makes of project "
+        f"{PROJECT_ID}: Aristotle can ask in it.",
+        MOVES,
+    ]
+    assert f"If Aristotle asks anything, answer with:\n  aristotle questions {PROJECT_ID}" in caplog.messages
+
+
+DISK = (
+    "12,345 of the project's files and folders need 9.6 GiB of disk space, more than the 8.0 GiB that their sandbox "
+    "can hold."
+)
+"""The detail of Aristotle's 413 for a project with tasks whose files a conversation's sandbox can't hold."""
+RUNNING = "Wait for the project's run to finish, or stop it, then send the message again."
+"""The detail of Aristotle's 409 for a project with tasks that runs a task by the time a message would move it."""
+TOO_LONG = [{"loc": ["body", "text"], "msg": "String should have at most 100000 characters"}]
+"""The detail of Aristotle's 422 for a message it can't take."""
+CHECK = (
+    f"Check `aristotle tasks {PROJECT_ID}`, which lists the prompt once Aristotle has taken it. Until then, whether "
+    "it lists only the earlier tasks, as while Aristotle copies the files, or says the project isn't found, as while "
+    "Aristotle moves the project and records the prompt, the prompt may still go in, and sending it again could send "
+    "it twice: if it still doesn't show after a few minutes, look at the project in the web app."
+)
+"""How a move whose answer never came says to tell whether it took the prompt."""
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "reason", "code"),
+    [
+        (402, OUT_OF_CREDITS, f"{OUT_OF_CREDITS['message']} {BUY_CREDITS}", 6),
+        (402, MEMBER_BUDGET, f"{MEMBER_BUDGET['message']} {RAISE_BUDGET}", 6),
+        (409, SIGNUP_GRANT_PENDING, SIGNUP_GRANT_PENDING["message"], 3),
+        (413, DISK, f"API request failed with status 413: {DISK}", 3),
+        (409, RUNNING, f"API request failed with status 409: {RUNNING}", 3),
+        # A reason that doesn't end a sentence gets the stop.
+        (422, TOO_LONG, f"API request failed with status 422: {TOO_LONG}.", 2),
+        # Someone else's project, where its read didn't say so, refused as the route of projects with tasks refuses it.
+        (
+            404,
+            "Project not found",
+            "Error: this account can't send this project a prompt (404)\n\nHint: check its id. Only the project's owner "
+            "can send it a prompt, with a key from the project's organization.",
+            4,
+        ),
+    ],
+    ids=[
+        "out of credits",
+        "a member's monthly budget",
+        "still setting up",
+        "too large for the sandbox",
+        "a task started since",
+        "invalid",
+        "not owned",
+    ],
+)
+@pytest.mark.parametrize("flags", [["--json"], []], ids=["--json", "text"])
+def test_a_project_with_tasks_the_server_refuses_to_make_a_conversation_gets_no_prompt(
+    status, detail, reason, code, flags, api_server, caplog, capsys
+):
+    requests = api_server(with_tasks(), ENABLED, httpx.Response(status, json={"detail": detail}))
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", *flags) == code
+
+    assert len(requests) == 3
+    # Some of these no retry gets past, so nothing says to send it again.
+    error = f"{reason} The prompt was not sent."
+    assert caplog.messages == [MOVES, error]
+    out = capsys.readouterr().out
+    assert (json.loads(out) if flags else out) == ({"outcome": "not_processed", "error": error} if flags else "")
+
+
+@pytest.mark.parametrize("flags", [[], ["--no-questions"]], ids=["plain", "--no-questions"])
+def test_someone_else_s_project_with_tasks_is_refused_before_continue_asks_whether_it_would_move(
+    flags, api_server, caplog, capsys
+):
+    requests = api_server(with_tasks(read_only=True, owner_initials="AL"), ENABLED)
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--json", *flags) == 4
+
+    # Nothing is sent, not even the question whether the account's new projects are conversations, and nothing is said
+    # of a move.
+    assert paths(requests) == [f"GET /project/{PROJECT_ID}"]
+    assert caplog.messages[-1] == (
+        f"You can read project {PROJECT_ID} (AL's), but only its owner can send it a prompt, with a key from its "
+        "organization."
+    )
+    assert not any("conversation" in message for message in caplog.messages)
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("flags", [["--files", "trace.vcd"], ["--send-folder"]], ids=["files", "folder"])
+def test_files_over_the_upload_limit_stop_a_prompt_that_would_make_a_project_with_tasks_a_conversation(
+    api_server, tmp_path, monkeypatch, caplog, flags
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(local_file_utils, "MAX_FILE_SIZE_BYTES", 1024)
+    (tmp_path / "trace.vcd").write_bytes(os.urandom(4096))
+    requests = api_server(with_tasks(), ENABLED)
+
+    assert run("continue", PROJECT_ID, "Use the trace", "--project-dir", str(tmp_path), *flags) == 2
+
+    assert paths(requests) == [f"GET /project/{PROJECT_ID}", "POST /projects"]
+    # After the notice of a move that didn't happen.
+    assert caplog.messages[-2] == MOVES
+    assert caplog.messages[-1].startswith("The upload is 0.0 MB compressed, over the 0 MB limit.")
+    assert caplog.messages[-1].endswith(" The prompt was not sent.")
+
+
+@pytest.mark.parametrize(
+    ("lost", "error"),
+    [
+        (httpx.Response(502, text="Bad Gateway"), "API request failed with status 502: Bad Gateway."),
+        (httpx.ReadTimeout("timed out"), "ReadTimeout on POST /projects/{project}/messages: timed out."),
+    ],
+    ids=["server error", "timeout"],
+)
+@pytest.mark.parametrize("flags", [["--json"], []], ids=["--json", "text"])
+def test_a_move_whose_reply_is_lost_is_not_sent_again_and_exits_7(lost, error, flags, api_server, caplog, capsys):
+    # Sent again while Aristotle still copies the project's files, it would copy them again, and lose the move to the
+    # first copy with a refusal, which reads as if the prompt was not sent.
+    requests = api_server(with_tasks(), ENABLED, lost)
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", *flags) == 7
+
+    assert paths(requests).count(f"POST /projects/{PROJECT_ID}/messages") == 1
+    said = caplog.messages[-1]
+    assert error.format(project=PROJECT_ID) in said
+    assert said.endswith(
+        "Aristotle may have acted on it, so it was not sent again. If it did, the prompt was sent, and the project "
+        f"becomes a conversation project once Aristotle has copied its files. {CHECK}"
+    )
+    out = capsys.readouterr().out
+    assert (json.loads(out) if flags else out) == ({"outcome": "unknown", "error": said} if flags else "")
+
+
+@pytest.mark.parametrize(
+    "failures",
+    [[httpx.Response(503, text="Unavailable")] * api_request.RETRY_ATTEMPTS, [UPLOAD, httpx.Response(403)]],
+    ids=["upload refused", "storage refused"],
+)
+@pytest.mark.parametrize("flags", [["--json"], []], ids=["--json", "text"])
+def test_files_that_cannot_go_up_leave_a_move_unsent(
+    failures, flags, api_server, tmp_path, monkeypatch, caplog, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    requests = api_server(with_tasks(), ENABLED, *failures)
+
+    assert run("continue", PROJECT_ID, "Use these", "--files", "queue.c", *flags) == 3
+
+    assert f"POST /projects/{PROJECT_ID}/messages" not in paths(requests)
+    said = caplog.messages[-1]
+    assert said.endswith(" The prompt was not sent.")
+    out = capsys.readouterr().out
+    assert (json.loads(out) if flags else out) == ({"outcome": "not_processed", "error": said} if flags else "")
+
+
+def test_a_local_error_after_the_notice_of_a_move_says_on_its_line_that_the_prompt_was_not_sent(
+    api_server, tmp_path, caplog
+):
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    (tmp_path / "lake-manifest.json").write_text(json.dumps({"packages": [{"type": "path", "name": "mylib"}]}))
+    requests = api_server(with_tasks(), ENABLED)
+
+    assert run("continue", PROJECT_ID, "Use these", "--project-dir", str(tmp_path), "--send-folder") == 2
+
+    assert len(requests) == 2
+    assert caplog.messages[-2:] == [
+        MOVES,
+        "Aristotle does not support projects with local dependencies. This project contains the local package mylib. "
+        "The prompt was not sent.",
+    ]
+
+
+@pytest.mark.parametrize(
+    "packages",
+    [[{"type": "path", "name": "mylib"}, None], [None, {"type": "path", "name": "mylib"}]],
+    ids=["before an entry of another kind", "after one"],
+)
+def test_a_local_package_beside_a_manifest_entry_of_another_kind_stops_the_move(packages, api_server, tmp_path, caplog):
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    (tmp_path / "lake-manifest.json").write_text(json.dumps({"packages": packages}))
+    requests = api_server(with_tasks(), ENABLED)
+
+    assert run("continue", PROJECT_ID, "Use these", "--project-dir", str(tmp_path), "--send-folder") == 2
+
+    # No message goes, and the entry of another kind doesn't pass for a manifest that can't be read.
+    assert len(requests) == 2
+    assert caplog.messages[-2:] == [
+        MOVES,
+        "Aristotle does not support projects with local dependencies. This project contains the local package mylib. "
+        "The prompt was not sent.",
+    ]
+    assert not any(message.startswith("Failed to read lake-manifest.json") for message in caplog.messages)
+
+
+def test_an_interrupt_during_the_move_says_how_to_check_whether_the_prompt_went_in(api_server, caplog):
+    # The copy goes on without the CLI, and may take the prompt.
+    requests = api_server(with_tasks(), ENABLED, ctrl_c_before_answering)
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--json") == 130
+
+    assert paths(requests)[-1] == f"POST /projects/{PROJECT_ID}/messages"
+    assert caplog.messages[-1] == (
+        "Interrupted during the move: if the prompt went out, Aristotle may still take it, and make project "
+        f"{PROJECT_ID} a conversation project once it has copied its files. {CHECK}"
+    )
+
+
+def test_an_interrupt_before_the_moving_message_goes_says_the_prompt_was_not_sent(api_server, tmp_path, caplog):
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    requests = api_server(with_tasks(), ENABLED, ctrl_c_before_answering)
+
+    assert (
+        run("continue", PROJECT_ID, "Use these", "--project-dir", str(tmp_path), "--files", str(tmp_path / "queue.c"))
+        == 130
+    )
+
+    assert paths(requests) == [f"GET /project/{PROJECT_ID}", "POST /projects", "POST /uploads"]
+    assert caplog.messages[-1] == f"Interrupted before the prompt was sent: project {PROJECT_ID} is as it was."
+
+
+@pytest.mark.parametrize(
+    ("refused", "said", "code"),
+    [
+        (httpx.Response(402, json={"detail": OUT_OF_CREDITS}), f"{OUT_OF_CREDITS['message']} {BUY_CREDITS}", 6),
+        (
+            httpx.Response(404, json={"detail": "Project not found"}),
+            f"Project {PROJECT_ID} not found or not accessible.",
+            4,
+        ),
+    ],
+    ids=["out of credits", "not owned"],
+)
+def test_a_refused_message_to_a_conversation_project_reads_as_it_did(refused, said, code, api_server, caplog, capsys):
+    # Only a move of a project with tasks says that the prompt was not sent.
+    api_server(project(), refused)
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--json") == code
+
+    assert caplog.messages == [said]
+    assert capsys.readouterr().out == ""
+
+
+def test_an_interrupt_during_a_conversation_project_s_message_says_nothing_of_a_move(api_server, caplog):
+    requests = api_server(project(), ctrl_c_before_answering)
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded") == 130
+
+    assert paths(requests)[-1] == f"POST /projects/{PROJECT_ID}/messages"
+    assert caplog.messages == []
+
+
+def test_a_folder_file_that_cant_be_read_stops_a_move_and_says_the_prompt_was_not_sent(api_server, tmp_path, caplog):
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    gone = FileNotFoundError(2, "No such file or directory", str(tmp_path / "queue.c"))
+    requests = api_server(with_tasks(), ENABLED)
+
+    with patch("aristotlelib.project._build_archive", side_effect=gone):
+        assert run("continue", PROJECT_ID, "Use these", "--project-dir", str(tmp_path), "--send-folder") == 3
+
+    assert len(requests) == 2
+    assert caplog.messages[-2:] == [
+        MOVES,
+        f"Could not archive {tmp_path / 'queue.c'}: No such file or directory. Try again. The prompt was not sent.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("read", "asked", "note"),
+    [(with_tasks, [ENABLED], " The prompt was not sent."), (project, [], "")],
+    ids=["move", "conversation"],
+)
+def test_a_folder_file_that_changes_while_it_is_archived_keeps_its_advice(
+    read, asked, note, api_server, tmp_path, caplog
+):
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    changed = local_file_utils.FileChangedError.at(tmp_path / "queue.c")
+    requests = api_server(read(), *asked)
+
+    with patch("aristotlelib.project._build_archive", side_effect=changed):
+        assert run("continue", PROJECT_ID, "Use these", "--project-dir", str(tmp_path), "--send-folder") == 3
+
+    assert len(requests) == 1 + len(asked)
+    # build_archive's own words, which aren't worded again.
+    assert caplog.messages[-1] == (
+        f"Could not archive {tmp_path / 'queue.c'}: it changed while it was being uploaded. Try again.{note}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("read", "asked", "note"),
+    [(with_tasks, [ENABLED], " The prompt was not sent."), (project, [], "")],
+    ids=["move", "conversation"],
+)
+def test_a_folder_s_archive_that_cannot_be_written_is_named_as_the_upload(
+    read, asked, note, api_server, tmp_path, caplog
+):
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    requests = api_server(read(), *asked)
+
+    # The archive is the CLI's own: build_archive's error names it, and the CLI names the upload instead.
+    with patch("aristotlelib.project._build_archive", side_effect=lambda folder, archive, *args: full_disk(archive)):
+        assert run("continue", PROJECT_ID, "Use these", "--project-dir", str(tmp_path), "--send-folder") == 3
+
+    assert len(requests) == 1 + len(asked)
+    assert caplog.messages[-1] == f"Could not archive the upload: No space left on device.{note}"
+
+
+def full_disk(path: object, *args: object, **kwargs: object) -> NoReturn:
+    """Raise a full disk's error on ``path``, which it names as the system does."""
+    raise OSError(errno.ENOSPC, "No space left on device", str(path))
+
+
+@pytest.mark.parametrize(
+    ("owner", "step", "effect", "shown"),
+    [
+        (
+            tempfile,
+            "TemporaryDirectory",
+            OSError(errno.ENOSPC, "No space left on device", "/tmp/tmpk3j2"),
+            "the upload",
+        ),
+        (tarfile, "open", full_disk, "the upload"),
+        (local_file_utils, "_file_member", full_disk, "queue.c"),
+        (Path, "read_bytes", full_disk, "the upload"),
+    ],
+    ids=["folder made", "archive written", "file archived", "archive read"],
+)
+@pytest.mark.parametrize(
+    ("read", "asked", "note"),
+    [(with_tasks, [ENABLED], " The prompt was not sent."), (project, [], "")],
+    ids=["move", "conversation"],
+)
+def test_files_that_cannot_be_archived_stop_the_prompt_with_an_error(
+    owner, step, effect, shown, read, asked, note, api_server, tmp_path, monkeypatch, caplog
+):
+    # Each step before the upload: the temporary folder, the archive written in it with the user's file, and the
+    # archive read to go up. The folder and the archive are the CLI's own, so the error names the upload instead.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    requests = api_server(read(), *asked)
+
+    with patch.object(owner, step, side_effect=effect, autospec=owner is Path):
+        assert run("continue", PROJECT_ID, "Use these", "--files", "queue.c") == 3
+
+    assert len(requests) == 1 + len(asked)
+    assert caplog.messages[-1] == f"Could not archive {shown}: No space left on device.{note}"
+    assert (MOVES in caplog.messages) == (read is with_tasks)
+
+
+@pytest.mark.parametrize(("read", "asked"), [(with_tasks, [ENABLED]), (project, [])], ids=["move", "conversation"])
+def test_a_prompt_without_files_makes_no_temporary_folder(read, asked, api_server):
+    api_server(read(), *asked, SENT, snapshot(index=4), PROMPTED)
+
+    with patch.object(tempfile, "TemporaryDirectory", side_effect=AssertionError("a temporary folder")):
+        assert run("continue", PROJECT_ID, "Now prove it is bounded") == 0
+
+
+@pytest.mark.parametrize(
+    ("read", "asked", "note"),
+    [(with_tasks, [ENABLED], " The prompt was not sent."), (project, [], "")],
+    ids=["move", "conversation"],
+)
+def test_a_folder_continue_cannot_read_stops_the_prompt_with_an_error(read, asked, note, api_server, tmp_path, caplog):
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+    unreadable = local_file_utils.LeanProjectError(f"{tmp_path} can't be read.")
+    requests = api_server(read(), *asked)
+
+    with patch("aristotlelib.cli.command.continue_.check_readable", side_effect=unreadable):
+        assert run("continue", PROJECT_ID, "Use these", "--project-dir", str(tmp_path), "--send-folder") == 2
+
+    assert len(requests) == 1 + len(asked)
+    assert caplog.messages[-1] == f"{tmp_path} can't be read.{note}"
+
+
+@pytest.mark.parametrize(
+    ("read", "asked", "note"),
+    [(with_tasks, [ENABLED], " The prompt was not sent."), (project, [], "")],
+    ids=["move", "conversation"],
+)
+def test_a_file_gone_once_continue_has_checked_it_stops_the_prompt_with_an_error(
+    read, asked, note, api_server, tmp_path, monkeypatch, caplog
+):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "queue.c").write_text("int main(void) { return 0; }\n")
+
+    def removed(request: httpx.Request) -> httpx.Response:
+        # Gone while the project is read, after the checks of the arguments.
+        (tmp_path / "queue.c").unlink()
+        return read()
+
+    requests = api_server(removed, *asked)
+
+    assert run("continue", PROJECT_ID, "Use these", "--files", "queue.c") == 3
+
+    assert len(requests) == 1 + len(asked)
+    # The system's own words for a missing file, which Windows words its own way.
+    with pytest.raises(FileNotFoundError) as gone:
+        os.path.getsize("queue.c")
+    # Before any notice of a move, under the name it was given; a move says so of its prompt all the same.
+    assert caplog.messages[-1] == f"Could not archive queue.c: {gone.value.strerror}. Try again.{note}"
+    assert MOVES not in caplog.messages
+
+
+@pytest.mark.parametrize(
+    "record", [project(), httpx.Response(404, json={"detail": "Project not found"})], ids=["read again", "unreadable"]
+)
+@pytest.mark.parametrize(("read", "asked"), [(with_tasks, [ENABLED]), (project, [])], ids=["moved", "conversation"])
+def test_continue_json_shows_the_project_as_the_prompt_left_it_out_of_the_archive(
+    read, asked, record, api_server, capsys
+):
+    # Aristotle brings an archived project back before it answers the prompt. A record that can't be read again leaves
+    # the conversation's read, also made after the prompt.
+    api_server(read(archived_at=CREATED_AT), *asked, SENT, snapshot(index=4), PROMPTED, record, property_page())
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--json") == 0
+
+    assert json.loads(capsys.readouterr().out)["project"]["archived_at"] is None
+
+
+def test_continue_json_shows_the_project_as_its_record_stands_after_the_prompt(api_server, capsys):
+    requests = api_server(
+        project(), SENT, snapshot(index=4), PROMPTED, project(description="Prove it is bounded"), property_page()
+    )
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--json") == 0
+
+    assert paths(requests)[-2:] == [f"GET /project/{PROJECT_ID}", f"GET /projects/{PROJECT_ID}/properties"]
+    shown = json.loads(capsys.readouterr().out)["project"]
+    assert shown["name"] == "Prove it is bounded"
+    # Its work as the conversation says, which its own record doesn't.
+    assert shown["latest_run_status"] == "IN_PROGRESS"
+
+
+def test_continue_json_reads_the_record_again_without_the_conversation(api_server, status_read):
+    # The conversation's own read, just made, says how its work stands; Project.refresh() would read it once more.
+    requests = api_server(project(), snapshot(index=3), SENT, snapshot(index=4), PROMPTED, project(), property_page())
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--json") == 0
+
+    assert paths(requests) == [
+        f"GET /project/{PROJECT_ID}",
+        f"GET /projects/{PROJECT_ID}",
+        f"POST /projects/{PROJECT_ID}/messages",
+        f"GET /projects/{PROJECT_ID}",
+        f"GET /projects/{PROJECT_ID}/events",
+        f"GET /project/{PROJECT_ID}",
+        f"GET /projects/{PROJECT_ID}/properties",
+    ]
+
+
+def test_an_interrupt_while_continue_json_reads_the_record_again_names_no_files(api_server, caplog, capsys):
+    # Without a wait, as for a task: no result, and no download, though the work has ended with files.
+    requests = api_server(project(), SENT, snapshot("idle", index=4, has_files=True), DONE, ctrl_c_before_answering)
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--json") == 130
+
+    assert paths(requests)[-1] == f"GET /project/{PROJECT_ID}"
+    assert not any("aristotle download" in said for said in caplog.messages)
+    assert capsys.readouterr().out == ""
+
+
+def test_a_wait_whose_record_cant_be_read_after_it_keeps_the_conversation_s_latest_read(api_server, capsys):
+    # Archived during the wait, as the conversation's read then says: the first read, made before, doesn't.
+    history = [
+        message(1, "user", "Now prove it is bounded"),
+        status_event(2, "running"),
+        message(4, "agent", "The queue is bounded."),
+        status_event(5, "idle"),
+    ]
+    api_server(
+        project(),
+        SENT,
+        snapshot(index=3),
+        events(*history[:2]),
+        events(*history[2:]),
+        snapshot("idle", index=5, archived_at=CREATED_AT),
+        events(*history),
+        httpx.Response(404, json={"detail": "Project not found"}),
+        property_page(),
+    )
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--wait", "--json") == 0
+
+    shown = json.loads(capsys.readouterr().out)["project"]
+    assert shown["archived_at"] is not None
+    assert shown["latest_run_status"] == "COMPLETE"
+
+
+def test_a_move_whose_lake_manifest_holds_no_list_of_packages_goes_on_with_a_warning(api_server, tmp_path, caplog):
+    # As for one that can't be read, after the notice of the move.
+    (tmp_path / "Main.lean").write_text("theorem t : True := trivial\n")
+    (tmp_path / "lake-manifest.json").write_text("[]")
+    requests = api_server(with_tasks(), ENABLED, UPLOAD, httpx.Response(200), SENT, snapshot(index=4), PROMPTED)
+
+    assert run("continue", PROJECT_ID, "Use these", "--project-dir", str(tmp_path), "--send-folder") == 0
+
+    assert paths(requests)[4] == f"POST /projects/{PROJECT_ID}/messages"
+    assert "Failed to read lake-manifest.json: it holds no list of packages." in caplog.messages
+    assert caplog.messages.index(MOVES) < caplog.messages.index(
+        "Failed to read lake-manifest.json: it holds no list of packages."
+    )
+
+
+def test_continue_wait_json_shows_the_project_as_its_record_last_read_has_it(api_server, capsys):
+    # Archived from the web app while the wait went on: the record, read once the wait ends, says so, where the
+    # conversation's last read, made before, doesn't.
+    history = [
+        message(1, "user", "Now prove it is bounded"),
+        status_event(2, "running"),
+        message(4, "agent", "The queue is bounded."),
+        status_event(5, "idle"),
+    ]
+    api_server(
+        project(),
+        SENT,
+        snapshot(index=3),
+        events(*history[:2]),
+        events(*history[2:]),
+        snapshot("idle", index=5),
+        events(*history),
+        project(archived_at=CREATED_AT),
+        property_page(),
+    )
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--wait", "--json") == 0
+
+    shown = json.loads(capsys.readouterr().out)["project"]
+    assert shown["archived_at"] is not None
+    assert shown["latest_run_status"] == "COMPLETE"
+
+
+def test_a_continue_that_cannot_ask_whether_the_account_has_conversations_sends_nothing(api_server, caplog, capsys):
+    requests = api_server(with_tasks(), *[httpx.Response(503, text="Unavailable")] * api_request.RETRY_ATTEMPTS)
+
+    assert run("continue", PROJECT_ID, "Now prove it is bounded", "--json") == 3
+
+    assert paths(requests) == [f"GET /project/{PROJECT_ID}"] + ["POST /projects"] * api_request.RETRY_ATTEMPTS
+    assert caplog.messages[-1].endswith("The prompt was not sent, so it is safe to send it again.")
+    assert json.loads(capsys.readouterr().out)["outcome"] == "not_processed"
+
+
 def test_questions_answers_through_the_project(api_server, caplog, capsys):
     asked = [question()]
     requests = api_server(project(), snapshot(questions=asked), PROMPTED, SENT)
@@ -1304,6 +2713,17 @@ def test_questions_answers_through_the_project(api_server, caplog, capsys):
     assert f"Answered question {QUESTION_ID}: Yes" in caplog.messages
     answered = json.loads(capsys.readouterr().out)["questions"]
     assert [(answer["response"], answer["state"]) for answer in answered] == [("Yes", "ANSWERED")]
+
+
+def test_an_answer_refused_at_a_members_monthly_budget_says_an_admin_can_raise_it(api_server, caplog):
+    refused = httpx.Response(402, json={"detail": MEMBER_BUDGET})
+    api_server(project(), snapshot(questions=[question()]), PROMPTED, refused)
+
+    assert run("questions", PROJECT_ID, "--answer", f"{QUESTION_ID}=Yes") == 6
+
+    assert caplog.messages[-1] == (
+        f"Question {QUESTION_ID} could not be answered: {MEMBER_BUDGET['message']} {RAISE_BUDGET}"
+    )
 
 
 def test_questions_lists_when_each_was_asked_and_answered(api_server, capsys):
@@ -1371,6 +2791,17 @@ def test_cancel_stops_aristotle_s_work(api_server, caplog, capsys):
     assert len(requests) == 8
     assert caplog.messages == [f"Task on project {PROJECT_ID} canceled."]
     assert json.loads(capsys.readouterr().out)["status"] == "CANCELED"
+
+
+def test_a_cancel_of_a_conversation_paused_out_of_credits_leaves_no_scope_on_the_cancelled_task(api_server, capsys):
+    paused = snapshot("paused", index=4, pause_reason="out_of_credits", out_of_credits_scope="member")
+    stopped = [events(status_event(5, "idle")), snapshot("idle", index=5, unresolved_reason="canceled")]
+    api_server(project(), paused, PROMPTED, SENT, *stopped)
+
+    assert run("cancel", PROJECT_ID, "--json") == 0
+
+    cancelled = json.loads(capsys.readouterr().out)
+    assert (cancelled["status"], cancelled["out_of_credits_scope"]) == ("CANCELED", None)
 
 
 def test_cancel_of_a_cancelled_conversation_sends_nothing(api_server, caplog):
@@ -1653,3 +3084,318 @@ def test_list_leaves_it_to_the_server_to_find_the_running_conversations(api_serv
 
     assert requests[1].url.params["status"] == "running"
     assert [shown["project_id"] for shown in json.loads(capsys.readouterr().out)["projects"]] == [MID, OLD]
+
+
+SHARES = httpx.Response(
+    200, json={"organization_id": "org-1", "name": "Acme", "organization_type": 2, "role": 2, "projects_shared": True}
+)
+"""The read of an organization whose members share projects."""
+YOURS = {"display_name": "Jo Example", "initials": "JE", "picture": None}
+"""How a list of the organization's projects names the caller."""
+YOURS_ONLY = (
+    "Aristotle listed only your own conversation projects, those it works on as a single conversation, so other "
+    "members' are left out. To read a teammate's, pass its full id, as in the link to it in the web app."
+)
+
+
+def owned(project: dict, owner: str | None = None) -> dict:
+    """``project`` as a list of the organization's projects gives it: someone else's, named ``owner``, or else the
+    caller's."""
+    named = YOURS if owner is None else {"display_name": owner, "initials": "AL", "picture": None}
+    return project | {"owner": named, "read_only": owner is not None, "can_archive": owner is None}
+
+
+def test_organization_lists_every_members_conversations_among_its_other_projects_and_pages_through_both(
+    api_server, capsys, caplog
+):
+    with_tasks = [
+        owned(listed(MID, "2026-11-03T00:00:00", **{MARK: False}), "Ada Lovelace"),
+        owned(listed(OLD, "2026-11-01T00:00:00", **{MARK: False})),
+    ]
+    without = [
+        owned(summary(NEWEST, "2026-11-04T00:00:00", "running"), "Ada Lovelace"),
+        owned(summary(NEW, "2026-11-02T00:00:00")),
+    ]
+    requests = api_server(
+        SHARES,
+        httpx.Response(200, json={"projects": with_tasks, "pagination_key": "key-old"}),
+        httpx.Response(200, json={"projects": without, "next_page_token": "token-new"}),
+        httpx.Response(200, json={"projects": with_tasks[:1], "pagination_key": "key-mid"}),
+        httpx.Response(200, json={"projects": without[:1], "next_page_token": "token-newest"}),
+        SHARES,
+        httpx.Response(200, json={"projects": with_tasks[1:], "pagination_key": None}),
+        httpx.Response(200, json={"projects": without[1:], "next_page_token": None}),
+    )
+
+    assert run("list", "--organization", "--limit", "2", "--json") == 0
+
+    page = json.loads(capsys.readouterr().out)
+    assert [(shown["project_id"], shown["owner"], shown["read_only"]) for shown in page["projects"]] == [
+        (NEWEST, "Ada Lovelace", True),
+        (MID, "Ada Lovelace", True),
+    ]
+    # A conversation's record has the keys of any other project's.
+    assert sorted(page["projects"][0]) == sorted(page["projects"][1])
+
+    assert run("list", "--organization", "--limit", "2", "--pagination-key", page["pagination_key"], "--json") == 0
+
+    out = capsys.readouterr().out
+    page = json.loads(out)
+    assert [(shown["project_id"], shown["owner"], shown["read_only"]) for shown in page["projects"]] == [
+        (NEW, None, False),
+        (OLD, None, False),
+    ]
+    assert page["pagination_key"] is None
+    assert YOURS["display_name"] not in out
+    listings = [request for request in requests if request.url.path != "/api/v3/organization"]
+    assert [request.url.params.get("scope") for request in listings] == ["organization"] * 6
+    assert requests[-1].url.params["page_token"] == "token-newest"
+    assert YOURS_ONLY not in caplog.messages
+
+
+def test_organization_table_names_the_owner_of_each_conversation_and_you_for_yours(api_server, capsys, monkeypatch):
+    monkeypatch.setattr("aristotlelib.cli.table.terminal_width", lambda: 200)
+    without = [
+        owned(summary(NEWEST, "2026-11-04T00:00:00"), "Ada Lovelace"),
+        owned(summary(NEW, "2026-11-02T00:00:00")),
+    ]
+    api_server(
+        SHARES,
+        httpx.Response(200, json={"projects": [], "pagination_key": None}),
+        httpx.Response(200, json={"projects": without, "next_page_token": None}),
+    )
+
+    assert run("list", "--organization") == 0
+
+    header, _, *rows = capsys.readouterr().out.splitlines()
+    owner, name = header.index("OWNER"), header.index("NAME")
+    assert [(row.split()[0], row[owner:name].rstrip()) for row in rows] == [(NEWEST, "Ada Lovelace"), (NEW, "you")]
+
+
+@pytest.mark.parametrize("flags", [[], ["--json"]], ids=["table", "--json"])
+def test_organization_says_other_members_conversations_are_left_out_where_the_server_lists_only_yours(
+    api_server, capsys, caplog, monkeypatch, flags
+):
+    monkeypatch.setattr("aristotlelib.cli.table.terminal_width", lambda: 200)
+    teammates = owned(listed(MID, "2026-11-03T00:00:00", **{MARK: False}), "Ada Lovelace")
+    # As a server that predates the organization's list of conversations answers: with the caller's, owner unsaid.
+    api_server(
+        SHARES,
+        httpx.Response(200, json={"projects": [teammates], "pagination_key": None}),
+        httpx.Response(200, json={"projects": [summary(NEW, "2026-11-02T00:00:00")], "next_page_token": None}),
+    )
+
+    assert run("list", "--organization", *flags) == 0
+
+    out = capsys.readouterr().out
+    if flags:
+        shown = [(listed["project_id"], listed["owner"], listed["read_only"]) for listed in json.loads(out)["projects"]]
+        assert shown == [(MID, "Ada Lovelace", True), (NEW, None, False)]
+    else:
+        header, _, *rows = out.splitlines()
+        owner, name = header.index("OWNER"), header.index("NAME")
+        assert [row[owner:name].rstrip() for row in rows] == ["Ada Lovelace", "you"]
+    assert caplog.messages[-1] == YOURS_ONLY
+
+
+def test_an_empty_organization_page_still_says_other_members_conversations_are_left_out(api_server, capsys, caplog):
+    api_server(
+        SHARES,
+        httpx.Response(200, json={"projects": [], "pagination_key": None}),
+        # The caller's one conversation, running, which --status IDLE leaves out of the page.
+        httpx.Response(200, json={"projects": [summary(NEW, "2026-11-02T00:00:00", "running")]}),
+    )
+
+    assert run("list", "--organization", "--status", "IDLE") == 0
+
+    assert capsys.readouterr().out == ""
+    assert caplog.messages[-2:] == ["No projects found in your organization.", YOURS_ONLY]
+
+
+@pytest.mark.parametrize(
+    ("whose", "expected"),
+    [
+        (
+            {"owner": {"display_name": "Ada Lovelace", "initials": "AL"}, "read_only": True, "can_archive": False},
+            ("Ada Lovelace", True, False),
+        ),
+        (
+            {"owner": {"display_name": " ", "initials": "AL"}, "read_only": True, "can_archive": True},
+            ("AL", True, True),
+        ),
+        ({"owner": YOURS, "read_only": False, "can_archive": True}, (None, False, True)),
+        ({}, (None, False, False)),
+    ],
+    ids=["a teammate's", "an admin's view of a teammate's without a name", "yours", "a server that predates owners"],
+)
+async def test_the_library_reads_whose_each_conversation_of_the_organization_is(api_server, whose, expected):
+    requests = api_server(
+        httpx.Response(200, json={"projects": [summary(NEW, "2026-11-02T00:00:00") | whose], "next_page_token": None})
+    )
+
+    page = await Conversation.list_projects(limit=10, page_token=None, archived=False, organization=True)
+
+    assert page is not None
+    assert requests[0].url.params["scope"] == "organization"
+    [shown] = [as_project(listed) for listed in page.projects]
+    assert (shown.owner, shown.read_only, shown.can_archive) == expected
+
+
+TEAMMATES = {"read_only": True, "owner_initials": "AL"}
+"""What a read of a teammate's project by its id says of whose it is."""
+OWNER_ONLY = ("aristotle continue", "aristotle cancel", "--answer", "Answer with")
+"""What the CLI suggests only for a project of the caller's own."""
+WAITING_FOR_ITS_OWNER = (
+    "Aristotle is waiting for answers, which only the project's owner can give. See the questions with:\n"
+    f"  aristotle questions {PROJECT_ID}"
+)
+
+
+@pytest.mark.parametrize(
+    ("served", "said"),
+    [
+        (
+            snapshot("paused", index=4, pause_reason="credit_check_in", credit_check_in=CHECK_IN),
+            "Aristotle paused at a credit check-in after using 1,200 credits. Nothing runs until the project's owner "
+            "resumes it or cancels it.",
+        ),
+        (
+            snapshot("paused", index=4, pause_reason="out_of_credits"),
+            "Aristotle paused because your organization ran out of credits. It keeps what it did. Nothing runs until "
+            "the organization has credits and the project's owner resumes it, or cancels it.",
+        ),
+        (
+            snapshot("paused", index=4, pause_reason="out_of_credits", out_of_credits_scope="member"),
+            "Aristotle paused because the project's owner reached their monthly credit budget. It keeps what it did. "
+            "Nothing runs until an organization admin raises that budget or the month ends in UTC, and the project's "
+            "owner resumes it, or cancels it.",
+        ),
+        (snapshot("idle", index=4, unresolved_reason="canceled"), "Task was canceled."),
+        (snapshot("idle", index=4, unresolved_reason="out_of_budget"), "Task ran out of budget."),
+        (snapshot("failed", index=4), "Task failed due to an internal error. The team at Harmonic has been notified."),
+        (
+            snapshot("idle", index=4, unresolved_reason="incomplete", blocked=True),
+            "FIFO holds.\n\n## Aristotle stopped before finishing\n\nIt needs decisions only the project's owner can "
+            "make, listed in the summary above.",
+        ),
+    ],
+    ids=["check-in", "out of credits", "a member's monthly budget", "canceled", "out of budget", "failed", "blocked"],
+)
+def test_show_of_a_teammates_conversation_suggests_no_command_only_its_owner_can_run(api_server, caplog, served, said):
+    api_server(project(**TEAMMATES), served, DONE, property_page())
+
+    assert run("show", PROJECT_ID) == 0
+
+    assert said in caplog.messages
+    assert not [text for text in OWNER_ONLY if text in caplog.text]
+
+
+@pytest.mark.parametrize("flags", [[], ["--non-interactive"]], ids=["show", "non-interactive"])
+def test_a_teammates_conversation_waiting_for_an_answer_says_only_its_owner_can_give_one(
+    api_server, capsys, caplog, flags
+):
+    history = events(message(1, "user", "Prove it"), event(3, "question", question=question()), status_event(5, "idle"))
+    waiting = snapshot("idle", index=5, questions=[question()], unresolved_reason=None, blocked=False)
+    api_server(project(**TEAMMATES), waiting, history, property_page())
+
+    assert run("show", PROJECT_ID, *flags) == (10 if flags else 0)
+
+    assert WAITING_FOR_ITS_OWNER in caplog.messages
+    assert not [text for text in OWNER_ONLY if text in caplog.text]
+    if flags:
+        # The project as it stands, as a wait on someone else's run with tasks gives it, not the questions to answer.
+        result = json.loads(capsys.readouterr().out)
+        assert (result["task"]["status"], result["task"]["read_only"]) == ("COMPLETE", True)
+        assert "questions" not in result
+
+
+def a_teammates_run_that_asks() -> list[httpx.Response]:
+    """What a wait on a teammate's conversation reads while Aristotle asks a question and then stops to wait for its
+    answer: the project, its events, and each read of it again after an event that changes how it stands."""
+    asked, stopped = event(4, "question", question=question()), status_event(5, "idle")
+    return [
+        project(**TEAMMATES),
+        snapshot(),
+        PROMPTED,
+        events(asked),
+        snapshot(index=4, questions=[question()]),
+        events(message(1, "user", "Prove it"), asked),
+        events(stopped),
+        snapshot("idle", index=5, questions=[question()]),
+        events(message(1, "user", "Prove it"), asked, stopped),
+        # Read again once the wait ends.
+        project(**TEAMMATES),
+    ]
+
+
+def test_a_non_interactive_wait_on_a_teammates_conversation_goes_on_past_its_question(api_server, capsys, caplog):
+    stopped = events(message(1, "user", "Prove it"), event(4, "question", question=question()), status_event(5, "idle"))
+    requests = api_server(*a_teammates_run_that_asks(), stopped, property_page())
+
+    assert run("show", PROJECT_ID, "--non-interactive") == 10
+
+    # It read on after the question, until Aristotle stopped.
+    assert [request.url.params["after"] for request in requests if "after" in request.url.params] == ["3", "4"]
+    result = json.loads(capsys.readouterr().out)
+    assert "questions" not in result
+    assert result["task"]["read_only"] is True
+    assert WAITING_FOR_ITS_OWNER in caplog.messages
+    assert not [text for text in OWNER_ONLY if text in caplog.text]
+
+
+async def test_the_library_s_wait_on_a_teammates_conversation_hands_back_no_question(api_server):
+    """As a wait on a teammate's run with tasks: only the project's owner can answer."""
+    requests = api_server(*a_teammates_run_that_asks())
+    teammates = await Project.from_id(PROJECT_ID)
+    [task], _ = await teammates.get_tasks()
+
+    assert await task.wait_for_completion(stop_on_questions=True) == []
+
+    # It read on after the question, until Aristotle stopped.
+    assert [request.url.params["after"] for request in requests if "after" in request.url.params] == ["3", "4"]
+
+
+@pytest.mark.usefixtures("terminal_size")
+def test_following_a_teammates_conversation_at_a_terminal_says_only_its_owner_can_answer(api_server, caplog):
+    api_server(*a_teammates_run_that_asks(), property_page())
+    terminal = Terminal()
+
+    with patch("sys.stdout", new=terminal):
+        assert run("show", PROJECT_ID) == 10
+
+    assert "1 question pending — only the project's owner can answer" in terminal.getvalue()
+    assert "answer with" not in terminal.getvalue()
+    assert WAITING_FOR_ITS_OWNER in caplog.messages
+    assert not [text for text in OWNER_ONLY if text in caplog.text]
+
+
+def test_an_interrupted_wait_on_a_teammates_conversation_names_no_cancel(api_server, capsys, caplog):
+    api_server(project(**TEAMMATES), snapshot(), PROMPTED, ctrl_c_before_answering)
+
+    assert run("show", PROJECT_ID, "--wait", "--json") == 130
+
+    assert f"Task {PROJECT_ID} is still running.\nFollow it with: aristotle show {PROJECT_ID}" in caplog.messages
+    assert "aristotle cancel" not in caplog.text
+    assert json.loads(capsys.readouterr().out)["task"]["read_only"] is True
+
+
+@pytest.mark.parametrize(
+    ("command", "task_of"),
+    [("tasks", lambda result: result["tasks"][0]), ("questions", lambda result: result["task"])],
+    ids=["tasks", "questions"],
+)
+def test_a_teammates_conversation_s_work_reads_as_a_task_of_someone_else_s(api_server, capsys, command, task_of):
+    api_server(project(**TEAMMATES), snapshot("idle", index=4), DONE)
+
+    assert run(command, PROJECT_ID, "--json") == 0
+
+    assert task_of(json.loads(capsys.readouterr().out))["read_only"] is True
+
+
+async def test_the_library_reads_a_teammates_conversation_s_work_as_a_task_of_someone_else_s(api_server):
+    api_server(project(**TEAMMATES), snapshot("idle", index=4), DONE)
+
+    teammates = await Project.from_id(PROJECT_ID)
+    [task], _ = await teammates.get_tasks()
+
+    assert task.read_only is True

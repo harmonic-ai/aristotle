@@ -1125,12 +1125,13 @@ def test_from_reads_a_long_line_in_linear_time(repo: Path):
     # An unpaired quote, then quotes escaped up to a last backslash with no newline after it.
     (repo / "quotes.h").write_text("'\"'\n" + "  X('\\\"') \\\n" * 16_000 + "\\")
     subprocess.run(["git", "-C", str(repo), "add", "data.c", "quotes.h"], check=True)
-    started = time.monotonic()
+    # This thread's CPU time, which leaves out git's listing of the files and a busy runner's waits.
+    started = time.thread_time()
 
     _code_values(repo)
 
     # A scan from each `NAME:`, `(*` or `.NAME(` to the end of the line took minutes.
-    assert time.monotonic() - started < 10
+    assert time.thread_time() - started < 10
 
 
 def test_attributes_are_removed_as_the_regex_removed_them():

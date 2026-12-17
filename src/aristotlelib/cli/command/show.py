@@ -37,7 +37,6 @@ from aristotlelib.cli.api_action import (
     with_latest_run,
     with_pagination_key_hint,
 )
-from aristotlelib.cli.command.properties import coverage_label, name_text, status_label
 from aristotlelib.declaration import Declaration, DeclarationFailureReason, DeclarationStatus
 from aristotlelib.event import Event
 from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR, EXIT_NOT_FOUND
@@ -72,21 +71,10 @@ def broken_proofs_note(declarations: list[Declaration]) -> str | None:
     return None
 
 
-def coverage_lines(declarations: list[Declaration]) -> list[str]:
-    """Each property with a coverage figure, its status as status_label gives it, and the figure, under a heading; none
-    when no property has a figure."""
-    covered = [d for d in declarations if d.coverage is not None]
-    if not covered:
-        return []
-    return ["Proof coverage:"] + [
-        f"  {name_text(d.name)}: {status_label(d, short=True)}, {coverage_label(d)}" for d in covered
-    ]
-
-
 def log_property_counts(properties: list[Declaration] | None) -> None:
     """Log the counts line, as format_property_counts gives it, then the same for the properties you asked for when
-    Aristotle suggested others too, the broken-proofs note, and each property's coverage figure; nothing when the
-    properties are unknown or there are none."""
+    Aristotle suggested others too, and the broken-proofs note; nothing when the properties are unknown or there are
+    none."""
     # A project without properties (most Lean projects) gets no line, as on the web.
     if properties:
         logging.info(f"Properties: {format_property_counts(properties)}")
@@ -96,8 +84,6 @@ def log_property_counts(properties: list[Declaration] | None) -> None:
             logging.info(f"You asked for {len(asked)}: {format_property_counts(asked)}")
         if note := broken_proofs_note(properties):
             logging.info(note)
-        if lines := coverage_lines(listed):
-            logging.info("\n".join(lines))
 
 
 def _snapshot(

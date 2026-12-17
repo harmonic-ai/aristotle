@@ -377,50 +377,31 @@ def _measured(name: str, coverage: DeclarationCoverage | None) -> Declaration:
 
 EXACT = DeclarationCoverage(percentage=100, possibly_lower=False)
 UPPER = DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered="The `rd_ptr` wrap in fifo.v.")
+RUN_COVERAGE = "## Proof coverage\nTogether, the measured properties cover at least 90% of the Verilog."
 
 
-async def test_show_lists_each_property_with_a_coverage_figure_after_the_counts(properties, caplog):
+async def test_show_reports_proof_coverage_only_as_the_runs_summary_does(properties, caplog):
     caplog.set_level(logging.INFO)
-    properties.return_value = [
-        _measured("Exact", EXACT),
-        _measured("Unmeasured", None),
-        _measured("Upper", UPPER),
-        _property(DeclarationStatus.REFUTED, evidence=DeclarationEvidence.COUNTEREXAMPLE),
-    ]
+    properties.return_value = [_measured("Exact", EXACT), _measured("Upper", UPPER), _measured("Unmeasured", None)]
+    summary = f"All three properties are proved.\n\n{RUN_COVERAGE}"
+    task = _real_task(TaskStatus.COMPLETE).model_copy(update={"output_summary": summary})
     action = ShowAction(argparse.ArgumentParser().add_subparsers())
     action.add_action_arguments()
-    mock_task = _completed_task(task_id="task-789")
 
-    with (
-        patch("aristotlelib.cli.command.show.AgentTask.from_id", return_value=mock_task),
-        patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(mock_task)),
-    ):
-        await action.run_action(action.parser.parse_args(["project-123", "--task", "task-789"]))
+    with patch("aristotlelib.cli.command.show.Project.from_id", return_value=_project_with(task)):
+        await action.run_action(action.parser.parse_args(["project-123"]))
 
-    assert caplog.messages[-2:] == [
-        "Properties: 3 proved · 1 refuted · 0 in progress",
-        "Proof coverage:\n  Spec.Exact: PROVED, 100%\n  Spec.Upper: PROVED, at most 85.4%",
-    ]
-    # What isn't covered is for `aristotle property`.
-    assert "rd_ptr" not in caplog.text
+    assert caplog.messages[0] == "Properties: 3 proved · 0 refuted · 0 in progress"
+    assert caplog.messages[-1] == summary
+    assert caplog.text.count("Proof coverage") == 1
+    assert "Spec.Exact" not in caplog.text and "85.4" not in caplog.text and "rd_ptr" not in caplog.text
 
 
-@pytest.mark.parametrize(
-    ("declarations", "listed"),
-    [
-        ([_measured("Unmeasured", None)], None),
-        ([_measured("a\tb", EXACT)], "  Spec.a\\tb: PROVED, 100%"),
-        ([_measured("Zero", DeclarationCoverage(percentage=0, possibly_lower=False))], "  Spec.Zero: PROVED, 0%"),
-    ],
-    ids=["no figure", "escaped name", "a measured 0%"],
-)
-def test_the_coverage_lines_name_each_property_as_the_table_does_and_none_without_a_figure(
-    declarations, listed, caplog
-):
+def test_the_counts_name_no_propertys_coverage_figure(caplog):
     with caplog.at_level(logging.INFO):
-        log_property_counts(declarations)
+        log_property_counts([_measured("Exact", EXACT), _measured("Upper", UPPER)])
 
-    assert caplog.messages[1:] == ([] if listed is None else [f"Proof coverage:\n{listed}"])
+    assert caplog.messages == ["Properties: 2 proved · 0 refuted · 0 in progress"]
 
 
 def test_format_property_counts_mentions_failures_only_when_there_are_some():

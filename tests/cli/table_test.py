@@ -9,7 +9,6 @@ from aristotlelib.cli.table import (
     LEAST_WIDTH,
     PIPED_WIDTH,
     UNFIT_WIDTH,
-    display_width,
     fit_widths,
     one_line,
     print_table,
@@ -17,37 +16,6 @@ from aristotlelib.cli.table import (
     shown_ids,
     terminal_width,
 )
-
-
-@pytest.mark.parametrize(
-    ("text", "columns"),
-    [
-        ("Spec.Holds", 10),
-        ("Spec.证明", 9),
-        ("ＡＢ", 4),
-        ("e\u0301", 1),
-        ("\u0915\u0941", 1),
-        ("\u302a", 0),
-        ("\u302e\u302f", 4),
-        ("a\u20dd", 1),
-        ("a\u200b", 1),
-        ("", 0),
-    ],
-    ids=[
-        "ascii",
-        "wide",
-        "full-width",
-        "nonspacing mark",
-        "nonspacing mark of no combining class",
-        "wide nonspacing mark",
-        "wide spacing marks",
-        "enclosing mark",
-        "format character",
-        "empty",
-    ],
-)
-def test_display_width_counts_the_terminal_columns_a_text_takes(text: str, columns: int):
-    assert display_width(text) == columns
 
 
 def test_one_line_collapses_whitespace_and_cuts_to_the_width():

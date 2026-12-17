@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from aristotlelib import api_request
-from aristotlelib.api_request import AristotleAPIError
+from aristotlelib.api_request import AristotleAPIError, AristotleNotFoundError
 from aristotlelib.cli.command.archive import ArchiveAction
 from aristotlelib.cli.controller import main
 from aristotlelib.project import Project, ProjectStatus
@@ -93,7 +93,12 @@ async def test_a_refused_archive_says_why_and_exits_4(status: int, message: str,
     action = _action()
     refused = AristotleAPIError(f"API request failed with status {status}", status_code=status)
 
-    with patch(ARCHIVE_BY_ID, AsyncMock(side_effect=refused)):
+    unreadable = AristotleNotFoundError("project", PROJECT_ID, 403)
+
+    with (
+        patch(ARCHIVE_BY_ID, AsyncMock(side_effect=refused)),
+        patch.object(Project, "from_id", AsyncMock(side_effect=unreadable)),
+    ):
         assert await action.run_action(action.parser.parse_args([PROJECT_ID, "--json"])) == 4
 
     assert caplog.messages == [message]
@@ -121,14 +126,44 @@ def test_archive_posts_to_the_project_and_prints_what_aristotle_answers(api_serv
     assert json.loads(capsys.readouterr().out)["archived_at"] == "2026-11-15T07:00:00+00:00"
 
 
-def test_archive_of_a_running_project_exits_4_with_the_command_that_stops_its_run(api_server, caplog):
-    api_server(httpx.Response(409, json={"detail": "A running or paused project can't be archived"}))
+RUNNING = httpx.Response(409, json={"detail": "A running or paused project can't be archived"})
+
+
+# Read as a project you can stop the run of, and as one whose read fails, which names the command all the same.
+@pytest.mark.parametrize(
+    "read",
+    [
+        httpx.Response(200, json=_archived().model_dump(mode="json") | {"archived_at": None}),
+        httpx.Response(404, json={"detail": "Project not found"}),
+    ],
+    ids=["yours", "unread"],
+)
+def test_archive_of_a_running_project_exits_4_with_the_command_that_stops_its_run(read, api_server, caplog):
+    requests = api_server(RUNNING, read)
 
     with patch("sys.argv", ["aristotle", "archive", PROJECT_ID]):
         assert main() == 4
 
     assert "so it can't be archived until the run ends.\nWait for it to finish, or stop it with:\n" in caplog.text
     assert f"  aristotle cancel {PROJECT_ID}" in caplog.text
+    assert [request.url.path for request in requests] == [
+        f"/api/v3/project/{PROJECT_ID}/archive",
+        f"/api/v3/project/{PROJECT_ID}",
+    ]
+
+
+def test_an_admins_archive_of_a_teammates_running_project_names_no_command_to_stop_it(api_server, caplog):
+    """Only its owner can cancel its run."""
+    teammates = _archived().model_dump(mode="json") | {"archived_at": None, "read_only": True, "can_archive": True}
+    api_server(RUNNING, httpx.Response(200, json=teammates))
+
+    with patch("sys.argv", ["aristotle", "archive", PROJECT_ID]):
+        assert main() == 4
+
+    assert caplog.messages == [
+        f"A run of project {PROJECT_ID} is still going, so it can't be archived until the run ends. Only the project's "
+        "owner can stop it."
+    ]
 
 
 @pytest.mark.parametrize(("status", "code"), [(404, 4), (409, 3)])
@@ -141,3 +176,54 @@ def test_a_proxys_refusal_page_is_reported_as_a_refusal_not_as_the_projects_stat
     assert "proxy" in caplog.text
     assert "not yours to archive" not in caplog.text
     assert "still going" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("can_archive", "says"),
+    [
+        (
+            False,
+            f"You can read project {PROJECT_ID} (AL's), but only its owner or an admin of its organization "
+            "can archive it, with a key from its organization.",
+        ),
+        (True, f"Project {PROJECT_ID} not found, or not yours to archive."),
+    ],
+    ids=["a member", "an admin"],
+)
+async def test_a_404_on_archiving_a_teammates_project_says_whose_it_is_unless_the_caller_may_archive_it(
+    can_archive, says, caplog, capsys
+):
+    action = _action()
+    teammates = _archived().model_copy(
+        update={"archived_at": None, "read_only": True, "owner_initials": "AL", "can_archive": can_archive}
+    )
+    refused = AristotleAPIError("API request failed with status 404: Project not found", status_code=404)
+
+    with (
+        patch(ARCHIVE_BY_ID, AsyncMock(side_effect=refused)) as archive,
+        patch.object(Project, "from_id", AsyncMock(return_value=teammates)) as from_id,
+    ):
+        assert await action.run_action(action.parser.parse_args([PROJECT_ID, "--json"])) == 4
+
+    # An admin of the organization may archive it, so the command asks Aristotle.
+    archive.assert_awaited_once_with(PROJECT_ID)
+    assert caplog.messages == [says]
+    assert capsys.readouterr().out == ""
+    from_id.assert_awaited_once_with(PROJECT_ID)
+
+
+async def test_archive_of_a_teammates_project_reads_nothing_first_so_an_admin_can_archive_it(caplog):
+    action = _action()
+    teammates = _archived().model_copy(update={"read_only": True, "owner_initials": "AL", "can_archive": True})
+
+    with (
+        patch(ARCHIVE_BY_ID, AsyncMock(return_value=teammates)) as archive,
+        patch.object(Project, "from_id", AsyncMock()) as from_id,
+        caplog.at_level(logging.INFO),
+    ):
+        assert await action.run_action(action.parser.parse_args([PROJECT_ID])) is None
+
+    # Aristotle decides who may archive it: its owner, or an admin of its organization.
+    from_id.assert_not_awaited()
+    archive.assert_awaited_once_with(PROJECT_ID)
+    assert caplog.messages[0].startswith(f"Project {PROJECT_ID} archived.")

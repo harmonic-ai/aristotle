@@ -2,7 +2,7 @@ import argparse
 import logging
 
 from aristotlelib.api_request import AristotleAPIError
-from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, print_json
+from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, print_json, refused_change
 from aristotlelib.exit_codes import EXIT_NOT_FOUND
 from aristotlelib.local_file_utils import upload_name
 from aristotlelib.project import Project, validate_project_name
@@ -49,7 +49,7 @@ class RenameAction(APIAction):
         except AristotleAPIError as e:
             if e.status_code != 404:
                 raise
-            logging.error(f"Project {args.project_id} not found, or not yours to rename.")
+            logging.error(await refused_change(args.project_id, "rename"))
             raise SystemExit(EXIT_NOT_FOUND) from None
         logging.info(f'Project {project.project_id} renamed to "{project.description}".')
         if args.json:

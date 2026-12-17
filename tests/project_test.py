@@ -972,6 +972,65 @@ async def test_at_a_terminal_a_slow_archived_lookup_after_a_miss_never_says_it_i
     assert caplog.messages == []
 
 
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [
+        ({"display_name": "Ada Lovelace", "initials": "AL", "picture": "https://example.com/al.png"}, "Ada Lovelace"),
+        ({"display_name": None, "initials": "AL", "picture": None}, "AL"),
+        ({"display_name": "  ", "initials": "AL"}, "AL"),
+        ({"display_name": None, "initials": None}, None),
+        (None, None),
+        ("Ada Lovelace", "Ada Lovelace"),
+    ],
+    ids=["named", "no name", "blank name", "neither", "null", "as --json gives it"],
+)
+def test_the_owner_of_someone_elses_project_reads_as_their_name_else_their_initials(owner, name):
+    record = {**_listed(FIFO_ID, "fifo").model_dump(mode="json"), "owner": owner, "read_only": True}
+
+    project = Project.model_validate(record)
+
+    assert project.owner == name
+    assert project.model_dump(mode="json", by_alias=True)["owner"] == name
+
+
+@pytest.mark.parametrize("read_only", [{"read_only": False}, {}], ids=["yours", "a server that doesn't say"])
+def test_your_own_project_names_no_owner_even_where_its_list_does(read_only):
+    owner = {"display_name": "Jo Example", "initials": "JE", "picture": None}
+    record = {**_listed(FIFO_ID, "fifo").model_dump(mode="json"), "owner": owner, **read_only}
+
+    project = Project.model_validate(record)
+
+    assert (project.owner, project.read_only) == (None, False)
+
+
+def test_a_projects_json_says_whether_it_is_someone_elses_and_leaves_out_its_owners_initials():
+    record = {
+        **_listed(FIFO_ID, "fifo").model_dump(mode="json"),
+        "read_only": True,
+        "owner_initials": "AL",
+        "can_archive": True,
+    }
+
+    project = Project.model_validate(record)
+
+    assert (project.read_only, project.owner_initials, project.can_archive) == (True, "AL", True)
+    dumped = project.model_dump(mode="json", by_alias=True)
+    assert dumped["read_only"] is True
+    assert "owner_initials" not in dumped
+    assert "can_archive" not in dumped
+    assert Project.model_validate(dumped).read_only is True
+
+
+@pytest.mark.parametrize(("organization", "params"), [(True, {"scope": "organization"}), (False, {})])
+async def test_list_projects_asks_for_the_organizations_projects_only_when_told_to(organization: bool, params: dict):
+    client = _serving([])
+
+    with patched_client(client):
+        await Project.list_projects(limit=5, organization=organization)
+
+    client.get.assert_awaited_once_with("/project", params={"pagination_key": None, "limit": 5, **params})
+
+
 async def test_project_from_id_accepts_a_uuid():
     project_id = uuid.UUID("1b4e28ba-2fa1-11d2-883f-0016d3cca427")
     mock_response = Mock()
@@ -7986,6 +8045,20 @@ async def test_a_conversation_s_prompt_lists_the_read_only_files_it_takes_no_fie
     assert create.await_args.args[0] == (
         "Prove it\n\nThese files are read-only. Do not change them:\n- Spec/Property.lean\n- Spec/Setup.lean"
     )
+
+
+async def test_a_conversation_s_tar_file_that_cannot_be_read_is_an_archive_error_before_anything_is_sent(
+    tmp_path: Path, api_server
+):
+    requests = api_server()
+    missing = tmp_path / "project.tar.gz"
+
+    with pytest.raises(ArchiveError) as raised:
+        await Project.create(prompt="Prove it", tar_file_path=missing, _conversation=True)
+
+    assert raised.value.errno == errno.ENOENT
+    assert str(raised.value) == f"Could not archive {missing}: {raised.value.strerror}. Try again."
+    assert requests == []
 
 
 @pytest.mark.parametrize(

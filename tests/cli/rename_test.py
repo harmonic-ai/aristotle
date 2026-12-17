@@ -4,11 +4,11 @@ import argparse
 import json
 import logging
 from datetime import datetime
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from aristotlelib.api_request import AristotleAPIError
+from aristotlelib.api_request import AristotleAPIError, AristotleNotFoundError
 from aristotlelib.cli.command.rename import RenameAction
 from aristotlelib.cli.controller import main
 from aristotlelib.project import Project, ProjectStatus
@@ -75,7 +75,8 @@ async def test_rename_of_a_project_you_do_not_own_exits_4(caplog):
     args = action.parser.parse_args([PROJECT_ID, "solana proj"])
 
     not_found = AristotleAPIError("API request failed with status 404: Project not found", status_code=404)
-    with patch(RENAME_BY_ID, side_effect=not_found):
+    unreadable = AristotleNotFoundError("project", PROJECT_ID, 403)
+    with patch(RENAME_BY_ID, side_effect=not_found), patch.object(Project, "from_id", side_effect=unreadable):
         with pytest.raises(SystemExit) as exited:
             await action.run_action(args)
 
@@ -136,3 +137,32 @@ async def test_rename_renames_the_project_a_name_resolves_to(resolve_project, ca
     resolve_project.assert_awaited_once_with("solana proj", archived=False)
     mock_rename.assert_called_once_with(PROJECT_ID, "solana proj, take 2")
     assert f'Project {PROJECT_ID} renamed to "solana proj, take 2".' in caplog.messages
+
+
+async def test_rename_of_a_teammates_project_says_whose_it_is_and_exits_4(caplog):
+    teammates = Project(
+        project_id=PROJECT_ID,
+        status=ProjectStatus.IDLE,
+        created_at=datetime(2026, 12, 1),
+        last_updated=datetime(2026, 12, 1),
+        description="fifo",
+        has_input=True,
+        has_files=True,
+        read_only=True,
+        owner_initials="AL",
+    )
+    action = _action()
+    not_found = AristotleAPIError("API request failed with status 404: Project not found", status_code=404)
+
+    with (
+        patch(RENAME_BY_ID, side_effect=not_found),
+        patch.object(Project, "from_id", AsyncMock(return_value=teammates)) as from_id,
+    ):
+        with pytest.raises(SystemExit) as exited:
+            await action.run_action(action.parser.parse_args([PROJECT_ID, "solana proj"]))
+
+    assert exited.value.code == 4
+    assert caplog.messages == [
+        f"You can read project {PROJECT_ID} (AL's), but only its owner can rename it, with a key from its organization."
+    ]
+    from_id.assert_awaited_once_with(PROJECT_ID)

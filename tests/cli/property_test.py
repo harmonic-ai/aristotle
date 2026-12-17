@@ -314,31 +314,23 @@ UNCOVERED = "The `rd_ptr` wrap in [fifo.v](rtl/fifo.v#L40-L44)."
 
 
 @pytest.mark.parametrize(
-    ("coverage", "shown"),
+    "coverage",
     [
-        (DeclarationCoverage(percentage=100, possibly_lower=False), "100% of the source"),
-        (DeclarationCoverage(percentage=62.5, possibly_lower=False, uncovered=UNCOVERED), "62.5% of the source"),
-        (DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered=UNCOVERED), "at most 85.4% of the source"),
-        (DeclarationCoverage(percentage=0, possibly_lower=False, uncovered=UNCOVERED), "0% of the source"),
+        DeclarationCoverage(percentage=100, possibly_lower=False),
+        DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered=UNCOVERED),
     ],
-    ids=["all", "part", "an upper estimate", "none"],
+    ids=["all", "an upper estimate, described"],
 )
-async def test_the_coverage_follows_the_status_and_what_isnt_covered_the_description(coverage, shown, capsys):
-    await _run(["project-123", "Spec.Arbiter.NoDoubleGrant"], [_declaration(coverage=coverage)])
+async def test_the_record_shows_neither_the_coverage_nor_what_aristotle_says_it_leaves_uncovered(coverage, capsys):
+    measured = _declaration(coverage=coverage)
 
+    await _run(["project-123", "Spec.Arbiter.NoDoubleGrant"], [measured.model_copy(update={"coverage": None})])
+    without = capsys.readouterr().out
+    await _run(["project-123", "Spec.Arbiter.NoDoubleGrant"], [measured])
     out = capsys.readouterr().out
-    lines = out.splitlines()
-    assert lines[lines.index("Status:        PROVED") + 1] == f"Coverage:      {shown}"
-    described = f"Description:\n  The arbiter never grants two requesters at once.\n\nNot covered:\n  {UNCOVERED}\n\n"
-    assert (described in out) == (coverage.uncovered is not None)
-    assert ("Not covered:" in out) == (coverage.uncovered is not None)
 
-
-async def test_a_property_without_a_coverage_figure_shows_no_coverage(capsys):
-    await _run(["project-123", "Spec.Arbiter.NoDoubleGrant"], [_declaration()])
-
-    out = capsys.readouterr().out
-    assert "Coverage" not in out and "Not covered" not in out and "%" not in out
+    assert out == without
+    assert "Coverage" not in out and "Not covered" not in out and "%" not in out and "rd_ptr" not in out
 
 
 async def test_definitions_and_failures_are_described_too(capsys):

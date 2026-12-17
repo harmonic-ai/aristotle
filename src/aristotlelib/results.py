@@ -197,8 +197,8 @@ class TaskSnapshot(pydantic.BaseModel):
     requested_counts: PropertyCounts | None
     """``property_counts`` over the properties you asked for, without those Aristotle suggested; null when it is."""
     properties: list[PropertyStatus] | None
-    """Every property but those Aristotle withdrew, most recently updated first; null when they could not be fetched,
-    or when a wait was interrupted."""
+    """Every property but those Aristotle withdrew, most recently updated first, or a conversation project's as
+    Conversation.get_properties() gives them; null when they could not be fetched, or when a wait was interrupted."""
 
 
 class SubmitResult(pydantic.BaseModel):
@@ -218,8 +218,8 @@ class SubmitResult(pydantic.BaseModel):
     requested_counts: PropertyCounts | None
     """``property_counts`` over the properties you asked for, without those Aristotle suggested; null when it is."""
     properties: list[PropertyStatus] | None
-    """Every property but those Aristotle withdrew, most recently updated first; null when they could not be fetched,
-    or when a wait was interrupted."""
+    """Every property but those Aristotle withdrew, most recently updated first, or a conversation project's as
+    Conversation.get_properties() gives them; null when they could not be fetched, or when a wait was interrupted."""
 
 
 class ContinueResult(pydantic.BaseModel):
@@ -242,8 +242,8 @@ class ContinueResult(pydantic.BaseModel):
     requested_counts: PropertyCounts | None
     """``property_counts`` over the properties you asked for, without those Aristotle suggested; null when it is."""
     properties: list[PropertyStatus] | None
-    """Every property but those Aristotle withdrew, most recently updated first; null when they could not be fetched,
-    or when a wait was interrupted."""
+    """Every property but those Aristotle withdrew, most recently updated first, or a conversation project's as
+    Conversation.get_properties() gives them; null when they could not be fetched, or when a wait was interrupted."""
 
 
 class QuestionsPending(pydantic.BaseModel):
@@ -266,8 +266,10 @@ class OutcomeUnknown(pydantic.BaseModel):
 
 class NotProcessed(pydantic.BaseModel):
     """Printed under ``--json`` when a request that is not safe to repeat failed on every attempt before Aristotle acted
-    on it, or was never sent as a request before it failed, so it did nothing and the same command can run again; exit
-    code 3, or 6 when rate limited or refused for credits."""
+    on it, was never sent as a request before it failed, or was refused, so it did nothing: exit code 3, or 6 when rate
+    limited or refused for credits, or for a prompt that would make a project with tasks a conversation, the refusal's
+    own. The same command can run again, but a refusal of a project too old to run, or of files too large for a
+    conversation's sandbox, stands."""
 
     outcome: Literal["not_processed"] = "not_processed"
     error: str

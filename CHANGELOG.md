@@ -4,6 +4,140 @@ All notable changes to `aristotlelib`, the Aristotle Python SDK and `aristotle` 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [3.9.0] - 2026-12-17
+
+### Added
+
+- `aristotle properties` and `aristotle property` show each property's priority where the web app does: how bad it is
+  for the people who ship or run the code if the property doesn't hold, as Aristotle rated it. On a project where
+  Aristotle rated any property, the table gets a `PRIORITY` column, `High`, `Medium`, `Low`, or `-` for a property
+  Aristotle didn't rate. `--sort priority` lists high priority first, then medium, low and unrated, as the web app does,
+  and within a priority the refuted first, then the proved, unresolved and in progress, then by name.
+  `aristotle property` shows the priority and Aristotle's reason under `Priority`. Each property's JSON has
+  `priority`, `high`, `medium` or `low`, and `priority_reason`, both `null` for a definition, a property recorded
+  before Aristotle rated priority, and an account that isn't shown priority. A priority this version doesn't know is
+  shown and emitted as sent, and lists after low and before the unrated. In the SDK, `Declaration.priority` and
+  `Declaration.priority_reason` hold them. The skill says what a priority means, that a null one means none is
+  available rather than low, where to read them, and to report high priority refutations first. (#437)
+- The Claude Code plugin, `aristotle@harmonic`, connects Aristotle's hosted MCP server at
+  `https://aristotle.harmonic.fun/mcp`, so a first run needs neither the CLI nor an API key: the user signs in with
+  their Aristotle account when the agent asks, or through `/mcp`. The skill keeps the CLI for what only it does, such as
+  `aristotle ci`, `aristotle ci setup`, `aristotle review` and keeping `aristotle.toml` current. For the rest it uses
+  the MCP, or the CLI when only the CLI is signed in, or when the MCP's sign-in fails or the MCP isn't on for the
+  account. While `ARISTOTLE_WEB_URL` names a private deployment, the skill keeps to the CLI, since the plugin's server
+  is the public one, or the deployment's own server once the user says they've connected it. Codex, which installs the
+  same plugin, gets the server too, signed in with `codex mcp login aristotle`. A user who added the server to Claude
+  Code themselves keeps theirs, and Claude Code leaves out the plugin's copy. (#429)
+- `aristotle list --organization` lists the projects of every member of your organization, newest first, where the
+  organization shares projects between its members, with an OWNER column, `you` for yours, else the owner's name, or
+  their email where they have none, and each id in full, which other commands take a teammate's project by. Other
+  members' conversation projects are among them. An older Aristotle server lists only your own conversation projects,
+  and the command then says on stderr that other members' are left out. Where the organization doesn't share projects,
+  or the key is for your personal organization, or Aristotle doesn't say whether it does, it says so, lists nothing and
+  exits 4, rather than show your own projects as the organization's. Each project's JSON has `read_only`, `true` for a
+  project you can read but not change, such as someone else's, and the `owner` of each of those, their name as a list of
+  projects gives it; `owner` is `null` for yours, and where Aristotle doesn't say, as for a project read by its id. In
+  the SDK, `Project.list_projects()` and `Conversation.list_projects()` take `organization=True`, and
+  `Project.read_only` and `Project.owner` say whose a project is; `Project.owner_initials` holds what a read by id says
+  of its owner, and `Project.can_archive` whether you may archive, unarchive and delete the project. Each project of
+  `Conversation.list_projects()` has its `owner`, `read_only` and `can_archive`, all `None` from an older server.
+  (#432, #438)
+
+### Changed
+
+- On a project where Aristotle rated any property, `aristotle properties` lists the highest priority first by default,
+  as the web app does, instead of the most recently updated first, and so does `--json`. `--sort updated` gives the
+  old order. A project without priorities lists as before. (#437)
+- When Aristotle refuses new work of a member who reached the monthly credit budget an organization admin set for them,
+  the CLI and the SDK keep Aristotle's message and add that the member reached their monthly credit budget, which an
+  organization admin can raise, or that they can try again once the month ends in UTC. Before, they said that an admin
+  could buy credits, which doesn't lift a member's budget. The exit code is still 6. A wait or `show` on a conversation
+  project that the budget paused says the same, and the task in its JSON has `out_of_credits_scope` `member`, or
+  `organization` where the organization ran out of credits. In the SDK, the `out_of_credits_scope` of the task
+  `Project.get_tasks()` gives for a conversation project, `Conversation.out_of_credits_scope` and the `scope` of a
+  conversation's `out_of_credits` event say whose credits ran out. From an older Aristotle server, which doesn't say,
+  refusals and pauses read as before. (#440)
+- On a teammate's project, `aristotle show`, and every other command, suggests only commands you can run, never
+  `continue`, `cancel` or `questions --answer`, which only the project's owner can. A paused teammate's conversation
+  project says that only its owner can resume it, one whose run ended badly names no command to resume it, one Aristotle
+  stopped for decisions says that only the project's owner can make them, and where Aristotle waits for answers, `show`
+  says that only the project's owner can give them. A `--non-interactive` wait doesn't stop for a teammate's questions:
+  it follows the run until it ends, or until Aristotle stops to wait for answers, which exits 10 with stdout holding the
+  project as `show --json` gives it. An admin's `archive` or `delete` of a teammate's project whose run is still going
+  says that only its owner can stop the run, rather than name `aristotle cancel`, which `aristotle ci --project` no
+  longer names for someone else's run either. The work of a teammate's conversation project, as a task in `show --json`,
+  `tasks --json`, `questions --json` and `Project.get_tasks()`, has `read_only` `true`, as a teammate's other tasks do,
+  and its `wait_for_completion(stop_on_questions=True)` hands back no question. Before, `show` named `continue`,
+  `cancel` and `questions` for a teammate's conversation project as for your own, and a `--non-interactive` wait stopped
+  for its questions. (#438)
+- The CI guide has a section on Rust crates and Cargo workspaces. It says what a single crate's upload must hold, and
+  how to check one or two crates of a larger workspace: copy them, with the root's `Cargo.toml` and `Cargo.lock`, into a
+  folder of the checkout, list only them as members, copy in each path dependency Cargo loads, optional ones taken from
+  `[workspace.dependencies]` with `workspace = true` included, or take out an optional one nothing copied turns on, or a
+  dev-dependency, trim `Cargo.lock` with `cargo fetch`, stage the folder with `git add`, and build it with
+  `cargo check --locked --workspace`. It shows the error `aristotle ci` gives when such a workspace lacks a path, and
+  how to fix the upload. (#425)
+- The CLI and the SDK read the properties of a conversation project from the route of its properties, a page at a
+  time. Aristotle will no longer send the properties of a project with the project. After that change, 3.6.0 to 3.8.0
+  fail on each read of a conversation project, such as `aristotle show`, `aristotle questions`, `aristotle ci` and
+  `Conversation.from_id()`, and this version still works. `aristotle properties`, `aristotle property`, `aristotle ci`,
+  `aristotle ci setup --from` and `Project.get_declarations()` read each page. `aristotle show`, `submit` and
+  `continue` read the pages once, after any wait, and only for an output that shows the properties. With a server that
+  has no such route, such as an older private deployment, they read the properties that the project gives. In the SDK,
+  `Conversation.from_id()` and `Conversation.refresh()` ask the server to leave the properties out, so
+  `Conversation.properties` is empty from a server that can, and None once Aristotle no longer sends them.
+  `Conversation.get_properties()` reads them all. It gives them last created first, or in the project's order from a
+  server without the route. `Project.get_declarations()` gives a conversation's properties in the same order. (#433)
+- `continue`, `cancel` and `questions --answer` refuse someone else's project, such as a teammate's given by its full
+  id, or your own read with a key from another organization, before sending anything, as `delete` does for anyone but an
+  admin of the organization, and `rename`, `archive` and `unarchive` explain Aristotle's refusal: each says whose the
+  project is, by its owner's initials, and that you can read it but only its owner can change it, with a key from its
+  organization, or, to archive, unarchive or delete it, an admin of its organization too, and exits 4. An admin's
+  `delete` asks naming the project's owner. Plain `questions` says whose the project is too, where it said only the
+  project's owner could answer, or, for a teammate's conversation project, offered to answer its questions. Before,
+  `continue` ended in a 403, `cancel` said the task couldn't be canceled, `questions --answer` said only the project's
+  owner could answer, and the others said the project wasn't found or wasn't yours. A name or id prefix still finds only
+  your own projects. (#432)
+
+### Removed
+
+- `aristotle properties`, `aristotle property` and `aristotle show` no longer show each proved property's proof
+  coverage, as the web app's Properties table no longer does: a property's figure is only an upper bound for its own
+  proofs, not the coverage of the design. `properties` drops its `COVERAGE` column and the line saying the terminal is
+  too narrow for it. `property` drops its `Coverage:` line and the `Not covered` description, which Aristotle writes
+  and nothing checks. `show`, and `submit --wait` and `continue --wait` when the run ends, drop the `Proof coverage:`
+  list after the counts. `show` still prints an ended run's summary, which reports proof coverage as the web app shows
+  it. In `--json` and the SDK, each property keeps its `coverage`, unchanged. (#424)
+
+### Fixed
+
+- On an account whose new projects are conversation projects, `aristotle continue` to an idle project with tasks makes
+  it a conversation project for good, as a follow-up in the web app does. Before, it started another task on the project
+  with tasks. `continue` says so, sends the prompt with any `--files` or `--send-folder` folder, and from then on reads
+  the project as a conversation project: `--wait`, `--json` and `--non-interactive` work as for one, and its work shows
+  as one task whose id is the project's. So `aristotle tasks` no longer lists the earlier tasks, which the web app still
+  shows and `aristotle show <project-id> --task <task-id>` still shows, and neither `continue` nor `files_applied`
+  counts the `--send-folder` files that Aristotle applied. `--no-questions` doesn't carry over, and a warning says that
+  Aristotle can ask in the conversation project. Aristotle copies the project's files before it takes the prompt, so
+  `continue` waits up to 10 minutes for the reply, and doesn't send the prompt again when the reply is lost: it exits 7,
+  prints `{"outcome": "unknown", "error"}` with `--json`, and says how to check whether the prompt went in, as it also
+  says on an interrupt meanwhile. When Aristotle refuses the move, as for an organization without the credits to start a
+  run, a task that started meanwhile, a project too old to run, or files that need more disk than a conversation's
+  sandbox holds, or the files can't be uploaded, `continue` says the prompt was not sent, prints `{"outcome":
+  "not_processed", "error"}` with `--json`, and exits with the error's code, 6 for credits. A project whose latest task
+  hasn't ended takes the prompt as before, and so does every project on an account without conversation projects. (#430)
+- `aristotle continue` to a conversation project says when it can't read the files of `--files`, or make or read their
+  archive, and exits 3, instead of printing a traceback, as any `continue --files` now does for a file deleted while it
+  reads the project, and a prompt without files no longer makes a temporary folder. A folder whose `lake-manifest.json`
+  holds no list of packages, or an entry of another kind in that list, gets the warning that one that can't be read
+  gets, where `submit` and `continue` printed a traceback, and a local package in the list is refused wherever it
+  stands. `continue --json` reads the project again after the prompt and prints it as Aristotle then has it, with
+  `archived_at` null for one the prompt brought back from the archive. In the SDK, `Project.create()` and
+  `Project.ask()` for a conversation project, and `Conversation.create()`, raise a file or archive they can't read or
+  write as `ArchiveError`, an `OSError` with the same errno, where they raised the system's own. (#430)
+
 ## [3.8.0] - 2026-12-10
 
 ### Added

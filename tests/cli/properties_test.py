@@ -19,7 +19,6 @@ from aristotlelib.cli.command.properties import (
     truncate_middle,
 )
 from aristotlelib.cli.controller import main
-from aristotlelib.cli.table import display_width
 from aristotlelib.declaration import (
     Declaration,
     DeclarationCoverage,
@@ -210,225 +209,27 @@ async def test_refutation_rows_show_evidence_separately_without_printing_the_mes
 
 EXACT = DeclarationCoverage(percentage=100, possibly_lower=False)
 UPPER = DeclarationCoverage(percentage=85.4, possibly_lower=True, uncovered="The `rd_ptr` wrap in fifo.v.")
-LEFT_OUT = "The terminal is too narrow for the COVERAGE column"
 
 
-async def test_a_coverage_column_beside_the_status_shows_each_figure_and_a_dash_without_one(capsys):
-    everything = [
-        _declaration("Spec.Exact", coverage=EXACT),
-        _declaration("Spec.Upper", coverage=UPPER),
-        _declaration("Spec.Zero", coverage=DeclarationCoverage(percentage=0, possibly_lower=False)),
-        _declaration("Spec.Unmeasured"),
+@pytest.mark.parametrize("columns", [None, 80, 200], ids=["piped", "80 columns", "200 columns"])
+async def test_the_table_shows_no_coverage_figure_at_any_width_and_says_nothing_of_one(columns, capsys, caplog):
+    caplog.set_level(logging.INFO)
+    measured = [
+        _declaration("Spec.Exact", coverage=EXACT, source_file="rtl/fifo.v", source_line=12),
+        _declaration("Spec.Upper", coverage=UPPER, source_file="rtl/fifo.v", source_line=40),
         _declaration("Spec.Refuted", status=DeclarationStatus.REFUTED),
     ]
 
-    with patch(TERMINAL_WIDTH, return_value=None):
-        await _run(["project-123", "--sort", "name"], everything=everything)
-
-    out = capsys.readouterr().out
-    header = out.splitlines()[0]
-    assert header.split() == ["NAME", "STATUS", "COVERAGE", "EVIDENCE", "CREATED", "BY", "UPDATED", "LOCATION"]
-    figures = {row.split()[0]: row[header.index("COVERAGE") : header.index("EVIDENCE")].strip() for row in _rows(out)}
-    assert figures == {
-        "Spec.Exact": "100%",
-        "Spec.Refuted": "-",
-        "Spec.Unmeasured": "-",
-        "Spec.Upper": "at most 85.4%",
-        # A measured 0% is a figure, unlike no figure at all.
-        "Spec.Zero": "0%",
-    }
-    # The description of what isn't covered is for `aristotle property`.
-    assert "rd_ptr" not in out
-
-
-@pytest.mark.parametrize("argv", [[], ["--status", "REFUTED"]], ids=["none measured", "the measured one filtered out"])
-async def test_the_table_has_no_coverage_column_when_no_listed_property_has_a_figure(argv, capsys):
-    everything = [_declaration("Spec.Refuted", status=DeclarationStatus.REFUTED), _declaration("Spec.Unmeasured")]
-    if argv:
-        everything.append(_declaration("Spec.Exact", coverage=EXACT))
-
-    await _run(["project-123", *argv], everything=everything)
-
-    out = capsys.readouterr().out
-    assert out.splitlines()[0].split()[:3] == ["NAME", "STATUS", "EVIDENCE"]
-    assert "COVERAGE" not in out and "%" not in out
-
-
-LONG_NAME = "Spec.Arbiter.Fairness." + "VeryLongIdentifier" * 3
-ROUND_ROBIN = {"source_file": "rtl/arbiter/fairness/round_robin_arbiter.sv", "source_line": 117}
-FIFO = {"source_file": "rtl/fifo/async_fifo_controller.sv", "source_line": 100}
-FIFO_NAMES = ["FifoSpec.never_overflows_when_full", "FifoSpec.read_pointer_is_gray_coded"]
-
-
-@pytest.mark.parametrize(("columns", "shown"), [(130, True), (116, False)], ids=["room for it", "no room for it"])
-async def test_the_coverage_column_takes_only_room_the_names_and_locations_dont_need(columns, shown, capsys, caplog):
-    caplog.set_level(logging.INFO)
-    measured = [_declaration(name, coverage=EXACT, **FIFO) for name in FIFO_NAMES]
-    unmeasured = [_declaration(name, **FIFO) for name in FIFO_NAMES]
-
     with patch(TERMINAL_WIDTH, return_value=columns):
-        await _run(["project-123", "--sort", "name"], everything=unmeasured)
+        await _run(["project-123"], everything=[d.model_copy(update={"coverage": None}) for d in measured])
         without = capsys.readouterr().out
-        await _run(["project-123", "--sort", "name"], everything=measured)
+        await _run(["project-123"], everything=measured)
     out = capsys.readouterr().out
 
-    # Each name and location shows whole, as without the column.
-    assert [row.split()[0] for row in _rows(out)] == [row.split()[0] for row in _rows(without)] == FIFO_NAMES
-    assert all(row.endswith(" rtl/fifo/async_fifo_controller.sv:100") for row in _rows(out))
-    assert max(map(len, out.splitlines())) < columns
-    if shown:
-        assert "COVERAGE" in out and LEFT_OUT not in caplog.text
-    else:
-        assert out == without and LEFT_OUT in caplog.text
-    assert "Some names are shortened" not in caplog.text
-
-
-async def test_a_name_that_shows_whole_without_the_coverage_column_isnt_cut_to_make_room_for_it(capsys, caplog):
-    caplog.set_level(logging.INFO)
-    names = ["Spec.Arbiter.Fairness.EveryRequesterIsEventuallyGrantedTheBus", "Spec.Holds"]
-    everything = [_declaration(name, coverage=EXACT, source_file="c.v", source_line=5) for name in names]
-
-    with patch(TERMINAL_WIDTH, return_value=110):
-        await _run(
-            ["project-123", "--sort", "name"], everything=[d.model_copy(update={"coverage": None}) for d in everything]
-        )
-        without = capsys.readouterr().out
-        await _run(["project-123", "--sort", "name"], everything=everything)
-    out = capsys.readouterr().out
-
-    # The locations read alike with the column or without it, and only cutting the long name would make room for it.
-    assert out == without and [row.split()[0] for row in _rows(out)] == names
-    assert LEFT_OUT in caplog.text
-
-
-async def test_a_table_that_fits_only_by_cutting_names_leaves_the_coverage_column_out_rather_than_cut_more(
-    capsys, caplog
-):
-    caplog.set_level(logging.INFO)
-    everything = [_declaration(LONG_NAME, coverage=UPPER, **ROUND_ROBIN), _declaration("Spec.Holds", **ROUND_ROBIN)]
-
-    with patch(TERMINAL_WIDTH, return_value=100):
-        await _run(["project-123"], everything=[d.model_copy(update={"coverage": None}) for d in everything])
-        without = capsys.readouterr().out
-        await _run(["project-123"], everything=everything)
-    out = capsys.readouterr().out
-
-    assert out == without and "%" not in out
-    assert _rows(out)[0].split()[0].startswith("...Arbiter.")
-    assert LEFT_OUT in caplog.text
-
-
-async def test_a_terminal_too_narrow_for_the_coverage_column_leaves_it_out_rather_than_wrap_and_says_so(capsys, caplog):
-    caplog.set_level(logging.INFO)
-    everything = [_declaration(LONG_NAME, coverage=EXACT, **ROUND_ROBIN), _declaration("Spec.Holds", **ROUND_ROBIN)]
-
-    with patch(TERMINAL_WIDTH, return_value=80):
-        await _run(["project-123"], everything=everything)
-    out = capsys.readouterr().out
-
-    # The table without the column, which fits.
-    assert max(map(len, out.splitlines())) == 79
-    assert out.splitlines()[0].split()[:3] == ["NAME", "STATUS", "EVIDENCE"] and "%" not in out
-    assert (
-        "\nThe terminal is too narrow for the COVERAGE column. A wider one shows it, as do `aristotle property`, "
-        in caplog.text
-    )
-
-
-async def test_names_that_show_whole_either_way_still_lose_the_coverage_column_where_it_would_wrap_the_rows(
-    capsys, caplog
-):
-    caplog.set_level(logging.INFO)
-    counter = {"source_file": "rtl/counter.sv"}
-    refuted = {"status": DeclarationStatus.REFUTED, "evidence": DeclarationEvidence.COUNTEREXAMPLE}
-    everything = [
-        _declaration("Spec.Saturates", coverage=EXACT, **counter),
-        _declaration("Spec.ResetClears", coverage=UPPER, **counter),
-        _declaration("Spec.HoldsWhenIdle", **counter),
-        _declaration("Spec.WrapsToZero", **refuted, **counter),
-    ]
-
-    with patch(TERMINAL_WIDTH, return_value=80):
-        await _run(["project-123"], everything=[d.model_copy(update={"coverage": None}) for d in everything])
-        without = capsys.readouterr().out
-        await _run(["project-123"], everything=everything)
-    out = capsys.readouterr().out
-
-    assert out == without and max(map(len, out.splitlines())) < 80
-    assert LEFT_OUT in caplog.text
-
-
-async def test_rows_that_fit_without_the_coverage_column_keep_fitting_beside_a_row_that_wraps_either_way(
-    capsys, caplog
-):
-    caplog.set_level(logging.INFO)
-    cancelled = {"status": DeclarationStatus.FAILED, "failure_reason": DeclarationFailureReason.CANCELED}
-    everything = [
-        _declaration("Spec.A", coverage=UPPER, source_file="rtl/a.sv", source_line=3),
-        _declaration("Spec.B", **cancelled, source_file="rtl/some/deeply/nested/module_file.sv", source_line=120),
-        _declaration("Spec.C", source_file="rtl/a.sv", source_line=9),
-    ]
-
-    with patch(TERMINAL_WIDTH, return_value=76):
-        await _run(
-            ["project-123", "--sort", "name"], everything=[d.model_copy(update={"coverage": None}) for d in everything]
-        )
-        without = capsys.readouterr().out
-        await _run(["project-123", "--sort", "name"], everything=everything)
-    out = capsys.readouterr().out
-
-    # Spec.B's row wraps either way; Spec.A's and Spec.C's fit, and keep fitting.
     assert out == without
-    assert [len(row) < 76 for row in _rows(out)] == [True, False, True]
-    assert LEFT_OUT in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("name", "columns", "shown"),
-    [
-        ("Spec.证明证明证明", 77, True),
-        ("Spec.证明证明证明", 76, False),
-        ("Spec.\u302e\u302e\u302e", 71, True),
-        ("Spec.\u302e\u302e\u302e", 68, False),
-    ],
-    ids=[
-        "wide, room for it",
-        "wide, a row as wide as the terminal",
-        "spacing marks, room for it",
-        "spacing marks, no room",
-    ],
-)
-async def test_characters_count_as_the_terminal_columns_they_take(name, columns, shown, capsys, caplog):
-    caplog.set_level(logging.INFO)
-    everything = [_declaration(name, coverage=EXACT, source_file="rtl/a.sv", source_line=12)]
-
-    with patch(TERMINAL_WIDTH, return_value=columns):
-        await _run(["project-123"], everything=[d.model_copy(update={"coverage": None}) for d in everything])
-        without = capsys.readouterr().out
-        await _run(["project-123"], everything=everything)
-    out = capsys.readouterr().out
-
-    # Each wide character, the spacing marks too, takes two columns; counted in characters, the column would seem to fit.
-    assert max(map(display_width, out.splitlines())) < columns
-    if shown:
-        assert "COVERAGE" in out and LEFT_OUT not in caplog.text
-    else:
-        assert out == without and LEFT_OUT in caplog.text
-
-
-async def test_a_table_too_wide_for_the_terminal_anyway_leaves_the_coverage_column_out_too(capsys, caplog):
-    caplog.set_level(logging.INFO)
-    everything = [_declaration(LONG_NAME, coverage=EXACT, **ROUND_ROBIN)]
-
-    with patch(TERMINAL_WIDTH, return_value=40):
-        await _run(["project-123"], everything=[d.model_copy(update={"coverage": None}) for d in everything])
-        without = capsys.readouterr().out
-        await _run(["project-123"], everything=everything)
-    out = capsys.readouterr().out
-
-    assert out == without and "%" not in out
-    assert _rows(out)[0].split()[0] == "Spec.Arbiter....LongIdentifier"
-    assert LEFT_OUT in caplog.text
+    assert out.splitlines()[0].split() == ["NAME", "STATUS", "EVIDENCE", "CREATED", "BY", "UPDATED", "LOCATION"]
+    assert "%" not in out and "rd_ptr" not in out
+    assert "COVERAGE" not in caplog.text
 
 
 @pytest.mark.parametrize("json_flag", [[], ["--json"]], ids=["table", "--json"])
@@ -798,6 +599,33 @@ async def test_an_80_column_terminal_fits_the_table_by_cutting_names(capsys):
     assert max(map(len, out.splitlines())) == 79
     shown = _rows(out)[0].split()[0]
     assert shown.startswith("...Arbiter.") and shown.endswith("LongIdentifier")
+
+
+async def test_a_priority_column_can_make_an_80_column_table_wrap_where_it_fit_without_one(capsys):
+    # Names of 21 and locations of 15 fit at 80 columns. The PRIORITY column's 9 characters leave too little room for
+    # NAME at its floor of 16 and the location, so the rows run on rather than cut names further.
+    def rows(priority):
+        return [
+            _declaration(
+                f"queue_never_overflow{i}",
+                source_file="src/queue.c",
+                source_line=120,
+                priority=priority,
+                priority_reason="Why." if priority else None,
+                last_updated=NOW - timedelta(hours=2),
+            )
+            for i in range(3)
+        ]
+
+    with patch(TERMINAL_WIDTH, return_value=80):
+        await _run(["project-123"], everything=rows(None))
+    unrated = capsys.readouterr().out
+    with patch(TERMINAL_WIDTH, return_value=80):
+        await _run(["project-123"], everything=rows("high"))
+    rated = capsys.readouterr().out
+
+    assert "PRIORITY" not in unrated and max(map(len, unrated.splitlines())) <= 79
+    assert "PRIORITY" in rated and max(map(len, rated.splitlines())) > 79
 
 
 async def test_a_table_too_wide_for_the_terminal_anyway_keeps_30_characters_of_a_name(capsys):

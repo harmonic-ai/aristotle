@@ -31,6 +31,7 @@ from aristotlelib.api_request import (
     api_key_source,
     get_api_key,
     get_web_url,
+    quietly,
     set_api_key,
 )
 from aristotlelib.ci import context, manifest, scope
@@ -333,6 +334,37 @@ async def project_from_reference(reference: str) -> Project:
     fetched by id for a UUID, which takes no lookup."""
     project_id, listed = await Project._resolve(reference)
     return listed if listed is not None else await Project.from_id(project_id)
+
+
+def not_yours(project_id: str, project: Project | None, change: str, *, admins: bool = False) -> str:
+    """What a command says rather than ``change`` a project the caller can read but not change, as true of someone
+    else's project as of their own read with a key from another organization: whose it is, by the owner's initials
+    where ``project`` gives them, and that only its owner, or with ``admins`` an admin of its organization too, can,
+    with a key from its organization."""
+    owner = None if project is None else project.owner_initials
+    whose = f" ({owner}'s)" if owner else ""
+    who = "its owner or an admin of its organization" if admins else "its owner"
+    return f"You can read project {project_id}{whose}, but only {who} can {change}, with a key from its organization."
+
+
+async def read_project_quietly(project_id: str) -> Project | None:
+    """The project, read with its retries and its failure logged at debug level; None where it can't be read."""
+    try:
+        with quietly(lambda: True):
+            return await Project.from_id(project_id)
+    except AristotleAPIError as e:
+        logging.debug(f"Project {project_id} couldn't be read: {e}")
+        return None
+
+
+async def refused_change(project_id: str, verb: str, *, admins: bool = False) -> str:
+    """What a command says when Aristotle refused to ``verb`` the project with a 404: as not_yours() says, where a read
+    of it finds someone else's project that the caller can't change, as an admin of its organization can with
+    ``admins``; else that it's not found or not theirs."""
+    project = await read_project_quietly(project_id)
+    if project is not None and project.read_only and not (admins and project.can_archive):
+        return not_yours(project_id, project, f"{verb} it", admins=admins)
+    return f"Project {project_id} not found, or not yours to {verb}."
 
 
 class AmbiguousTaskError(ValueError):

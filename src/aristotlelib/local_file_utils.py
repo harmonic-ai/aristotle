@@ -1105,12 +1105,18 @@ def check_lake_manifest_references_local_deps(project_dir: Path) -> None:
     except Exception as e:
         logger.warning(f"Failed to read lake-manifest.json: {e}")
         return
-    else:
-        packages = manifest_data.get("packages", [])
-        for package in packages:
-            if package.get("type") == "path":
-                error_msg = f"Aristotle does not support projects with local dependencies. This project contains the local package {package.get('name')}\n"
-                raise LeanProjectError(error_msg)
+    packages = manifest_data.get("packages", []) if isinstance(manifest_data, dict) else None
+    if not isinstance(packages, list):
+        # Of another shape, it says no more than one that can't be read.
+        logger.warning("Failed to read lake-manifest.json: it holds no list of packages.")
+        return
+    for package in packages:
+        if isinstance(package, dict) and package.get("type") == "path":
+            error_msg = f"Aristotle does not support projects with local dependencies. This project contains the local package {package.get('name')}\n"
+            raise LeanProjectError(error_msg)
+    if not all(isinstance(package, dict) for package in packages):
+        # Its packages were checked; an entry of another shape says no more than a manifest that can't be read.
+        logger.warning("Failed to read lake-manifest.json: its list of packages holds an entry of another kind.")
 
 
 _WINDOWS_LOCKED = (32, 33)

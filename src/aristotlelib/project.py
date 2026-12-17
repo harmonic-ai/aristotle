@@ -148,6 +148,12 @@ def same_project_id(project_id: str, other: str) -> bool:
         return False
 
 
+def owner_name(display_name: object, initials: object) -> str | None:
+    """A project's owner as a list of projects names them: by their name, else their initials; None for neither."""
+    names = (display_name, initials)
+    return next((name.strip() for name in names if isinstance(name, str) and name.strip()), None)
+
+
 _UNSAFE_IN_FILE_NAME = re.compile(r'[\x00-\x1f\x7f<>:"/\\|?*]')
 #: Names Windows takes for a device, whatever their case and extension, as Python 3.13's os.path.isreserved has them.
 _WINDOWS_DEVICE_NAMES = frozenset(
@@ -1027,6 +1033,19 @@ class Project(AristotleObject):
     archived_at: UTCDatetime | None = None
     """When the project was archived, which leaves it out of list_projects and resolve_id unless they ask for archived
     projects; None for one that isn't, and from a server that predates archiving."""
+    owner: str | None = None
+    """The name of the owner of someone else's project, or their email where they have none, as a list of projects
+    gives it; None for the caller's own, and where Aristotle doesn't say, as for a project read by its id, or
+    refreshed."""
+    read_only: bool = False
+    """Whether the caller can read the project but not change it: someone else's, or their own read with a key for
+    another organization."""
+    owner_initials: str | None = pydantic.Field(default=None, exclude=True, repr=False)
+    """The owner's initials, which a project read by its id gives in place of their name. The project's JSON leaves it
+    out."""
+    can_archive: bool = pydantic.Field(default=False, exclude=True, repr=False)
+    """Whether the caller may archive, unarchive and delete the project, as its owner or an admin of its organization;
+    False from a server that doesn't say. The project's JSON leaves it out."""
     conversation: bool = pydantic.Field(
         default=False, validation_alias=pydantic.AliasChoices("terminal_env", "conversation"), exclude=True, repr=False
     )
@@ -1042,6 +1061,21 @@ class Project(AristotleObject):
             logger.debug(f"Unknown latest run status {value!r}; treating as UNKNOWN")
             return TaskStatus.UNKNOWN
         return value
+
+    @pydantic.field_validator("owner", mode="before")
+    @classmethod
+    def _owner_name(cls, value: Any) -> Any:
+        """The API's owner, an object with their ``display_name`` and ``initials``, as owner_name() names them."""
+        if not isinstance(value, dict):
+            return value
+        return owner_name(value.get("display_name"), value.get("initials"))
+
+    @pydantic.model_validator(mode="after")
+    def _owner_of_someone_elses(self) -> Self:
+        """No owner for the caller's own project, which `aristotle list --organization` shows as ``you``."""
+        if not self.read_only:
+            self.owner = None
+        return self
 
     @pydantic.computed_field  # type: ignore[prop-decorator]
     @property
@@ -1127,6 +1161,7 @@ class Project(AristotleObject):
             ValueError: If the prompt is empty, or the name is, or file_path_error() refuses a read-only file's path.
             TypeError: If ``read_only_files`` is one string rather than a list of them.
             LeanProjectError: If the tar file is over local_file_utils.MAX_FILE_SIZE_BYTES.
+            ArchiveError: For a conversation project, if the tar file can't be read.
         """
         validate_prompt(prompt)
         fields: dict[str, Any] = {"prompt": prompt, "agent_questions_setting": agent_questions_setting.value}
@@ -1249,8 +1284,9 @@ class Project(AristotleObject):
                 archive is over local_file_utils.MAX_FILE_SIZE_BYTES.
             verilog_bundle.BundleError: If a file of ``block`` changed after it was read, or a .v, .sv, .vh or .svh
                 file in ``project_dir`` that would go up declares a black box beside another design unit.
-            ArchiveError: If a file can't be read, or is replaced while it is archived, or the archive written: an
-                OSError with the original's errno, strerror and filename, which it wraps.
+            ArchiveError: If a file can't be read, or is replaced while it is archived, or the archive written, or
+                read for a conversation project: an OSError with the original's errno, strerror and filename, which it
+                wraps.
         """
         validate_prompt(prompt)
         if name is not None:
@@ -1287,6 +1323,7 @@ class Project(AristotleObject):
         status: ProjectStatus | list[ProjectStatus] | None = None,
         latest_run_status: list[TaskStatus] | None = None,
         archived: bool = False,
+        organization: bool = False,
     ) -> tuple[list["Project"], str | None]:
         """List projects, ordered by creation date (most recent first).
 
@@ -1297,6 +1334,8 @@ class Project(AristotleObject):
                    a list of ProjectStatus values, or None for all projects.
             latest_run_status: Optional filter on the status of each project's newest task.
             archived: List only archived projects, which are otherwise left out.
+            organization: List the projects of every member of your organization, each with its ``owner``, where the
+                organization shares projects between its members; elsewhere Aristotle lists only yours.
 
         Returns:
             Tuple of list of projects and the new pagination key.
@@ -1314,6 +1353,8 @@ class Project(AristotleObject):
             params["latest_run_status"] = [s.value for s in latest_run_status]
         if archived:
             params["archived"] = True
+        if organization:
+            params["scope"] = "organization"
 
         async with api_request.AristotleRequestClient() as client:
             page = await cls._list_page(client, params)
@@ -1321,7 +1362,8 @@ class Project(AristotleObject):
 
     @classmethod
     async def _list_page(cls, client: api_request.AristotleRequestClient, params: dict[str, Any]) -> "_ListedPage":
-        """One page of the caller's projects over an open client."""
+        """One page of the caller's projects, or with ``scope`` in ``params`` their organization's, over an open
+        client."""
 
         def read(response: httpx.Response) -> _ListedPage:
             page = _ProjectPage.model_validate(response.json())
@@ -1673,7 +1715,8 @@ class Project(AristotleObject):
             verilog_bundle.BundleError: If a .v, .sv, .vh or .svh file in that folder declares one of ``block``'s
                 black boxes beside another design unit.
             ArchiveError: If a file of that folder can't be read, or is replaced while it is archived, or the archive
-                written.
+                written; for a conversation project, also if one of ``files`` can't be read, or the archive's folder
+                made or the archive read.
             FolderNotAppliedError: If the server started the task without applying that folder.
         """
         validate_prompt(prompt)
@@ -1849,7 +1892,8 @@ class Project(AristotleObject):
                 yield file_path, target
 
     async def get_declarations(self, declaration_type: DeclarationType | None = None) -> list[Declaration]:
-        """Return this project's declarations, most recently updated first, optionally filtered by type."""
+        """Return this project's declarations, optionally filtered by type: most recently updated first, or a
+        conversation's as Conversation.get_properties() gives them."""
         if self.conversation:
             # Imported here: that module imports this one.
             from aristotlelib.cli import conversation
@@ -1877,7 +1921,7 @@ class Project(AristotleObject):
             from aristotlelib.cli import conversation
 
             # A conversation's work reads as one task.
-            return [(await conversation.read(self.project_id))[0]], None
+            return [(await conversation.read(self.project_id, self.read_only))[0]], None
 
         params: dict[str, Any] = {"pagination_key": pagination_key, "limit": limit, "ascending": not newest_first}
         async with api_request.AristotleRequestClient() as client:

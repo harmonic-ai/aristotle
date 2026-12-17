@@ -950,10 +950,10 @@ async def _cancel_current_run(project: Project) -> None:
     try:
         task = await asyncio.wait_for(_current_task(project), INTERRUPT_CANCEL_SECONDS)
     except Exception as e:
-        _could_not_cancel(project.project_id, e)
+        _could_not_cancel(project.project_id, e, read_only=project.read_only)
         return
     except (KeyboardInterrupt, asyncio.CancelledError) as e:
-        _could_not_cancel(project.project_id, _handled(e))
+        _could_not_cancel(project.project_id, _handled(e), read_only=project.read_only)
         return
     await _cancel_after_an_interrupt(task, max(deadline - time.monotonic(), 0))
 
@@ -1009,10 +1009,12 @@ def _log_cancel(task: AgentTask, failure: BaseException | None) -> None:
         _could_not_cancel(task.project_id, failure, task)
 
 
-def _could_not_cancel(project_id: str, error: BaseException, task: AgentTask | None = None) -> None:
+def _could_not_cancel(
+    project_id: str, error: BaseException, task: AgentTask | None = None, *, read_only: bool = False
+) -> None:
     """Warn that cancelling the run failed, saying why, as a cancel that ran out of time or was interrupted has no
-    message, and how to cancel it by hand; a run that ``task`` shows had already finished is only noted, as nothing was
-    left to cancel."""
+    message, and how to cancel it by hand, or for someone else's run, as ``read_only`` or ``task`` says, that only its
+    owner can; a run that ``task`` shows had already finished is only noted, as nothing was left to cancel."""
     if task is not None and task.status in TERMINAL_STATUSES:
         logger.info(f"The run had already finished ({task.status.name}), so there was nothing to cancel.")
         return
@@ -1022,6 +1024,9 @@ def _could_not_cancel(project_id: str, error: BaseException, task: AgentTask | N
         reason = "interrupted again before Aristotle answered"
     else:
         reason = (str(error) or type(error).__name__).rstrip(".")
+    if read_only or (task is not None and task.read_only):
+        logger.warning(f"Could not cancel the run: {reason}. Only the project's owner can stop it.")
+        return
     logger.warning(f"Could not cancel the run: {reason}. Cancel it with:\n  aristotle cancel {project_id}")
 
 

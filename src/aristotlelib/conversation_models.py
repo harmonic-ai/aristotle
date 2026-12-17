@@ -8,6 +8,16 @@ from pydantic import BaseModel, ConfigDict, Field
 from aristotlelib.date_utils import UTCDatetime
 
 
+class APIProjectOwner(BaseModel):
+    """Owner display metadata for project responses."""
+
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    display_name: str | None = None
+    initials: str | None = None
+
+
 class CreateUploadRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -88,15 +98,6 @@ class ProjectMessageEvent(BaseModel):
     kind: Literal["message"] = "message"
     role: str
     text: str
-
-
-class ProjectOutOfCreditsEvent(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    index: int
-    created_at: UTCDatetime
-    kind: Literal["out_of_credits"] = "out_of_credits"
 
 
 class ProjectQuestion(BaseModel):
@@ -180,6 +181,17 @@ class ProjectMessageRequest(BaseModel):
     """A finished upload of files for the agent. Each replaces the project's file at its path; the project keeps its other files."""
 
 
+class ProjectOutOfCreditsEvent(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    index: int
+    created_at: UTCDatetime
+    kind: Literal["out_of_credits"] = "out_of_credits"
+    scope: str | None = None
+    """`organization` when the organization ran out of credits. `member` when the project's owner is out of credits in the organization, and the prompt can resume once an organization admin acts or the calendar month in UTC ends."""
+
+
 class ProjectPropertyFile(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -208,6 +220,12 @@ class ProjectSummary(BaseModel):
     """Whether the latest prompt finished with work left that the agent could not finish on its own, such as a decision that only the user can make or code it could not translate. The agent marked its goal `blocked`, and its last message says what remains. False until the prompt finishes (`unresolved_reason` is `incomplete`)."""
     has_files: bool
     """Whether the project has published files to download."""
+    owner: APIProjectOwner | None = None
+    """Who created the project."""
+    read_only: bool | None = None
+    """Whether someone else owns the project, so the viewer can only read it."""
+    can_archive: bool | None = None
+    """Whether the viewer may archive, unarchive or delete the project: its owner, or an admin of an organization that shares projects."""
 
 
 class ProjectDatedProperty(BaseModel):
@@ -229,6 +247,10 @@ class ProjectDatedProperty(BaseModel):
     """The published files of the property: the public specification first, then the source, the proof of its negation, and the artifacts in the agent's order. Leaves out each file the project has not published. Each read checks publication, so a publish can add a file with no property event: read the project again after a `file` event. Show a `kind` you do not know as a plain file."""
     finalized: bool | None = None
     """Whether the agent completed the work that the property belongs to, after which it cannot change the property. Completion needs a check to pass that builds the Lean proof of each `proved` property, and of the negation of each `refuted` one whose evidence lists `negation_proved`, and rejects `sorry` and axioms it does not allow. It does not check a counterexample. Until then, and if the prompt ends first, no such check backs `status`, and the agent can still revise or withdraw the property. No event says when a property becomes finalized, so read the project again."""
+    priority: str | None = None
+    """How bad it is for the people who ship or run the code if the property does not hold, whatever its status, as the agent rated it. Null when this viewer can't see priority, or for a property recorded before the agent rated priority. The project read and the property list carry priority; property events do not."""
+    priority_reason: str | None = None
+    """The agent's one sentence on what goes wrong if the property does not hold. Null whenever `priority` is null."""
 
 
 class ProjectPage(BaseModel):
@@ -274,6 +296,15 @@ class ProjectPropertyEvent(BaseModel):
     """The property that this change replaced. Set exactly when `change` is `revised` or `removed`."""
 
 
+class ProjectPropertyPage(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    properties: list[ProjectDatedProperty]
+    next_page_token: str | None = None
+    """Pass it back as `page_token`, with the same `sort` and `group_by` parameters, for the next page. Null on the last page."""
+
+
 class Project(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -288,12 +319,14 @@ class Project(BaseModel):
     blocked: bool = False
     """Whether the latest prompt finished with work left that the agent could not finish on its own, such as a decision that only the user can make or code it could not translate. The agent marked its goal `blocked`, and its last message says what remains. False until the prompt finishes (`unresolved_reason` is `incomplete`)."""
     pause_reason: str | None = None
-    """Why the prompt is paused, set while `status` is `paused`: at a credit check-in (`credit_check_in`), or because its organization is out of credits (`out_of_credits`): Harmonic's coverage for the prompt ran out, or the prompt reached a credit check-in that keep-going would refuse. An `out_of_credits` prompt keeps its work and continues with `POST /projects/{project_id}/resume` once the organization has credits."""
+    """Why the prompt is paused, set while `status` is `paused`: at a credit check-in (`credit_check_in`), or because its organization is out of credits (`out_of_credits`): Harmonic's coverage for the prompt ran out, or the prompt reached a credit check-in that keep-going would refuse. An `out_of_credits` prompt keeps its work and continues with `POST /projects/{project_id}/resume` once the organization has credits. When `out_of_credits_scope` is `member`, the project's owner is out of credits in the organization, and the prompt continues once an organization admin acts or the calendar month in UTC ends."""
+    out_of_credits_scope: str | None = None
+    """Who is out of credits while `pause_reason` is `out_of_credits`: the organization (`organization`) or the project's owner in the organization (`member`). Null otherwise."""
     credit_check_in: ProjectCreditCheckIn | None = None
     """The credit check-in the prompt is paused at. Set while `pause_reason` is `credit_check_in`, for a viewer who may see what the project spent."""
     has_files: bool
     """Whether the project has published files to download."""
     questions: list[ProjectDatedQuestion]
-    properties: list[ProjectDatedProperty]
+    properties: list[ProjectDatedProperty] | None = None
     index: int
     """The last event this snapshot reflects. Read events after it."""

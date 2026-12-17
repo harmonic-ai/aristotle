@@ -14,11 +14,11 @@ from aristotlelib.cli.api_action import (
 from aristotlelib.cli.command.properties import (
     ELLIPSIS,
     KINDS,
-    coverage_label,
     created_by_label,
     evidence_label,
     location_label,
     name_text,
+    priority_label,
     project_not_found,
     shortened_name_pattern,
     status_label,
@@ -68,12 +68,10 @@ def format_timestamp(dt: datetime) -> str:
 
 
 def format_record(declaration: Declaration) -> str:
-    """The declaration in full, its status as status_label gives it, and its coverage only where it has a figure."""
-    coverage = declaration.coverage
+    """The declaration in full, its status as status_label gives it."""
     fields = [
         ("Kind", kind_label(declaration)),
         ("Status", status_label(declaration)),
-        *([] if coverage is None else [("Coverage", f"{coverage_label(declaration)} of the source")]),
         ("Evidence", evidence_label(declaration)),
         ("Created by", created_by_label(declaration)),
         ("Created", format_timestamp(declaration.created_at)),
@@ -89,8 +87,9 @@ def format_record(declaration: Declaration) -> str:
         lines.extend(["", "Description:", f"  {declaration.description}"])
     else:
         lines.extend(["", "Description:   -"])
-    if coverage is not None and coverage.uncovered:
-        lines.extend(["", "Not covered:", f"  {coverage.uncovered}"])
+    if declaration.priority is not None:
+        rated = f"{priority_label(declaration)}. {declaration.priority_reason or ''}".rstrip()
+        lines.extend(["", "Priority:", f"  {rated}"])
     # Lean code is whitespace-sensitive and is printed verbatim.
     lines.extend(["", "Lean statement:", declaration.lean_code or "-"])
     if (

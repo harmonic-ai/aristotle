@@ -4,7 +4,7 @@ import logging
 import sys
 
 from aristotlelib.api_request import AristotleAPIError
-from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, print_json, project_from_reference
+from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, not_yours, print_json, project_from_reference
 from aristotlelib.exit_codes import EXIT_NOT_FOUND
 from aristotlelib.printable import printable
 from aristotlelib.project import Project
@@ -52,10 +52,16 @@ class DeleteAction(APIAction):
     async def run_action(self, args: argparse.Namespace) -> int | None:
         project = await project_from_reference(args.project)
         project_id = project.project_id
+        whose = ""
+        if project.read_only:
+            if not project.can_archive:
+                logging.error(not_yours(project_id, project, "delete it", admins=True))
+                return EXIT_NOT_FOUND
+            whose = f", owned by {printable(project.owner_initials or 'someone else')}"
         if not args.yes:
             name = f'"{printable(project.description)}" ({project_id})' if project.description else project_id
             sys.stderr.write(
-                f"Delete project {name}? Its runs and results go with it, and its shared link stops working. "
+                f"Delete project {name}{whose}? Its runs and results go with it, and its shared link stops working. "
                 "This can't be undone. [y/N] "
             )
             sys.stderr.flush()
@@ -71,10 +77,11 @@ class DeleteAction(APIAction):
                 logging.error(f"Project {project_id} not found, or not yours to delete.")
                 return EXIT_NOT_FOUND
             if e.status_code == 409:
-                logging.error(
-                    f"A run of project {project_id} is still going, so it can't be deleted until the run ends.\n"
-                    + shell_hint("Stop the run with", ["aristotle", "cancel", project_id])
-                )
+                going = f"A run of project {project_id} is still going, so it can't be deleted until the run ends"
+                if project.read_only:
+                    logging.error(f"{going}. Only the project's owner can stop it.")
+                else:
+                    logging.error(f"{going}.\n" + shell_hint("Stop the run with", ["aristotle", "cancel", project_id]))
                 return EXIT_NOT_FOUND
             raise
         logging.info(f"Project {project_id} deleted.")

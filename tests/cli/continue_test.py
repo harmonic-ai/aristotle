@@ -33,7 +33,15 @@ from aristotlelib.declaration import (
 from aristotlelib.project import ARCHIVE_FILES_HEADER, AgentQuestionsSetting, Project, ProjectStatus
 from aristotlelib.question import Question
 from tests.cli.conftest import LOOKUP_FAILURES, ci_setup_line, mockable_project
-from tests.conftest import BUY_CREDITS, OBJECT_REFUSALS, OUT_OF_CREDITS, SIGNUP_GRANT_PENDING, multipart_parts
+from tests.conftest import (
+    BUY_CREDITS,
+    MEMBER_BUDGET,
+    OBJECT_REFUSALS,
+    OUT_OF_CREDITS,
+    RAISE_BUDGET,
+    SIGNUP_GRANT_PENDING,
+    multipart_parts,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -75,7 +83,14 @@ async def test_continue_action_basic():
 
     args = action.parser.parse_args(["project-123", "Continue with the proof"])
 
-    mock_project = Mock(spec=Project, conversation=False, description=None, status=ProjectStatus.IDLE)
+    mock_project = Mock(
+        spec=Project,
+        conversation=False,
+        read_only=False,
+        description=None,
+        status=ProjectStatus.IDLE,
+        latest_run_status=None,
+    )
     mock_project.project_id = "project-123"
 
     mock_task = AgentTask(
@@ -118,7 +133,14 @@ async def test_continue_action_with_different_prompt():
 
     args = action.parser.parse_args(["proj-abc", "Try a different approach using induction"])
 
-    mock_project = Mock(spec=Project, conversation=False, description=None, status=ProjectStatus.IDLE)
+    mock_project = Mock(
+        spec=Project,
+        conversation=False,
+        read_only=False,
+        description=None,
+        status=ProjectStatus.IDLE,
+        latest_run_status=None,
+    )
     mock_project.project_id = "proj-abc"
     mock_project.ask = AsyncMock()
 
@@ -142,7 +164,7 @@ async def test_continue_asks_with_the_prompt_from_stdin(monkeypatch):
     action.add_action_arguments()
     stdin = Mock(isatty=Mock(return_value=False), buffer=io.BytesIO(b"Try induction on the length.\n"))
     monkeypatch.setattr(sys, "stdin", stdin)
-    project = Mock(spec=Project, conversation=False, status=ProjectStatus.IDLE)
+    project = Mock(spec=Project, conversation=False, read_only=False, status=ProjectStatus.IDLE, latest_run_status=None)
     project.project_id = "proj-abc"
     project.ask = AsyncMock()
 
@@ -264,7 +286,14 @@ async def test_continue_wait_exits_on_how_the_task_ended(status: TaskStatus, cod
         mock_task.status = status
 
     mock_task.wait_for_completion = AsyncMock(side_effect=run_to)
-    mock_project = Mock(spec=Project, conversation=False, description=None)
+    mock_project = Mock(
+        spec=Project,
+        conversation=False,
+        read_only=False,
+        description=None,
+        status=ProjectStatus.IDLE,
+        latest_run_status=None,
+    )
     mock_project.ask = AsyncMock(return_value=mock_task)
 
     with patch("aristotlelib.cli.command.continue_.Project.from_id", return_value=mock_project):
@@ -280,7 +309,14 @@ async def test_continue_without_wait_exits_0_whatever_the_task_status():
 
     mock_task = Mock(spec=AgentTask, agent_task_id="task-456", project_id="project-123")
     mock_task.status = TaskStatus.QUEUED
-    mock_project = Mock(spec=Project, conversation=False, description=None, status=ProjectStatus.IDLE)
+    mock_project = Mock(
+        spec=Project,
+        conversation=False,
+        read_only=False,
+        description=None,
+        status=ProjectStatus.IDLE,
+        latest_run_status=None,
+    )
     mock_project.ask = AsyncMock(return_value=mock_task)
 
     with patch("aristotlelib.cli.command.continue_.Project.from_id", return_value=mock_project):
@@ -400,7 +436,7 @@ async def test_a_files_name_that_can_go_up_is_not_refused_whatever_the_locale(
     (tmp_path / name).write_text("theorem t : True := trivial\n")
     as_decoded = tmp_path / as_decoded
     monkeypatch.setattr("aristotlelib.local_file_utils.sys.getfilesystemencoding", lambda: encoding)
-    project = Mock(status=ProjectStatus.IDLE, project_id="project-123", conversation=False)
+    project = Mock(status=ProjectStatus.IDLE, project_id="project-123", conversation=False, read_only=False)
     project.ask = AsyncMock(return_value=Mock(spec=AgentTask, agent_task_id="task-456", project_id="project-123"))
 
     with patch("aristotlelib.cli.command.continue_.Project.from_id", return_value=project):
@@ -806,7 +842,14 @@ async def test_non_interactive_continue_stops_for_questions_and_exits_10(propert
         created_at=datetime(2026, 9, 1, 12, 1),
         updated_at=datetime(2026, 9, 1, 12, 1),
     )
-    mock_project = Mock(spec=Project, conversation=False, description=None)
+    mock_project = Mock(
+        spec=Project,
+        conversation=False,
+        read_only=False,
+        description=None,
+        status=ProjectStatus.IDLE,
+        latest_run_status=None,
+    )
     mock_project.ask = AsyncMock(return_value=task)
 
     with (
@@ -1021,9 +1064,10 @@ def test_a_continue_refused_for_too_many_runs_exits_6_and_says_the_prompt_was_no
     ("detail", "status", "reason", "code"),
     [
         (OUT_OF_CREDITS, 402, f"{OUT_OF_CREDITS['message']} {BUY_CREDITS}", 6),
+        (MEMBER_BUDGET, 402, f"{MEMBER_BUDGET['message']} {RAISE_BUDGET}", 6),
         (SIGNUP_GRANT_PENDING, 409, SIGNUP_GRANT_PENDING["message"], 3),
     ],
-    ids=["out of credits", "still setting up"],
+    ids=["out of credits", "a member's monthly budget", "still setting up"],
 )
 @pytest.mark.parametrize("flags", [["--json"], []], ids=["--json", "text"])
 def test_a_continue_billing_refuses_says_the_prompt_was_not_sent(
@@ -1163,7 +1207,7 @@ async def test_no_questions_holds_for_a_waited_continue_too():
     action = ContinueAction(parser.add_subparsers())
     action.add_action_arguments()
     task = _queued_task()
-    mock_project = Mock(spec=Project, conversation=False, description=None)
+    mock_project = Mock(spec=Project, conversation=False, read_only=False, description=None, latest_run_status=None)
     mock_project.status = ProjectStatus.IDLE
     mock_project.ask = AsyncMock(return_value=task)
 
@@ -1180,7 +1224,7 @@ async def test_no_questions_on_a_running_project_warns_that_the_running_task_kee
     parser = argparse.ArgumentParser()
     action = ContinueAction(parser.add_subparsers())
     action.add_action_arguments()
-    mock_project = Mock(spec=Project, conversation=False, description=None)
+    mock_project = Mock(spec=Project, conversation=False, read_only=False, description=None)
     mock_project.status = ProjectStatus.RUNNING
     mock_project.ask = AsyncMock(return_value=_queued_task())
 
@@ -2307,3 +2351,31 @@ def test_a_folder_with_nothing_to_upload_exits_2_with_nothing_sent(tmp_path, api
 
     assert [request.method for request in requests] == ["GET"]
     assert caplog.messages[-1] == f"Nothing to upload: {tmp_path / 'empty'} is empty."
+
+
+@pytest.mark.parametrize("conversation", [False, True], ids=["tasks", "conversation"])
+async def test_continue_refuses_a_teammates_project_before_sending_anything(conversation, caplog, capsys):
+    project_id = "9be41d07-6c2a-4f3e-b5d6-1a8c7e9f2b40"
+    fetched = mockable_project(project_id, description="fifo")
+    fetched.read_only = True
+    fetched.owner_initials = "AL"
+    fetched.conversation = conversation
+    fetched.ask = AsyncMock()
+    action = ContinueAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    args = action.parser.parse_args([project_id, "Prove it", "--json"])
+    action.preflight(args)
+
+    with (
+        patch("aristotlelib.cli.command.continue_.Project.from_id", AsyncMock(return_value=fetched)),
+        patch("aristotlelib.cli.command.continue_.conversation.send", AsyncMock()) as send,
+    ):
+        assert await action.run_action(args) == 4
+
+    fetched.ask.assert_not_awaited()
+    send.assert_not_awaited()
+    assert caplog.messages == [
+        f"You can read project {project_id} (AL's), but only its owner can send it a prompt, with a key "
+        "from its organization."
+    ]
+    assert capsys.readouterr().out == ""

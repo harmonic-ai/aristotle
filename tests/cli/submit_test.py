@@ -47,9 +47,11 @@ from tests.conftest import (
     BILLING_UNAVAILABLE,
     BUY_CREDITS,
     FAKE_KEY,
+    MEMBER_BUDGET,
     NAMED_ORGANIZATION,
     NEVER_READ,
     OUT_OF_CREDITS,
+    RAISE_BUDGET,
     SIGNUP_GRANT_PENDING,
     UNREACHABLE_HOST,
     WILDCARD_FOLDERS,
@@ -2119,6 +2121,12 @@ NO_PROJECT = "No project was created, so it is safe to submit it again."
             6,
         ),
         (
+            httpx.Response(402, json={"detail": MEMBER_BUDGET}),
+            1,
+            f"{MEMBER_BUDGET['message']} {RAISE_BUDGET} {NO_RUN}",
+            6,
+        ),
+        (
             httpx.Response(409, json={"detail": SIGNUP_GRANT_PENDING}),
             1,
             f"{SIGNUP_GRANT_PENDING['message']} {NO_RUN}",
@@ -2132,7 +2140,13 @@ NO_PROJECT = "No project was created, so it is safe to submit it again."
             3,
         ),
     ],
-    ids=["out of credits", "out of credits, organization named", "still setting up", "credits unreadable"],
+    ids=[
+        "out of credits",
+        "out of credits, organization named",
+        "a member's monthly budget",
+        "still setting up",
+        "credits unreadable",
+    ],
 )
 @pytest.mark.parametrize("flags", [["--json"], ["--non-interactive"], []], ids=["--json", "--non-interactive", "text"])
 @pytest.mark.usefixtures("frozen_api_clock")
@@ -3602,9 +3616,16 @@ def test_a_dry_run_of_a_folder_with_no_block_lists_its_files(tmp_path, monkeypat
     assert result["block"] is None
 
 
+@pytest.mark.parametrize(
+    "manifest",
+    ["{not json", "[]", '{"packages": null}', '{"packages": ["std"]}'],
+    ids=["not JSON", "a list", "no package list", "packages of another kind"],
+)
 @pytest.mark.parametrize("dry_run", [True, False], ids=["--dry-run", "run"])
-def test_a_lake_manifest_that_cant_be_read_is_warned_of_once(tmp_path, monkeypatch, caplog, dry_run: bool):
-    _write(tmp_path / "lake-manifest.json", "{not json")
+def test_a_lake_manifest_that_cant_be_read_is_warned_of_once(
+    tmp_path, monkeypatch, caplog, dry_run: bool, manifest: str
+):
+    _write(tmp_path / "lake-manifest.json", manifest)
     _write(tmp_path / "notes.txt", "x")
 
     code, _, _ = _run_submit(

@@ -11,7 +11,7 @@ import pytest
 
 from aristotlelib import api_request
 from aristotlelib.agent_task import AgentTask, TaskStatus
-from aristotlelib.api_request import AristotleAPIError, AristotleOutcomeUnknownError
+from aristotlelib.api_request import AristotleAPIError, AristotleNotFoundError, AristotleOutcomeUnknownError
 from aristotlelib.cli.command.questions import QuestionsAction
 from aristotlelib.cli.controller import main
 from aristotlelib.cli.question_flow import DEFAULT_DEADLINE_SECONDS, FlowResult
@@ -69,7 +69,7 @@ def _latest_task() -> AgentTask:
 
 
 def _project_with(task: AgentTask) -> Mock:
-    mock_project = Mock(spec=Project, conversation=False)
+    mock_project = Mock(spec=Project, conversation=False, read_only=False, owner=None, owner_initials=None)
     mock_project.project_id = "project-123"
     mock_project.get_tasks = AsyncMock(return_value=([task], None))
     return mock_project
@@ -244,7 +244,7 @@ async def test_questions_task_accepts_the_project_id_in_another_case_or_without_
 
 async def test_questions_no_tasks_with_json_prints_no_questions(capsys):
     action = _action()
-    mock_project = Mock(spec=Project, conversation=False)
+    mock_project = Mock(spec=Project, conversation=False, read_only=False)
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
     with patch("aristotlelib.cli.command.questions.Project.from_id", return_value=mock_project):
@@ -257,7 +257,7 @@ async def test_questions_no_tasks(caplog):
     action = _action()
     args = action.parser.parse_args(["project-empty"])
 
-    mock_project = Mock(spec=Project, conversation=False)
+    mock_project = Mock(spec=Project, conversation=False, read_only=False)
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
     with (
@@ -535,7 +535,10 @@ async def test_questions_on_someone_elses_project_are_not_offered(caplog):
         await action.run_action(action.parser.parse_args(["project-123"]))
 
     flow.assert_not_called()
-    assert "Only the project's owner can answer these." in caplog.text
+    assert (
+        "You can read project project-123, but only its owner can answer its questions, "
+        "with a key from its organization." in caplog.messages
+    )
 
 
 async def _answer(argv: list[str], task: AgentTask, questions: list[Question], answer: AsyncMock | None = None):
@@ -677,7 +680,68 @@ async def test_answers_to_an_ended_run_or_someone_elses_project_are_not_sent(cap
     answer_shared.assert_not_awaited()
     assert caplog.messages == [
         "The run has ended, so no answer can reach Aristotle now. Nothing was sent.",
-        "Only the project's owner can answer these. Nothing was sent.",
+        "You can read project project-123, but only its owner can answer its questions, "
+        "with a key from its organization. Nothing was sent.",
+    ]
+
+
+async def test_answers_to_a_teammates_project_with_no_task_say_whose_it_is_without_reading_its_tasks(caplog):
+    action = _action()
+    teammates = Mock(spec=Project, project_id="project-123", conversation=False, read_only=True, owner_initials="AL")
+    teammates.get_tasks = AsyncMock(return_value=([], None))
+
+    with (
+        patch("aristotlelib.cli.command.questions.Project.from_id", AsyncMock(return_value=teammates)),
+        patch.object(Question, "answer", AsyncMock()) as answer,
+    ):
+        args = action.parser.parse_args(["project-123", "--answer", "q-1=yes"])
+        assert action.preflight(args) is None
+        assert await action.run_action(args) == 4
+
+    teammates.get_tasks.assert_not_awaited()
+    answer.assert_not_awaited()
+    assert caplog.messages == [
+        "You can read project project-123 (AL's), but only its owner can answer its questions, with a key from its "
+        "organization. Nothing was sent."
+    ]
+
+
+@pytest.mark.parametrize("answer", ["q-1=yes", "q-9=no"], ids=["a question of the task", "no question of it"])
+@pytest.mark.parametrize(
+    ("outcome", "whose"),
+    [
+        (Mock(spec=Project, read_only=True, owner_initials="AL"), " (AL's)"),
+        (AristotleNotFoundError("project", "project-123", 403), ""),
+    ],
+    ids=["read", "can't be read"],
+)
+async def test_answers_to_someone_elses_task_given_by_id_name_its_owner_before_its_questions_are_read(
+    outcome, whose, answer, caplog
+):
+    action = _action()
+    task = _latest_task()
+    task.read_only = True
+    read = AsyncMock(side_effect=outcome) if isinstance(outcome, Exception) else AsyncMock(return_value=outcome)
+
+    with (
+        patch("aristotlelib.cli.command.questions.AgentTask.from_id", return_value=task),
+        patch.object(Project, "from_id", read),
+        patch(
+            "aristotlelib.cli.command.questions.Question.list_for_task", new=AsyncMock(return_value=[_question(1)])
+        ) as listed,
+        patch.object(Question, "answer", AsyncMock()) as sent,
+        _never_prompt(),
+    ):
+        args = action.parser.parse_args(["project-123", "--task", "task-456", "--answer", answer])
+        assert action.preflight(args) is None
+        assert await action.run_action(args) == 4
+
+    listed.assert_not_awaited()
+    sent.assert_not_awaited()
+    read.assert_awaited_once_with("project-123")
+    assert caplog.messages == [
+        f"You can read project project-123{whose}, but only its owner can answer its questions, with a key from its "
+        "organization. Nothing was sent."
     ]
 
 
@@ -797,7 +861,7 @@ def test_a_listing_whose_lookup_failed_sends_nothing_to_report(api_server, caplo
 
 async def test_answer_on_a_project_without_tasks_exits_4():
     action = _action()
-    mock_project = Mock(spec=Project, conversation=False)
+    mock_project = Mock(spec=Project, conversation=False, read_only=False)
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
     with patch("aristotlelib.cli.command.questions.Project.from_id", return_value=mock_project):
@@ -843,3 +907,69 @@ async def test_questions_json_gives_each_ones_state_as_the_table_does(status, op
         await action.run_action(action.parser.parse_args(["project-123", "--json"]))
 
     assert [item["state"] for item in json.loads(capsys.readouterr().out)["questions"]] == [open_state, "ANSWERED"]
+
+
+def _teammates_conversation() -> Project:
+    """A conversation project of the caller's organization that is someone else's."""
+    return Project(
+        project_id="project-123",
+        status=ProjectStatus.RUNNING,
+        created_at=datetime(2024, 1, 1),
+        last_updated=datetime(2024, 1, 1),
+        description="fifo",
+        has_input=True,
+        has_files=False,
+        read_only=True,
+        owner_initials="AL",
+        conversation=True,
+    )
+
+
+@pytest.mark.parametrize("terminal", [True, False], ids=["at a terminal", "piped"])
+async def test_a_teammates_conversation_offers_no_answer_and_says_whose_it_is(terminal, caplog):
+    """A conversation's work reads as a task of the caller's, so its project says whose it is."""
+    pending = _question(1)
+    pending._run_live = True
+    action = _action()
+
+    with (
+        patch("aristotlelib.cli.command.questions.Project.from_id", AsyncMock(return_value=_teammates_conversation())),
+        patch(
+            "aristotlelib.cli.command.questions.conversation.read", AsyncMock(return_value=(_latest_task(), [pending]))
+        ),
+        patch("aristotlelib.cli.command.questions.can_prompt", return_value=terminal),
+        _never_prompt(),
+        patch("aristotlelib.cli.command.questions.run_question_flow", new=AsyncMock()) as flow,
+        caplog.at_level(logging.INFO),
+    ):
+        assert await action.run_action(action.parser.parse_args(["project-123"])) is None
+
+    flow.assert_not_called()
+    assert caplog.messages[-1] == (
+        "You can read project project-123 (AL's), but only its owner can answer its questions, with a key from its "
+        "organization."
+    )
+
+
+async def test_answers_to_a_teammates_conversation_are_not_sent_and_say_whose_it_is(caplog):
+    """A conversation's work reads as a task of the caller's, so its project says whose it is."""
+    teammates = _teammates_conversation()
+    pending = _question(1)
+    pending._run_live = True
+    action = _action()
+
+    with (
+        patch("aristotlelib.cli.command.questions.Project.from_id", AsyncMock(return_value=teammates)),
+        patch(
+            "aristotlelib.cli.command.questions.conversation.read", AsyncMock(return_value=(_latest_task(), [pending]))
+        ) as read,
+        patch.object(Question, "answer", AsyncMock()) as answer,
+    ):
+        assert await action.run_action(action.parser.parse_args(["project-123", "--answer", "q-1=yes"])) == 4
+
+    read.assert_not_awaited()
+    answer.assert_not_awaited()
+    assert caplog.messages == [
+        "You can read project project-123 (AL's), but only its owner can answer its questions, with a key "
+        "from its organization. Nothing was sent."
+    ]

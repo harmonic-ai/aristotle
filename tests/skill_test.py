@@ -13,7 +13,7 @@ import httpx
 import pytest
 from packaging.version import Version
 
-from aristotlelib import api_request
+from aristotlelib import api_request, endpoints
 from aristotlelib._vendor import tomli
 from aristotlelib.cli.controller import action_classes
 
@@ -146,6 +146,24 @@ def test_the_marketplace_plugin_installs_the_skill_from_this_repository():
         "url": MIRROR + ".git",
     }
     assert [(REPO / skill).resolve() for skill in plugin["skills"]] == [SKILL_DIR]
+
+
+def test_the_plugin_connects_the_hosted_mcp_server_with_its_own_sign_in():
+    """No headers, so Claude Code offers the server's own sign-in, and a plain URL, which Codex uses as written."""
+    assert _plugin()["mcpServers"] == {"aristotle": {"type": "http", "url": f"{endpoints.WEB_URL}/mcp"}}
+
+
+def test_the_skill_names_the_plugins_mcp_server_as_claude_code_and_codex_list_it():
+    plugin = _plugin()
+    (server,) = plugin["mcpServers"]
+    text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
+    names = [
+        f"`plugin:{plugin['name']}:{server}`",
+        f"`mcp__plugin_{plugin['name']}_{server}__start_run`",
+        f"`codex mcp login {server}`",
+    ]
+
+    assert [name for name in names if name not in text] == []
 
 
 def test_the_plugin_installs_the_skill_from_this_versions_release():

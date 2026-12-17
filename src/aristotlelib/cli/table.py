@@ -3,7 +3,6 @@
 import os
 import shutil
 import sys
-import unicodedata
 from collections.abc import Collection, Iterable, Sequence
 
 from aristotlelib.printable import escape_controls, print_line
@@ -99,26 +98,16 @@ def fit_widths(widths: Sequence[int], cuttable: Collection[int], columns: int | 
     return fitted
 
 
-def display_width(text: str) -> int:
-    """The terminal columns ``text`` takes: none for a nonspacing, enclosing or format character, two for a wide or
-    full-width one, else one."""
-    return sum(
-        0 if unicodedata.category(c) in ("Mn", "Me", "Cf") else 2 if unicodedata.east_asian_width(c) in "WF" else 1
-        for c in text
-    )
-
-
-def row_text(cells: Sequence[str], widths: Sequence[int]) -> str:
-    """``cells`` as print_rows() prints them, in columns ``widths`` characters wide."""
+def _joined(cells: Sequence[str], widths: Sequence[int]) -> str:
     return " ".join(f"{cell:<{width}}" for cell, width in zip(cells, widths)).rstrip()
 
 
 def print_rows(headers: Sequence[str], rows: Iterable[Sequence[str]], widths: Sequence[int]) -> None:
     """Print ``rows`` under ``headers`` and a rule, in columns ``widths`` wide; a longer value runs on."""
-    print(row_text(headers, widths))
+    print(_joined(headers, widths))
     print("-" * (sum(widths) + len(widths) - 1))
     for row in rows:
-        print_line(row_text(row, widths))
+        print_line(_joined(row, widths))
 
 
 def print_table(headers: Sequence[str], rows: Sequence[Sequence[str]], cuttable: Collection[int]) -> None:

@@ -9,7 +9,9 @@ from aristotlelib.cli.api_action import (
     PROJECT_REFERENCE_HELP,
     APIAction,
     exit_code_for,
+    not_yours,
     print_json,
+    read_project_quietly,
     task_from_reference,
 )
 from aristotlelib.cli.question_flow import DEFAULT_DEADLINE_SECONDS, can_prompt, read_stdin_line, run_question_flow
@@ -30,6 +32,15 @@ def answer_argument(value: str) -> tuple[str, str]:
     if not answer.strip():
         raise argparse.ArgumentTypeError(f"the answer to {question_id.strip()} is empty")
     return question_id.strip(), answer.strip()
+
+
+async def _not_yours(task: AgentTask, project: Project | None) -> str | None:
+    """Why the caller can't answer ``task``'s questions, as not_yours() says, when it or its ``project`` is someone
+    else's, reading the project to name its owner where ``project`` is None; None when it's theirs."""
+    if not task.read_only and (project is None or not project.read_only):
+        return None
+    whose = project if project is not None else await read_project_quietly(task.project_id)
+    return not_yours(task.project_id, whose, "answer its questions")
 
 
 def _unanswered(count: int) -> str:
@@ -90,12 +101,18 @@ class QuestionsAction(APIAction):
                 args.task_id = None
             if args.task_id is None and project is None:
                 project = await Project.from_id(args.project_id)
+            if args.answer and project is not None and project.read_only:
+                logging.error(f"{not_yours(args.project_id, project, 'answer its questions')} Nothing was sent.")
+                return EXIT_NOT_FOUND
             if project is not None and project.conversation:
-                task, questions = await conversation.read(args.project_id)
+                task, questions = await conversation.read(args.project_id, project.read_only)
             else:
                 task = await self._find_task(args, project)
                 if task is None:
                     return EXIT_NOT_FOUND if args.answer else None
+                if args.answer and (refusal := await _not_yours(task, project)) is not None:
+                    logging.error(f"{refusal} Nothing was sent.")
+                    return EXIT_NOT_FOUND
 
                 # As on the web, an open question is awaiting an answer only while its run is live.
                 questions = await Question.list_for_task(task.agent_task_id, run_live=task.live)
@@ -124,8 +141,8 @@ class QuestionsAction(APIAction):
         if not live:
             logging.info("The run has ended, so no answer can reach Aristotle now.")
             return None
-        if task.read_only:
-            logging.info("Only the project's owner can answer these.")
+        if (refusal := await _not_yours(task, project)) is not None:
+            logging.info(refusal)
             return None
 
         count = len(pending)
@@ -182,9 +199,6 @@ class QuestionsAction(APIAction):
             return EXIT_NOT_FOUND
         if not task.live:
             logging.error("The run has ended, so no answer can reach Aristotle now. Nothing was sent.")
-            return EXIT_NOT_FOUND
-        if task.read_only:
-            logging.error("Only the project's owner can answer these. Nothing was sent.")
             return EXIT_NOT_FOUND
         closed = [question_id for question_id in ids if not by_id[question_id].pending]
         if closed:

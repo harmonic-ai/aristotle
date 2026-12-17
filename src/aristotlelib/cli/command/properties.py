@@ -17,10 +17,8 @@ from aristotlelib.cli.table import (
     ELLIPSIS,
     LEAST_WIDTH,
     cell_text,
-    display_width,
     fit_widths,
     print_rows,
-    row_text,
     terminal_width,
     unfit_width,
 )
@@ -53,8 +51,34 @@ LISTED_STATUS_CHOICES = [
 STATUS_CHOICES = [*LISTED_STATUS_CHOICES, "NOT_VERIFIED"]
 KINDS = {"property": DeclarationType.PROPERTY, "definition": DeclarationType.DEFINITION}
 CREATED_BY = {"you": DeclarationSource.USER, "aristotle": DeclarationSource.AGENT, "all": None}
-# (sort key, reverse): timestamps newest first, names A to Z.
+#: Each priority Aristotle rates, highest first, as the web app words it.
+PRIORITY_LABELS = {"high": "High", "medium": "Medium", "low": "Low"}
+#: Within a priority, --sort priority lists the refuted first, then the proved, unresolved and in progress, as the web
+#: app does.
+PRIORITY_OUTCOMES = [
+    DeclarationStatus.REFUTED,
+    DeclarationStatus.PROVED,
+    DeclarationStatus.FAILED,
+    DeclarationStatus.IN_PROGRESS,
+]
+
+
+def priority_rank(declaration: Declaration) -> tuple[int, int, str]:
+    """Where --sort priority lists ``declaration``: high to low, then a priority this version doesn't know, then the
+    unrated, each by outcome, then by name."""
+    levels = list(PRIORITY_LABELS)
+    if declaration.priority is None:
+        level = len(levels) + 1
+    else:
+        level = levels.index(declaration.priority) if declaration.priority in levels else len(levels)
+    status = declaration.status
+    outcome = PRIORITY_OUTCOMES.index(status) if status in PRIORITY_OUTCOMES else len(PRIORITY_OUTCOMES)
+    return level, outcome, declaration.name.casefold()
+
+
+# (sort key, reverse): priorities highest first, timestamps newest first, names A to Z.
 SORT_KEYS: dict[str, tuple[Callable[[Declaration], Any], bool]] = {
+    "priority": (priority_rank, False),
     "updated": (lambda d: d.last_updated, True),
     "created": (lambda d: d.created_at, True),
     "name": (lambda d: d.name.casefold(), False),
@@ -104,6 +128,13 @@ def status_label(declaration: Declaration, short: bool = False) -> str:
     return label
 
 
+def priority_label(declaration: Declaration) -> str:
+    """The priority Aristotle rated, as the web app words it; "-" where it rated none."""
+    if declaration.priority is None:
+        return "-"
+    return PRIORITY_LABELS.get(declaration.priority) or cell_text(declaration.priority)
+
+
 def evidence_label(declaration: Declaration) -> str:
     """The reported evidence kind for a refuted property; a dash otherwise."""
     if (
@@ -113,15 +144,6 @@ def evidence_label(declaration: Declaration) -> str:
     ):
         return declaration.evidence.name
     return "-"
-
-
-def coverage_label(declaration: Declaration) -> str:
-    """The share of the design its proofs use, as ``85.4%``, or ``at most 85.4%`` where the actual share may be lower;
-    "-" without a figure."""
-    if declaration.coverage is None:
-        return "-"
-    shown = f"{declaration.coverage.percentage:g}%"
-    return f"at most {shown}" if declaration.coverage.possibly_lower else shown
 
 
 def location_label(declaration: Declaration) -> str:
@@ -245,13 +267,11 @@ def fitted_names(names: list[str], width: int) -> list[str]:
 
 
 class Layout(NamedTuple):
-    """A table as print_rows() prints it: its names and locations as shown, its columns' widths, and whether its rows
-    fit the terminal."""
+    """A table as print_rows() prints it: its names and locations as shown, and its columns' widths."""
 
     names: list[str]
     locations: list[str]
     widths: list[int]
-    fits: bool
 
 
 def table_layout(headers: Sequence[str], values: Sequence[list[str]], columns: int | None) -> Layout:
@@ -262,18 +282,17 @@ def table_layout(headers: Sequence[str], values: Sequence[list[str]], columns: i
     natural = [max(len(header), *map(len, column)) for header, column in zip(headers, values)]
     widths = fit_widths(natural, cuttable={0, last}, columns=columns)
     if columns is None:
-        return Layout(names, locations, widths, fits=True)
+        return Layout(names, locations, widths)
     # The name column takes what the names need once each is told apart, and the locations fit what's left. A table
     # that can't fit with names in full first tries them at the floor, where a namespace cut may need less.
     unfit = sum(widths) + len(widths) > columns
     shown = fitted_names(names, min(widths[0], LEAST_WIDTH) if unfit else widths[0])
     widths = fit_widths([max(len(headers[0]), *map(len, shown)), *natural[1:]], cuttable={last}, columns=columns)
-    fits = sum(widths) + len(widths) <= columns
-    if not fits:
+    if sum(widths) + len(widths) > columns:
         # Rows that wrap anyway keep as much of each name as of each location.
         shown = fitted_names(names, max(widths[0], unfit_width(natural[0])))
         widths[0] = max(len(headers[0]), *map(len, shown))
-    return Layout(shown, [shown_location(location, widths[last]) for location in locations], widths, fits)
+    return Layout(shown, [shown_location(location, widths[last]) for location in locations], widths)
 
 
 def _statuses(args: argparse.Namespace) -> set[DeclarationStatus]:
@@ -290,7 +309,10 @@ class PropertiesAction(APIAction):
 
     @property
     def description(self) -> str:
-        return "List what a project proves: its properties, most recently updated first."
+        return (
+            "List what a project proves: its properties, highest priority first where Aristotle rated them, else most "
+            "recently updated first."
+        )
 
     @classmethod
     def priority(cls) -> int:
@@ -328,8 +350,7 @@ class PropertiesAction(APIAction):
         self.parser.add_argument(
             "--sort",
             choices=list(SORT_KEYS),
-            default="updated",
-            help="Sort by update, creation or name (default: updated).",
+            help="Order (default: priority where rated, else updated).",
         )
         self.parser.add_argument(
             "--created-by",
@@ -356,7 +377,6 @@ class PropertiesAction(APIAction):
         kind = KINDS[args.kind]
         statuses = _statuses(args)
         source = CREATED_BY[args.created_by]
-        sort_key, newest_first = SORT_KEYS[args.sort]
         limit = DEFAULT_LIMIT if args.limit is None else args.limit
 
         project = await project_from_reference(args.project_id)
@@ -372,6 +392,10 @@ class PropertiesAction(APIAction):
         matches = [
             d for d in everything if (not statuses or d.status in statuses) and (source is None or d.source == source)
         ]
+        # As the web app orders them: by priority wherever Aristotle rated one, whatever the filters list. The
+        # PRIORITY column follows, so the order explains itself even when every listed row is unrated.
+        rated = any(d.priority is not None for d in everything)
+        sort_key, newest_first = SORT_KEYS[args.sort or ("priority" if rated else "updated")]
         matches.sort(key=sort_key, reverse=newest_first)
         # JSON prints every match unless --limit was given; the "more not shown" note on stderr is invisible to a
         # pipeline.
@@ -388,25 +412,19 @@ class PropertiesAction(APIAction):
             logging.info(f"No {noun} found.")
             return
         else:
-            shortened, left_out = self._print_table(declarations)
-            if shortened:
+            if self._print_table(declarations, rated):
                 logging.info(
                     "\nSome names are shortened to fit the terminal. `aristotle property` takes them as shown, and "
                     "piped output and --json print them in full."
-                )
-            if left_out:
-                logging.info(
-                    "\nThe terminal is too narrow for the COVERAGE column. A wider one shows it, as do "
-                    "`aristotle property`, piped output and --json."
                 )
 
         if hidden:
             logging.info(f"\n{hidden} more not shown. Raise --limit to see more.")
 
     @staticmethod
-    def _print_table(declarations: list[Declaration]) -> tuple[bool, bool]:
-        """Print the table; return whether a name was shortened to fit the terminal, and whether the coverage column was
-        left out for want of room."""
+    def _print_table(declarations: list[Declaration], rated: bool) -> bool:
+        """Print the table, with a PRIORITY column when ``rated``, as when Aristotle rated any of the project's
+        properties; return whether a name was shortened to fit the terminal."""
         names = [name_text(declaration.name) for declaration in declarations]
         statuses = [status_label(declaration, short=True) for declaration in declarations]
         evidence = [evidence_label(declaration) for declaration in declarations]
@@ -415,24 +433,10 @@ class PropertiesAction(APIAction):
         locations = [cell_text(location_label(declaration)) for declaration in declarations]
         headers = ["NAME", "STATUS", "EVIDENCE", "CREATED BY", "UPDATED", "LOCATION"]
         values = [names, statuses, evidence, authors, updated, locations]
-        columns = terminal_width()
-        layout = table_layout(headers, values, columns)
-        left_out = False
-        # Only when a listed property has a figure, as most projects measure none.
-        if any(declaration.coverage is not None for declaration in declarations):
-            covered_headers = [*headers[:2], "COVERAGE", *headers[2:]]
-            covered_values = [*values[:2], [coverage_label(declaration) for declaration in declarations], *values[2:]]
-            with_figures = table_layout(covered_headers, covered_values, columns)
-            rows = [covered_headers, *zip(with_figures.names, *covered_values[1:-1], with_figures.locations)]
-            # As the terminal shows them, where a wide character takes two of its columns.
-            rows_fit = columns is None or all(
-                display_width(row_text(row, with_figures.widths)) < columns for row in rows
-            )
-            # Beside the status, where the whole table fits with it and it shortens no name or location.
-            shown_alike = (with_figures.names, with_figures.locations) == (layout.names, layout.locations)
-            if with_figures.fits and rows_fit and shown_alike:
-                headers, values, layout = covered_headers, covered_values, with_figures
-            else:
-                left_out = True
+        # Only where Aristotle rated one, so a project without priorities lists as it did.
+        if rated:
+            headers.insert(1, "PRIORITY")
+            values.insert(1, [priority_label(declaration) for declaration in declarations])
+        layout = table_layout(headers, values, terminal_width())
         print_rows(headers, zip(layout.names, *values[1:-1], layout.locations), layout.widths)
-        return layout.names != names, left_out
+        return layout.names != names

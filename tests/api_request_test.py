@@ -44,10 +44,12 @@ from tests.conftest import (
     BILLING_UNAVAILABLE,
     BUY_CREDITS,
     FAKE_KEY,
+    MEMBER_BUDGET,
     NAMED_ORGANIZATION,
     OBJECT_REFUSALS,
     OUT_OF_CREDITS,
     PADDED_KEYS,
+    RAISE_BUDGET,
     REFUSED_KEYS,
     SIGNUP_GRANT_PENDING,
     fast_api_clock,
@@ -2062,23 +2064,18 @@ async def test_a_key_holding_a_ci_log_command_is_redacted_before_the_command_is_
 @pytest.mark.parametrize(
     ("key", "near_miss"),
     [
-        ("fake-" + "\\" * 26 + "x", "fake-" + "\\\\" * 26 + "y"),
-        ("fake-" + "\\'" * 24 + "x", "fake-" + "\\\\'" * 24 + "y"),
+        ("fake-" + "\\" * 28 + "x", "fake-" + "\\\\" * 28 + "y"),
+        ("fake-" + "\\'" * 28 + "x", "fake-" + "\\\\'" * 28 + "y"),
     ],
     ids=["a run of backslashes", "backslashes and quotes in turn"],
 )
-async def test_a_text_that_nearly_holds_a_key_whose_escapes_could_overlap_is_scanned_without_backtracking(
-    key, near_miss, api_server, monkeypatch
-):
-    api_server(httpx.Response(400, text=f"Bad key: {near_miss}"))
-    monkeypatch.setattr(api_request, "API_KEY", key)
-    started = time.perf_counter()
+def test_a_text_that_nearly_holds_a_key_whose_escapes_could_overlap_is_scanned_without_backtracking(key, near_miss):
+    text = f"Bad key: {near_miss}"
+    # This thread's CPU time, which a busy runner doesn't stretch; reading each escape two ways would take 2**28 tries.
+    started = time.thread_time()
 
-    async with AristotleRequestClient() as client:
-        with pytest.raises(AristotleAPIError):
-            await client.get("/project")
-
-    assert time.perf_counter() - started < 1
+    assert api_request._without_sent(text, key) == text
+    assert time.thread_time() - started < 1
 
 
 async def _get(path: str) -> None:
@@ -3314,6 +3311,53 @@ async def test_a_refusal_for_credits_takes_a_link_only_on_the_configured_web_add
             await client.post("/project", idempotency_key="k-1")
 
     assert str(info.value) == f"{OUT_OF_CREDITS['message']} {pointer}"
+
+
+@pytest.mark.parametrize(
+    ("detail", "error"),
+    [
+        (MEMBER_BUDGET, f"{MEMBER_BUDGET['message']} {RAISE_BUDGET}"),
+        ({**MEMBER_BUDGET, "message": "You are out of credits"}, f"You are out of credits. {RAISE_BUDGET}"),
+        ({**MEMBER_BUDGET, "message": " "}, RAISE_BUDGET),
+        ({key: value for key, value in MEMBER_BUDGET.items() if key != "message"}, RAISE_BUDGET),
+        ({**MEMBER_BUDGET, **NAMED_ORGANIZATION}, f"{MEMBER_BUDGET['message']} {RAISE_BUDGET}"),
+    ],
+    ids=["Aristotle's", "no full stop", "blank message", "no message", "billing page named"],
+)
+async def test_a_refusal_at_a_members_monthly_budget_says_an_admin_can_raise_it_not_to_buy_credits(
+    detail, error, api_server
+):
+    requests = api_server(httpx.Response(402, json={"detail": detail}))
+
+    async with AristotleRequestClient() as client:
+        with pytest.raises(AristotleNotProcessedError) as info:
+            await client.post("/project", idempotency_key="k-1")
+
+    assert (str(info.value), info.value.status_code, info.value.error_code) == (error, 402, "OUT_OF_CREDITS")
+    assert len(requests) == 1
+
+
+async def test_a_refusal_at_a_members_monthly_budget_of_a_request_safe_to_repeat_is_not_sent_again(api_server):
+    requests = api_server(httpx.Response(402, json={"detail": MEMBER_BUDGET}))
+
+    async with AristotleRequestClient() as client:
+        with pytest.raises(AristotleAPIError) as info:
+            await client.post("/projects/p-1/messages", idempotent=True)
+
+    assert type(info.value) is AristotleAPIError
+    assert (str(info.value), info.value.status_code) == (f"{MEMBER_BUDGET['message']} {RAISE_BUDGET}", 402)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("scope", ["organization", "team"], ids=["organization", "a scope this version doesn't know"])
+async def test_a_refusal_for_credits_of_any_other_scope_says_where_to_buy_them(scope, api_server):
+    api_server(httpx.Response(402, json={"detail": {**OUT_OF_CREDITS, "scope": scope}}))
+
+    async with AristotleRequestClient() as client:
+        with pytest.raises(AristotleNotProcessedError) as info:
+            await client.post("/project", idempotency_key="k-1")
+
+    assert str(info.value) == f"{OUT_OF_CREDITS['message']} {BUY_CREDITS}"
 
 
 @pytest.mark.usefixtures("frozen_api_clock")

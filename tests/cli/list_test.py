@@ -4,13 +4,16 @@ import argparse
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
 
 from aristotlelib.agent_task import TaskStatus
-from aristotlelib.cli.command.list import ListAction
+from aristotlelib.api_request import AristotleAPIError
+from aristotlelib.cli.command.list import ListAction, _Organization
+from aristotlelib.cli.controller import main
 from aristotlelib.project import Project, ProjectStatus
 
 
@@ -246,6 +249,8 @@ async def test_json_prints_the_records_and_keeps_the_pagination_key_on_stderr(ca
         "has_input": True,
         "has_files": False,
         "archived_at": None,
+        "owner": None,
+        "read_only": False,
         "status_name": "RUNNING",
     }
     # For a person reading stderr, the key is printed there too.
@@ -483,3 +488,249 @@ async def test_json_keeps_each_id_in_full(argv: tuple[str, ...], capsys):
     lines = await _table(capsys, ["one", "two", "three"], 80, *argv, ids=ids)
 
     assert [record["project_id"] for record in json.loads("\n".join(lines))["projects"]] == ids
+
+
+SHARING = _Organization(organization_type=2, projects_shared=True)
+"""An organization whose members share projects."""
+
+
+def _owned(
+    project_id: str,
+    owner: str | None,
+    read_only: bool = True,
+    name: str = "counter saturation",
+    age: int = 1,
+    conversation: bool = False,
+) -> Project:
+    """A project of the organization's, someone else's unless not ``read_only``, as its list gives it, ``owner`` named
+    by their display name, made 3 hours and ``age`` minutes ago."""
+    created = datetime.now(timezone.utc) - timedelta(hours=3, minutes=age)
+    record = _project(project_id, ProjectStatus.IDLE).model_dump(mode="json")
+    named = None if owner is None else {"display_name": owner, "initials": None, "picture": None}
+    record |= {"description": name, "created_at": created.isoformat(), "owner": named, "read_only": read_only}
+    return Project.model_validate({**record, "conversation": conversation})
+
+
+async def _listed(
+    capsys, projects: list[Project], *argv: str, organization: _Organization = SHARING, columns: int | None = None
+) -> tuple[int | None, list[str], AsyncMock]:
+    """What `aristotle list` with ``argv`` returns and prints of ``projects`` for a key of ``organization``, at a
+    terminal ``columns`` wide or piped for None, and the mock of the list it asked for."""
+    action = ListAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    listing = AsyncMock(return_value=(projects, None))
+    with (
+        patch("aristotlelib.cli.command.list._organization", AsyncMock(return_value=organization)),
+        patch("aristotlelib.cli.command.list.Project.list_projects", listing),
+        patch("aristotlelib.cli.table.terminal_width", return_value=columns),
+    ):
+        code = await action.run_action(action.parser.parse_args(list(argv)))
+    return code, capsys.readouterr().out.splitlines(), listing
+
+
+async def test_organization_lists_the_organizations_projects_with_you_or_each_ones_owner(capsys):
+    projects = [
+        _owned(IDS[0], "Jo Example", read_only=False, age=1),
+        _owned(IDS[1], "Ada Lovelace", age=2),
+        _owned(IDS[2], None, age=3),
+        _owned(SHARED[0], None, read_only=False, age=4, conversation=True),
+    ]
+
+    code, lines, listing = await _listed(capsys, projects, "--organization")
+
+    assert code is None
+    assert lines[0].split() == ["ID", "CREATED", "OWNER", "NAME", "STATUS", "LAST", "RUN"]
+    owner, name = lines[0].index("OWNER"), lines[0].index("NAME")
+    # A conversation project of the caller's, which its own list gives with no owner, is theirs too.
+    assert [line[owner:name].rstrip() for line in lines[2:]] == ["you", "Ada Lovelace", "-", "you"]
+    assert listing.await_args.kwargs["organization"] is True
+
+
+async def test_without_organization_the_table_has_no_owner_column(capsys):
+    _, lines, listing = await _listed(capsys, [_owned(IDS[0], "Jo Example", read_only=False)])
+
+    assert "OWNER" not in lines[0]
+    assert listing.await_args.kwargs["organization"] is False
+
+
+async def test_at_a_terminal_ids_show_in_full_and_a_long_owner_is_cut_to_fit(capsys):
+    """Other commands take a teammate's project only by its full id."""
+    email = "a.very.long.name@example-organization.com"
+
+    _, lines, _ = await _listed(capsys, [_owned(IDS[1], email)], "--organization", columns=110)
+
+    owner, name = lines[0].index("OWNER"), lines[0].index("NAME")
+    [row] = lines[2:]
+    assert row.split()[0] == IDS[1]
+    shown = row[owner:name].rstrip()
+    assert shown.endswith("...") and email.startswith(shown[:-3])
+    assert max(map(len, lines)) <= 109
+
+
+async def test_at_80_columns_ids_stay_whole_and_the_owner_and_name_take_30_characters_and_wrap(capsys):
+    email = "a.very.long.name@example-organization.com"
+
+    _, lines, _ = await _listed(capsys, [_owned(IDS[1], email, name=CI_RUNS[0])], "--organization", columns=80)
+
+    owner, name, status = (lines[0].index(header) for header in ("OWNER", "NAME", "STATUS"))
+    [row] = lines[2:]
+    assert row.split()[0] == IDS[1]
+    assert (row[owner:name].rstrip(), row[name:status].rstrip()) == (email[:27] + "...", CI_RUNS[0][:27] + "...")
+
+
+async def test_organization_json_gives_whose_each_project_is(capsys):
+    projects = [_owned(IDS[0], "Jo Example", read_only=False, age=1), _owned(IDS[1], "Ada Lovelace", age=2)]
+
+    _, lines, _ = await _listed(capsys, projects, "--organization", "--json")
+
+    records = json.loads("\n".join(lines))["projects"]
+    # The caller's own names no owner, so their name stays out of the JSON.
+    assert [(record["project_id"], record["owner"], record["read_only"]) for record in records] == [
+        (IDS[0], None, False),
+        (IDS[1], "Ada Lovelace", True),
+    ]
+
+
+@pytest.mark.parametrize("argv", [(), ("--json",)], ids=["table", "--json"])
+@pytest.mark.parametrize(
+    ("organization", "says"),
+    [
+        (
+            _Organization(organization_type=2, projects_shared=False),
+            "Your organization doesn't share projects between its members, so you can see only your own. List them "
+            "with:\n  aristotle list",
+        ),
+        (
+            _Organization(organization_type=1, projects_shared=False),
+            "This key is for your personal organization, which has no other members. List your own projects with:\n"
+            "  aristotle list",
+        ),
+    ],
+    ids=["organization", "personal"],
+)
+async def test_an_organization_that_shares_no_projects_says_so_and_lists_none(organization, says, argv, capsys, caplog):
+    code, lines, listing = await _listed(
+        capsys, [_owned(IDS[0], "Jo Example")], "--organization", *argv, organization=organization
+    )
+
+    assert code == 4
+    assert lines == []
+    assert caplog.messages == [says]
+    listing.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        ((), "No projects found in your organization."),
+        (("--archived",), "No archived projects found in your organization."),
+    ],
+    ids=["projects", "archived"],
+)
+async def test_an_empty_organization_list_says_whose_projects_it_found_none_of(argv, message, capsys, caplog):
+    caplog.set_level(logging.INFO)
+
+    code, lines, _ = await _listed(capsys, [], "--organization", *argv)
+
+    assert (code, lines) == (None, [])
+    assert caplog.messages == [message]
+
+
+DOESNT_SAY = (
+    "Aristotle doesn't say whether your organization shares projects between its members. List your own with:\n"
+    "  aristotle list"
+)
+
+
+async def test_an_organization_aristotle_says_nothing_of_sharing_lists_none(capsys, caplog):
+    code, lines, listing = await _listed(capsys, [], "--organization", organization=_Organization(organization_type=2))
+
+    assert (code, lines, caplog.messages) == (4, [], [DOESNT_SAY])
+    listing.assert_not_awaited()
+
+
+async def test_a_server_with_no_answer_about_the_organization_lists_none(capsys, caplog):
+    action = ListAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    no_answer = AristotleAPIError("API request failed with status 404: Not Found", 404)
+
+    with (
+        patch("aristotlelib.cli.command.list._organization", AsyncMock(side_effect=no_answer)),
+        patch("aristotlelib.cli.command.list.Project.list_projects") as listing,
+    ):
+        assert await action.run_action(action.parser.parse_args(["--organization"])) == 4
+
+    assert caplog.messages == [DOESNT_SAY]
+    assert capsys.readouterr().out == ""
+    listing.assert_not_called()
+
+
+async def test_an_organization_that_cant_be_read_fails_the_listing(capsys):
+    action = ListAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    unavailable = AristotleAPIError("API request failed with status 503", 503)
+
+    with (
+        patch("aristotlelib.cli.command.list._organization", AsyncMock(side_effect=unavailable)),
+        patch("aristotlelib.cli.command.list.Project.list_projects") as listing,
+        pytest.raises(AristotleAPIError),
+    ):
+        await action.run_action(action.parser.parse_args(["--organization"]))
+
+    listing.assert_not_called()
+    assert capsys.readouterr().out == ""
+
+
+def test_org_asks_aristotle_for_the_organizations_projects(api_server, capsys):
+    organization = {"organization_id": "org-1", "name": "Acme", "organization_type": 2, "role": 2}
+    teammates = {
+        **_owned(IDS[1], None).model_dump(mode="json"),
+        "owner": {"display_name": "Ada Lovelace", "initials": "AL", "picture": None},
+        "read_only": True,
+    }
+    sent = api_server(
+        httpx.Response(200, json={**organization, "projects_shared": True}),
+        httpx.Response(200, json={"projects": [teammates], "pagination_key": None}),
+    )
+
+    with patch("sys.argv", ["aristotle", "list", "--organization", "--json"]):
+        assert main() == 0
+
+    assert [request.url.path for request in sent] == ["/api/v3/organization", "/api/v3/project"]
+    assert parse_qs(sent[1].url.query.decode()) == {"limit": ["10"], "scope": ["organization"]}
+    [record] = json.loads(capsys.readouterr().out)["projects"]
+    assert (record["project_id"], record["owner"]) == (IDS[1], "Ada Lovelace")
+
+
+@pytest.mark.parametrize(
+    ("refusal", "says"),
+    [
+        (httpx.Response(403, json={"detail": "You are not a member of this organization"}), "doesn't have access"),
+        (httpx.Response(404, text="<title>Denied by proxy</title>", headers={"content-type": "text/html"}), "proxy"),
+    ],
+    ids=["not a member", "a proxy's page"],
+)
+def test_a_refusal_of_the_organizations_read_other_than_aristotles_404_is_shown_as_it_is(
+    refusal, says, api_server, capsys, caplog
+):
+    sent = api_server(refusal)
+
+    with patch("sys.argv", ["aristotle", "list", "--organization"]):
+        assert main() == 4
+
+    assert len(sent) == 1
+    assert says in caplog.text
+    assert "doesn't say" not in caplog.text
+    assert capsys.readouterr().out == ""
+
+
+async def test_an_unshared_organizations_archived_projects_point_to_your_own_archived_ones(capsys, caplog):
+    personal = _Organization(organization_type=1, projects_shared=False)
+
+    code, lines, _ = await _listed(capsys, [], "--organization", "--archived", organization=personal)
+
+    assert (code, lines) == (4, [])
+    assert caplog.messages == [
+        "This key is for your personal organization, which has no other members. List your own projects with:\n"
+        "  aristotle list --archived"
+    ]

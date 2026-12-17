@@ -14,7 +14,7 @@ from aristotlelib.agent_task import AgentTask, TaskStatus
 from aristotlelib.api_request import AristotleAPIError, AristotleNotFoundError
 from aristotlelib.cli.command.cancel import CancelAction
 from aristotlelib.cli.controller import main
-from aristotlelib.project import Project
+from aristotlelib.project import Project, ProjectStatus
 
 TASK_ID = "4d474c50-51a5-4ba9-a31e-c57949e9769f"
 
@@ -28,10 +28,10 @@ async def test_cancel_action_with_project_id():
 
     args = action.parser.parse_args(["project-123"])
 
-    mock_project = Mock(spec=Project, conversation=False)
+    mock_project = Mock(spec=Project, conversation=False, read_only=False)
     mock_project.project_id = "project-123"
 
-    mock_task = Mock(spec=AgentTask)
+    mock_task = Mock(spec=AgentTask, read_only=False)
     mock_task.agent_task_id = "task-456"
     mock_task.cancel = AsyncMock()
 
@@ -57,7 +57,7 @@ async def test_cancel_action_with_task_id_flag():
 
     args = action.parser.parse_args(["--task-id", "task-789"])
 
-    mock_task = Mock(spec=AgentTask)
+    mock_task = Mock(spec=AgentTask, read_only=False)
     mock_task.agent_task_id = "task-789"
     mock_task.cancel = AsyncMock()
 
@@ -77,10 +77,10 @@ async def test_cancel_action_with_project_id_flag():
 
     args = action.parser.parse_args(["--project-id", "proj-abc"])
 
-    mock_project = Mock(spec=Project, conversation=False)
+    mock_project = Mock(spec=Project, conversation=False, read_only=False)
     mock_project.project_id = "proj-abc"
 
-    mock_task = Mock(spec=AgentTask)
+    mock_task = Mock(spec=AgentTask, read_only=False)
     mock_task.agent_task_id = "task-xyz"
     mock_task.cancel = AsyncMock()
 
@@ -103,7 +103,7 @@ async def test_cancel_action_fallback_to_task():
 
     args = action.parser.parse_args([TASK_ID])
 
-    mock_task = Mock(spec=AgentTask)
+    mock_task = Mock(spec=AgentTask, read_only=False)
     mock_task.agent_task_id = TASK_ID
     mock_task.cancel = AsyncMock()
 
@@ -179,7 +179,7 @@ async def test_a_project_without_a_task_exits_4(caplog):
     action = CancelAction(parser.add_subparsers())
     action.add_action_arguments()
 
-    mock_project = Mock(spec=Project, conversation=False)
+    mock_project = Mock(spec=Project, conversation=False, read_only=False)
     mock_project.project_id = "project-123"
     mock_project.get_tasks = AsyncMock(return_value=([], None))
 
@@ -333,3 +333,125 @@ def test_a_cancel_that_times_out_on_a_task_still_running_exits_3(api_server, cap
 
     assert caplog.messages[-1] == f"ReadTimeout on POST /task/{TASK_ID}/cancel after 5 attempts over 0 s"
     assert capsys.readouterr().out == ""
+
+
+def _teammates(conversation: bool = False, **fields) -> Project:
+    """A project of the caller's organization that is someone else's."""
+    return Project(
+        project_id="project-123",
+        status=ProjectStatus.RUNNING,
+        created_at=datetime(2026, 12, 1),
+        last_updated=datetime(2026, 12, 1),
+        description="fifo",
+        has_input=True,
+        has_files=False,
+        read_only=True,
+        conversation=conversation,
+        **fields,
+    )
+
+
+def _running(read_only: bool) -> AgentTask:
+    task = AgentTask(
+        project_id="project-123",
+        agent_task_id=TASK_ID,
+        status=TaskStatus.IN_PROGRESS,
+        created_at=datetime(2026, 12, 1),
+        last_updated_at=datetime(2026, 12, 1),
+        file_name=None,
+        description="Prove it",
+        output_summary=None,
+        read_only=read_only,
+    )
+    return task
+
+
+async def test_cancel_of_a_teammates_task_says_whose_project_it_is_and_sends_nothing(caplog, capsys):
+    action = CancelAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+
+    with (
+        patch(
+            "aristotlelib.cli.command.cancel.Project.from_id", AsyncMock(return_value=_teammates(owner_initials="AL"))
+        ),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([_running(read_only=True)], None))),
+        patch.object(AgentTask, "cancel", AsyncMock()) as cancel,
+    ):
+        assert await action.run_action(action.parser.parse_args(["--project-id", "project-123", "--json"])) == 4
+
+    cancel.assert_not_awaited()
+    assert caplog.messages == [
+        "You can read project project-123 (AL's), but only its owner can cancel its tasks, with a key from "
+        "its organization."
+    ]
+    assert capsys.readouterr().out == ""
+
+
+async def test_cancel_of_a_teammates_conversation_says_whose_it_is_and_sends_nothing(caplog):
+    action = CancelAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+    teammates = _teammates(conversation=True, owner_initials="AL")
+    # A conversation's work reads as a task of the caller's; the project says whose it is.
+    work = _running(read_only=False)
+
+    with (
+        patch("aristotlelib.cli.command.cancel.Project.from_id", AsyncMock(return_value=teammates)),
+        patch("aristotlelib.cli.command.cancel.conversation.read", AsyncMock(return_value=(work, []))) as read,
+        patch.object(AgentTask, "cancel", AsyncMock()) as cancel,
+    ):
+        assert await action.run_action(action.parser.parse_args(["--project-id", "project-123"])) == 4
+
+    read.assert_not_awaited()
+    cancel.assert_not_awaited()
+    assert caplog.messages == [
+        "You can read project project-123 (AL's), but only its owner can cancel its tasks, with a key from "
+        "its organization."
+    ]
+
+
+async def test_cancel_of_a_teammates_project_with_no_task_says_whose_it_is_without_reading_its_tasks(caplog):
+    action = CancelAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+
+    with (
+        patch(
+            "aristotlelib.cli.command.cancel.Project.from_id", AsyncMock(return_value=_teammates(owner_initials="AL"))
+        ),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([], None))) as get_tasks,
+    ):
+        assert await action.run_action(action.parser.parse_args(["--project-id", "project-123"])) == 4
+
+    get_tasks.assert_not_awaited()
+    assert caplog.messages == [
+        "You can read project project-123 (AL's), but only its owner can cancel its tasks, with a key from its "
+        "organization."
+    ]
+
+
+@pytest.mark.parametrize(
+    ("read", "whose"),
+    [
+        (AsyncMock(return_value=_teammates(owner_initials="AL")), " (AL's)"),
+        (AsyncMock(side_effect=AristotleNotFoundError("project", "project-123", 403)), ""),
+    ],
+    ids=["read", "can't be read"],
+)
+async def test_cancel_of_someone_elses_task_given_by_id_reads_its_project_to_name_the_owner_and_sends_nothing(
+    read, whose, caplog
+):
+    action = CancelAction(argparse.ArgumentParser().add_subparsers())
+    action.add_action_arguments()
+
+    with (
+        patch("aristotlelib.cli.command.cancel.AgentTask.from_id", AsyncMock(return_value=_running(read_only=True))),
+        patch.object(Project, "from_id", read),
+        patch.object(AgentTask, "cancel", AsyncMock()) as cancel,
+    ):
+        assert await action.run_action(action.parser.parse_args(["--task-id", TASK_ID])) == 4
+
+    cancel.assert_not_awaited()
+    read.assert_awaited_once_with("project-123")
+    assert caplog.messages == [
+        f"You can read project project-123{whose}, but only its owner can cancel its tasks, with a key from its "
+        "organization."
+    ]

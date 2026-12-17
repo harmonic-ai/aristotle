@@ -173,3 +173,79 @@ def test_a_404_on_a_project_still_there_is_still_not_yours(api_server, caplog):
         assert main() == 4
 
     assert f"Project {PROJECT_ID} not found, or not yours to delete." in caplog.messages
+
+
+def _teammates(**fields) -> Project:
+    """Someone else's project in the caller's organization, which the caller can read."""
+    return _project("fifo").model_copy(update={"read_only": True, **fields})
+
+
+@pytest.mark.parametrize("argv", [[PROJECT_ID, "--yes", "--json"], [PROJECT_ID]], ids=["--yes", "at a terminal"])
+async def test_a_delete_of_a_teammates_project_the_caller_cant_delete_is_refused_before_asking(argv, caplog, capsys):
+    action = _action()
+    stderr = _Terminal()
+
+    with (
+        patch("sys.stdin", _Terminal("y\n")),
+        patch("sys.stderr", stderr),
+        patch(FROM_ID, AsyncMock(return_value=_teammates(owner_initials="AL"))),
+        patch(DELETE_BY_ID, AsyncMock()) as delete,
+    ):
+        assert await action.run_action(action.parser.parse_args(argv)) == 4
+
+    delete.assert_not_awaited()
+    assert stderr.getvalue() == ""
+    assert caplog.messages == [
+        f"You can read project {PROJECT_ID} (AL's), but only its owner or an admin of its organization can "
+        "delete it, with a key from its organization."
+    ]
+    assert capsys.readouterr().out == ""
+
+
+async def test_an_admins_delete_of_a_teammates_project_asks_naming_its_owner(caplog):
+    action = _action()
+    stderr = _Terminal()
+
+    with (
+        patch("sys.stdin", _Terminal("y\n")),
+        patch("sys.stderr", stderr),
+        patch(FROM_ID, AsyncMock(return_value=_teammates(owner_initials="AL", can_archive=True))),
+        patch(DELETE_BY_ID, AsyncMock()) as delete,
+        caplog.at_level(logging.INFO),
+    ):
+        assert await action.run_action(action.parser.parse_args([PROJECT_ID])) is None
+
+    assert stderr.getvalue().startswith(f'Delete project "fifo" ({PROJECT_ID}), owned by AL? ')
+    delete.assert_awaited_once_with(PROJECT_ID)
+    assert caplog.messages == [f"Project {PROJECT_ID} deleted."]
+
+
+async def test_an_admins_delete_of_a_teammates_running_project_names_no_command_to_stop_it(caplog):
+    """Only its owner can cancel its run."""
+    action = _action()
+    running = AristotleAPIError("API request failed with status 409", status_code=409)
+
+    with (
+        patch(FROM_ID, AsyncMock(return_value=_teammates(owner_initials="AL", can_archive=True))),
+        patch(DELETE_BY_ID, AsyncMock(side_effect=running)),
+    ):
+        assert await action.run_action(action.parser.parse_args([PROJECT_ID, "--yes"])) == 4
+
+    assert caplog.messages == [
+        f"A run of project {PROJECT_ID} is still going, so it can't be deleted until the run ends. Only the project's "
+        "owner can stop it."
+    ]
+
+
+async def test_an_admins_delete_with_yes_of_a_teammates_project_given_by_full_id_goes_ahead(caplog):
+    action = _action()
+
+    with (
+        patch(FROM_ID, AsyncMock(return_value=_teammates(owner_initials="AL", can_archive=True))),
+        patch(DELETE_BY_ID, AsyncMock()) as delete,
+        caplog.at_level(logging.INFO),
+    ):
+        assert await action.run_action(action.parser.parse_args([PROJECT_ID, "--yes"])) is None
+
+    delete.assert_awaited_once_with(PROJECT_ID)
+    assert caplog.messages == [f"Project {PROJECT_ID} deleted."]

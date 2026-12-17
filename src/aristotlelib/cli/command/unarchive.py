@@ -2,7 +2,7 @@ import argparse
 import logging
 
 from aristotlelib.api_request import AristotleAPIError, _IntermediaryError
-from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, print_json
+from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, print_json, refused_change
 from aristotlelib.exit_codes import EXIT_NOT_FOUND
 from aristotlelib.project import Project
 
@@ -35,7 +35,7 @@ class UnarchiveAction(APIAction):
         except AristotleAPIError as e:
             if e.status_code != 404 or isinstance(e, _IntermediaryError):
                 raise
-            logging.error(f"Project {project_id} not found, or not yours to unarchive.")
+            logging.error(await refused_change(project_id, "unarchive", admins=True))
             return EXIT_NOT_FOUND
         logging.info(f"Project {project.project_id} unarchived.")
         if args.json:

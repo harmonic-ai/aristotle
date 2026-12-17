@@ -98,8 +98,8 @@ class DeclarationCoverage(pydantic.BaseModel):
     """Whether the actual share may be lower than :attr:`percentage`, as when the measurement couldn't trace part of
     what it counts to a part of the design."""
     uncovered: str | None = None
-    """The main parts of the design the property doesn't cover, as Markdown whose links are relative to the project's
-    root; null when not described."""
+    """Aristotle's own description of the main parts of the design the property doesn't cover, which nothing checks, as
+    Markdown whose links are relative to the project's root; null when not described."""
 
 
 class Declaration(pydantic.BaseModel):
@@ -134,8 +134,15 @@ class Declaration(pydantic.BaseModel):
     artifact_paths: list[str] = []
     """Paths in the project of the files Aristotle linked to it, such as a counterexample's trace; a null reads as []."""
     coverage: DeclarationCoverage | None = None
-    """The proof coverage of a proved property, as the web app shows it; null for any other, when it wasn't measured,
-    and from a server that doesn't send it."""
+    """The proof coverage of a proved property, as Aristotle last measured its proofs; null for any other, when it
+    wasn't measured, and from a server that doesn't send it."""
+    priority: str | None = None
+    """How bad it is for the people who ship or run the code if the property doesn't hold, whatever its status, as
+    Aristotle rated it: ``high``, ``medium`` or ``low``. Null for a definition, a property recorded before Aristotle
+    rated priority, an account that isn't shown priority, and a priority that isn't text. A value this version doesn't
+    know is kept as sent, and lists after ``low`` and before the unrated."""
+    priority_reason: str | None = None
+    """Aristotle's one sentence on what goes wrong if the property doesn't hold; null whenever :attr:`priority` is."""
     created_at: UTCDatetime
     last_updated: UTCDatetime
     # The first and last line, 1-based, of the declaration in ``filename`` that states a conversation's property in Lean,
@@ -154,6 +161,19 @@ class Declaration(pydantic.BaseModel):
             legacy = data["status"] == 2
             evidence = DeclarationEvidence.NEGATION_PROVED if legacy else DeclarationEvidence.COUNTEREXAMPLE
         return {**data, "status": DeclarationStatus.REFUTED, "evidence": evidence}
+
+    @pydantic.model_validator(mode="before")
+    @classmethod
+    def _unreadable_priority_as_none(cls, data: Any) -> Any:
+        """A priority or reason this version can't read, such as a number, as no priority, so that the declaration, and
+        every listing of it, still reads."""
+        if not isinstance(data, dict):
+            return data
+        priority, reason = data.get("priority"), data.get("priority_reason")
+        if isinstance(priority, str | None) and isinstance(reason, str | None):
+            return data
+        logger.debug(f"Reading an unreadable priority as none: {type(priority).__name__}, {type(reason).__name__}")
+        return {**data, "priority": None, "priority_reason": None}
 
     @pydantic.model_validator(mode="after")
     def _refutation_has_evidence(self) -> "Declaration":

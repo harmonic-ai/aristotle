@@ -1410,6 +1410,8 @@ def test_the_manifest_prompt_names_a_canonical_filelist():
 class _FakeTask:
     """A run that sits at one percentage forever."""
 
+    read_only = False
+
     def __init__(self):
         self.status = TaskStatus.IN_PROGRESS
         self.percent_complete = 1
@@ -1431,6 +1433,8 @@ STOP_MARKER = (
 
 
 class _FakeProject:
+    read_only = False
+
     def __init__(self, task):
         self._task = task
 
@@ -1694,6 +1698,57 @@ async def test_a_cancel_when_the_time_budget_runs_out_that_fails_says_why_and_ho
 
 
 @pytest.mark.asyncio
+async def test_a_refused_cancel_of_someone_elses_run_names_no_command_to_cancel_it(monkeypatch, caplog):
+    """`aristotle ci --project` can follow a teammate's run, which only its owner can cancel."""
+    clock = [0.0]
+
+    async def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(runner.asyncio, "sleep", advance)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+
+    class _Task(_FakeTask):
+        project_id = "p-1"
+        read_only = True
+
+        async def cancel(self):
+            raise AristotleAPIError("API request failed with status 404: Not Found", 404)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await runner.wait_for_completion(_FakeProject(_Task()), timeout_seconds=60)
+
+    assert (
+        "Could not cancel the run: API request failed with status 404: Not Found. Only the project's owner can stop it."
+    ) in caplog.messages
+    assert "aristotle cancel" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_of_someone_elses_run_whose_task_cant_be_read_names_no_command_to_cancel_it(caplog):
+    """An interrupt before the wait has the run's task, as for a teammate's run that `aristotle ci --project` follows."""
+
+    class _Project(_FakeProject):
+        project_id = "p-1"
+        read_only = True
+        lookups = 0
+
+        async def get_tasks(self, limit=1):
+            self.lookups += 1
+            if self.lookups == 1:
+                raise KeyboardInterrupt
+            raise AristotleAPIError("API request failed with status 503", 503)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"), pytest.raises(KeyboardInterrupt):
+        await runner.wait_for_completion(_Project(_FakeTask()), timeout_seconds=60)
+
+    assert (
+        "Could not cancel the run: API request failed with status 503. Only the project's owner can stop it."
+    ) in caplog.messages
+    assert "aristotle cancel" not in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("interrupted", [False, True], ids=["the time budget runs out", "an interrupt"])
 async def test_a_cancel_refused_because_the_run_had_finished_says_so_without_advice(monkeypatch, caplog, interrupted):
     clock = [0.0]
@@ -1875,6 +1930,12 @@ def _raise(interrupt: BaseException):
 async def _answer_late(request: httpx.Request) -> httpx.Response:
     """A cancel that Aristotle answers after 95 s, as it does while it stops the run."""
     await SLEEP(95)
+    return _task_now("CANCELED")
+
+
+async def _answer_just_late(request: httpx.Request) -> httpx.Response:
+    """A cancel that Aristotle answers at twice CANCEL_WAIT, which a wait cut off at CANCEL_WAIT never sees."""
+    await SLEEP(2 * CANCEL_WAIT)
     return _task_now("CANCELED")
 
 
@@ -2091,13 +2152,11 @@ async def test_a_cancel_when_the_time_budget_runs_out_waits_for_its_answer_only_
     api_server, monkeypatch, caplog, refreshed, returned, said
 ):
     monkeypatch.setattr(runner, "INTERRUPT_CANCEL_SECONDS", CANCEL_WAIT)
-    requests = api_server(_tasks("IN_PROGRESS"), _answer_late, _task_now(refreshed))
+    requests = api_server(_tasks("IN_PROGRESS"), _answer_just_late, _task_now(refreshed))
 
-    started = time.monotonic()
     with caplog.at_level(logging.INFO, logger="aristotle"):
         assert await runner.wait_for_completion(_running_project(), timeout_seconds=0) == returned
 
-    assert time.monotonic() - started < runner.CANCEL_CHECK_SECONDS
     assert [r.method for r in requests] == ["GET", "POST", "GET"]
     assert said in caplog.messages
 

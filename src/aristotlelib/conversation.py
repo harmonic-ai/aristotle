@@ -6,6 +6,7 @@ whether a new project here is one.
 
 import asyncio
 import contextlib
+import contextvars
 import typing
 import uuid
 from collections.abc import AsyncGenerator
@@ -24,6 +25,7 @@ from aristotlelib.conversation_models import (
     Project,
     ProjectAnswerRequest,
     ProjectCreditCheckInEvent,
+    ProjectDatedProperty,
     ProjectEventPage,
     ProjectInterruptRequest,
     ProjectMessageEvent,
@@ -31,6 +33,7 @@ from aristotlelib.conversation_models import (
     ProjectOutOfCreditsEvent,
     ProjectPage,
     ProjectPropertyEvent,
+    ProjectPropertyPage,
     ProjectQuestionEvent,
     ProjectStatusEvent,
     ProjectSubagentEvent,
@@ -40,6 +43,8 @@ from aristotlelib.conversation_models import (
 
 # Each server's longest wait for events, in seconds.
 MAX_EVENT_WAIT_SECONDS = 25
+# How many properties get_properties() reads in one request: the most a server sends in a page.
+PROPERTY_PAGE_SIZE = 100
 # How much of an upload goes in one write, as httpx writes a file.
 UPLOAD_PIECE_BYTES = 64 * 1024
 RUN_STATUSES = {
@@ -51,6 +56,15 @@ RUN_STATUSES = {
 """How a project's status reads as a task's, where nothing says how its latest prompt ended."""
 SEARCH_LIMIT = 500
 """How many of the account's most recent conversations search() reads: their list takes no filter, and is slow."""
+move_sent: contextvars.ContextVar[bool] = contextvars.ContextVar("move_sent", default=False)
+"""Set once a send_message() in this context with ``moves`` starts sending its message, after which Aristotle may take
+it however the command ends."""
+# A message that makes a project with tasks a conversation is answered once the project's files are copied.
+_MOVE_TIMEOUT = httpx.Timeout(
+    api_request.DEFAULT_TIMEOUT_SECONDS,
+    connect=api_request.CONNECT_TIMEOUT_SECONDS,
+    read=api_request.UPLOAD_READ_TIMEOUT_MAX_SECONDS,
+)
 
 ConversationEvent = (
     ProjectMessageEvent
@@ -97,7 +111,10 @@ def run_status(listed: ProjectSummary | Project) -> TaskStatus:
 
 
 def as_project(listed: ProjectSummary | Project) -> project.Project:
-    """``listed`` as a project with tasks reads, its latest run standing as its work does."""
+    """``listed`` as a project with tasks reads, its latest run standing as its work does, and whose it is as a list of
+    projects says, where ``listed`` is from one."""
+    summary = listed if isinstance(listed, ProjectSummary) else None
+    owner = None if summary is None else summary.owner
     return project.Project(
         project_id=str(listed.project_id),
         created_at=listed.created_at,
@@ -109,6 +126,9 @@ def as_project(listed: ProjectSummary | Project) -> project.Project:
         has_input=False,
         has_files=listed.has_files,
         archived_at=listed.archived_at,
+        owner=None if owner is None else project.owner_name(owner.display_name, owner.initials),
+        read_only=summary is not None and bool(summary.read_only),
+        can_archive=summary is not None and bool(summary.can_archive),
         conversation=True,
     )
 
@@ -163,6 +183,7 @@ class Conversation(Project):
 
         Raises:
             LeanProjectError: If the archive is over local_file_utils.MAX_FILE_SIZE_BYTES.
+            ArchiveError: If the archive can't be read, before anything is sent.
         """
         upload_id = None if archive is None else await _upload(Path(archive))
         # Unvalidated, so the server says what it refuses in a prompt.
@@ -178,22 +199,35 @@ class Conversation(Project):
 
     @classmethod
     async def from_id(cls, project_id: str) -> Self:
-        """The conversation with id ``project_id``.
+        """The conversation with id ``project_id``, without its properties from a server that can leave them out:
+        get_properties() reads them.
 
         Raises:
             AristotleNotFoundError: If the account can't see such a conversation here.
         """
         async with api_request.AristotleRequestClient() as client, _found(project_id):
-            return await client.get(_path(project_id), read=api_request.json_as(cls))
+            # An older server ignores the parameter and sends the properties, for get_properties() to fall back to.
+            params = {"properties": False}
+            return await client.get(_path(project_id), params=params, read=api_request.json_as(cls))
 
     @classmethod
     async def list_projects(
-        cls, *, limit: int, page_token: str | None, archived: bool, status: str | None = None
+        cls,
+        *,
+        limit: int,
+        page_token: str | None,
+        archived: bool,
+        status: str | None = None,
+        organization: bool = False,
     ) -> ProjectPage | None:
         """The account's conversations, newest first, ``limit`` (1 to 100) to a page, or its archived ones with
         ``archived``, and with ``status`` only those that have it; pass a page's ``next_page_token`` back as
-        ``page_token`` for the next. None from a server that offers no conversations."""
+        ``page_token`` for the next. None from a server that offers no conversations. With ``organization``, those of
+        every member of the account's organization where it shares projects between its members, and elsewhere the
+        account's; a server that predates that scope lists the account's, each without its ``owner``."""
         params = {"limit": limit, "page_token": page_token, "archived": archived, "status": status}
+        if organization:
+            params["scope"] = "organization"
         async with api_request.AristotleRequestClient() as client:
             try:
                 return await client.get("/projects", params=params, read=api_request.json_as(ProjectPage))
@@ -205,10 +239,46 @@ class Conversation(Project):
     async def refresh(self) -> None:
         """Read the conversation again."""
         refreshed = await self.from_id(str(self.project_id))
+        # Copied from __dict__, where pydantic keeps them: once the API marks a field deprecated, a read of its attribute
+        # warns.
         for name in type(self).model_fields:
-            setattr(self, name, getattr(refreshed, name))
+            setattr(self, name, refreshed.__dict__[name])
         # setattr marks every field as set, and model_fields_set must hold only the fields the server sent.
         self.__pydantic_fields_set__ = refreshed.model_fields_set
+
+    async def get_properties(self) -> list[ProjectDatedProperty]:
+        """All of the conversation's properties, definitions too, read a page at a time, last created first. A server
+        without that route gives those of the conversation's last refresh, in the order of the project's answer.
+
+        Raises:
+            AristotleNotFoundError: If the account can't see the conversation here.
+        """
+
+        async def read_page(
+            client: api_request.AristotleRequestClient, token: str | None
+        ) -> tuple[list[ProjectDatedProperty], str | None]:
+            # A property's creation time doesn't change, so a property that changes during the read stays on its page.
+            params = {"sort": "created", "limit": PROPERTY_PAGE_SIZE, "page_token": token}
+            page = await client.get(
+                f"{_path(self.project_id)}/properties", params=params, read=api_request.json_as(ProjectPropertyPage)
+            )
+            return page.properties, page.next_page_token
+
+        async with api_request.AristotleRequestClient() as client:
+            try:
+                async with _found(self.project_id):
+                    first = await read_page(client, None)
+            except api_request.AristotleNotFoundError as e:
+                # A server without the route knows no `properties` parameter, so it sends the properties with the
+                # project. One that sends none has the route, so its 404 is about the project. Read from __dict__, as
+                # refresh() does.
+                sent: list[ProjectDatedProperty] | None = self.__dict__["properties"]
+                if e.status_code == 404 and sent is not None:
+                    return sent
+                raise
+            async with _found(self.project_id):
+                properties, _ = await project._search(client, read_page, first=first)
+        return properties
 
     async def get_events(
         self, *, after: int | None = None, before: int | None = None, limit: int = 200, wait: float = 0
@@ -232,18 +302,26 @@ class Conversation(Project):
             return await client.get(f"{_path(self.project_id)}/events", params=params, read=page)
 
 
-async def send_message(project_id: str, text: str, archive: Path | None = None) -> None:
+async def send_message(project_id: str, text: str, archive: Path | None = None, *, moves: bool = False) -> None:
     """Send ``text`` to the conversation ``project_id`` and, if given, the files in the gzipped tar at ``archive``, each
     replacing the project's file at its path. Aristotle reads it at its next step, or starts working again if it had
-    stopped, which uses credits.
+    stopped, which uses credits. With ``moves``, ``project_id`` is an idle project with tasks, which the message makes a
+    conversation once Aristotle has copied its files: it waits up to 10 minutes for the answer, and isn't sent again
+    once it may have reached Aristotle, where a second copy would lose the move to the first and be refused.
 
     Raises:
         LeanProjectError: If the archive is over local_file_utils.MAX_FILE_SIZE_BYTES.
+        ArchiveError: If the archive can't be read, before anything is sent.
+        AristotleOutcomeUnknownError: With ``moves``, if Aristotle may have taken the message.
     """
     upload_id = None if archive is None else await _upload(archive)
     # Unvalidated, so the server says what it refuses in a message.
     request = ProjectMessageRequest.model_construct(operation_id=uuid.uuid4(), text=text, upload_id=upload_id)
-    await _command(project_id, "messages", request)
+    if moves:
+        move_sent.set(True)
+        await _command(project_id, "messages", request, idempotent=False, timeout=_MOVE_TIMEOUT)
+    else:
+        await _command(project_id, "messages", request)
 
 
 async def answer_question(project_id: str, question_id: str, answer: str) -> None:
@@ -266,16 +344,26 @@ def _path(project_id: str | uuid.UUID) -> str:
 
 
 async def _command(
-    project_id: str, path: str, request: ProjectMessageRequest | ProjectAnswerRequest | ProjectInterruptRequest
+    project_id: str,
+    path: str,
+    request: ProjectMessageRequest | ProjectAnswerRequest | ProjectInterruptRequest,
+    *,
+    idempotent: bool = True,
+    timeout: httpx.Timeout | None = None,
 ) -> None:
     async with api_request.AristotleRequestClient() as client, _found(project_id):
-        # Its operation id makes a repeat do nothing more.
-        await client.post(f"{_path(project_id)}/{path}", json=request.model_dump(mode="json"), idempotent=True)
+        # Its operation id makes a repeat do nothing more, except during a move, which send_message sends once.
+        await client.post(
+            f"{_path(project_id)}/{path}", json=request.model_dump(mode="json"), idempotent=idempotent, timeout=timeout
+        )
 
 
 async def _upload(archive: Path) -> uuid.UUID:
     """Upload the gzipped tar at ``archive``; its upload id."""
-    content = archive.read_bytes()
+    try:
+        content = archive.read_bytes()
+    except OSError as e:
+        raise project.ArchiveError.wrapping(e) from e
     total = len(content)
     if too_large := local_file_utils.upload_too_large(total):
         raise local_file_utils.LeanProjectError(too_large)

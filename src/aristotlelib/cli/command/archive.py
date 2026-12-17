@@ -2,7 +2,13 @@ import argparse
 import logging
 
 from aristotlelib.api_request import AristotleAPIError, _IntermediaryError
-from aristotlelib.cli.api_action import PROJECT_REFERENCE_HELP, APIAction, print_json
+from aristotlelib.cli.api_action import (
+    PROJECT_REFERENCE_HELP,
+    APIAction,
+    print_json,
+    read_project_quietly,
+    refused_change,
+)
 from aristotlelib.exit_codes import EXIT_NOT_FOUND
 from aristotlelib.project import Project
 from aristotlelib.shell import shell_hint
@@ -37,13 +43,17 @@ class ArchiveAction(APIAction):
             if isinstance(e, _IntermediaryError):
                 raise
             if e.status_code == 404:
-                logging.error(f"Project {project_id} not found, or not yours to archive.")
+                logging.error(await refused_change(project_id, "archive", admins=True))
                 return EXIT_NOT_FOUND
             if e.status_code == 409:
-                logging.error(
-                    f"A run of project {project_id} is still going, so it can't be archived until the run ends.\n"
-                    + shell_hint("Wait for it to finish, or stop it with", ["aristotle", "cancel", project_id])
-                )
+                going = f"A run of project {project_id} is still going, so it can't be archived until the run ends"
+                # An admin of the organization can archive a member's project, but not stop its run.
+                whose = await read_project_quietly(project_id)
+                if whose is not None and whose.read_only:
+                    logging.error(f"{going}. Only the project's owner can stop it.")
+                else:
+                    stop = shell_hint("Wait for it to finish, or stop it with", ["aristotle", "cancel", project_id])
+                    logging.error(f"{going}.\n{stop}")
                 return EXIT_NOT_FOUND
             raise
         logging.info(

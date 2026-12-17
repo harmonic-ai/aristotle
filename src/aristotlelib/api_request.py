@@ -75,6 +75,14 @@ KEY_BUSY_DETAIL = "A request with this Idempotency-Key is still in progress"
 BILLING_UNAVAILABLE = "BILLING_UNAVAILABLE"
 # The detail code of the 409 for a run of an organization still setting up, before Aristotle acts on it.
 SIGNUP_GRANT_PENDING = "SIGNUP_GRANT_PENDING"
+# The scope of a 402 for credits, and of a conversation paused out of credits, when a member reached the monthly credit
+# budget an organization admin set for them, rather than the organization running out.
+MEMBER_SCOPE = "member"
+# What a 402 of that scope says after Aristotle's message, or alone without one, in place of where to buy credits.
+MEMBER_BUDGET_POINTER = (
+    "You reached your monthly credit budget. An organization admin can raise it, or you can try again once the month "
+    "ends in UTC."
+)
 # The detail code of the 429 for a run that lists more read-only Lean files than are left of the account's hourly
 # budget, which a retry within the hour meets again.
 READ_ONLY_FILE_BUDGET = "read_only_file_budget"
@@ -1021,8 +1029,8 @@ def _status_error(error: httpx.HTTPStatusError, redact: Callable[[str], str] | N
 
 def _server_status_error(error: httpx.HTTPStatusError, redact: Callable[[str], str] | None = None) -> AristotleAPIError:
     """The AristotleAPIError for an error response, with the server's detail and error code; a 429 says which limit was
-    hit, a 402 where to buy credits, a detail object's message stands alone, and a 403's verbose report passes through
-    ``redact``."""
+    hit, a 402 where to buy credits, or for a member at their monthly credit budget that an admin can raise it, a detail
+    object's message stands alone, and a 403's verbose report passes through ``redact``."""
     status = error.response.status_code
     content_type = error.response.headers.get("content-type", "").partition(";")[0].strip().lower()
     if status == 403 or (
@@ -1099,13 +1107,15 @@ def _server_status_error(error: httpx.HTTPStatusError, redact: Callable[[str], s
     status = error.response.status_code
     code = error_code if isinstance(error_code, str) else None
     if status == 402:
-        reason = worded or "Your organization needs credits to start a run."
+        if refusal.get("scope") == MEMBER_SCOPE:
+            # Credits bought for the organization don't lift a member's budget.
+            reason, pointer = worded, MEMBER_BUDGET_POINTER
+        else:
+            reason, pointer = worded or "Your organization needs credits to start a run.", _credits_pointer(refusal)
+        if reason is None:
+            return AristotleAPIError(pointer, status_code=402, error_code=code)
         stop = "" if reason.endswith((".", "!", "?")) else "."
-        return AristotleAPIError(
-            f"{reason}{stop} {_credits_pointer(refusal)}",
-            status_code=402,
-            error_code=code,
-        )
+        return AristotleAPIError(f"{reason}{stop} {pointer}", status_code=402, error_code=code)
     if worded is not None:
         return AristotleAPIError(worded, status_code=status, error_code=code)
     return AristotleAPIError(

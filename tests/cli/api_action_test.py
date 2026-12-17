@@ -39,7 +39,9 @@ from aristotlelib.cli.api_action import (
     fetch_tasks,
     interrupts_land_at_waits,
     log_next_steps,
+    not_yours,
     read_prompt,
+    refused_change,
     resume_commands,
     resume_hint,
     task_exit_code,
@@ -57,7 +59,7 @@ from aristotlelib.cli.command.tasks import TasksAction
 from aristotlelib.cli.login_flow import LoginError
 from aristotlelib.declaration import DeclarationStatus
 from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR
-from aristotlelib.project import Project, lookup_at_terminal
+from aristotlelib.project import Project, ProjectStatus, lookup_at_terminal
 from aristotlelib.shell import program_word, shell_commands, shell_hint
 from tests.ci.conftest import git, make_declaration
 from tests.cli.conftest import ci_setup_line
@@ -1816,3 +1818,91 @@ def test_a_withdrawn_property_beside_one_that_stands_leaves_the_ci_setup_hint(ch
     log_next_steps(Mock(project_id="project-123", status=TaskStatus.COMPLETE), properties, Path())
 
     assert caplog.messages == [WEB_LINK, PROPERTIES_HINT, ci_setup_line("project-123")]
+
+
+TEAMMATES_ID = "9be41d07-6c2a-4f3e-b5d6-1a8c7e9f2b40"
+
+
+def _teammates(read_only: bool = True, owner_initials: str | None = None, can_archive: bool = False) -> Project:
+    """A project of the caller's organization, as a read by its id gives it, someone else's unless not ``read_only``."""
+    return Project(
+        project_id=TEAMMATES_ID,
+        status=ProjectStatus.IDLE,
+        created_at=datetime(2026, 12, 1),
+        last_updated=datetime(2026, 12, 1),
+        description="fifo",
+        has_input=True,
+        has_files=True,
+        read_only=read_only,
+        owner_initials=owner_initials,
+        can_archive=can_archive,
+    )
+
+
+@pytest.mark.parametrize(
+    ("project", "change", "admins", "says"),
+    [
+        (
+            _teammates(owner_initials="AL"),
+            "rename it",
+            False,
+            " (AL's), but only its owner can rename it, with a key from its organization.",
+        ),
+        (_teammates(), "rename it", False, ", but only its owner can rename it, with a key from its organization."),
+        (None, "rename it", False, ", but only its owner can rename it, with a key from its organization."),
+        (
+            _teammates(owner_initials="AL"),
+            "delete it",
+            True,
+            " (AL's), but only its owner or an admin of its organization can delete it, with a key from its "
+            "organization.",
+        ),
+    ],
+    ids=["by initials", "no initials", "no project", "admins too"],
+)
+def test_a_refused_change_says_whose_project_it_is_and_that_only_its_owner_can_make_it(project, change, admins, says):
+    """The wording holds as well for the caller's own project read with a key from another organization."""
+    assert not_yours(TEAMMATES_ID, project, change, admins=admins) == f"You can read project {TEAMMATES_ID}{says}"
+
+
+@pytest.mark.parametrize("can_archive", [False, True], ids=["a member", "an admin"])
+async def test_a_refusal_reads_the_project_to_name_its_owners_initials(can_archive):
+    """Only the owner can rename a project, whoever may archive it."""
+    read = AsyncMock(return_value=_teammates(owner_initials="AL", can_archive=can_archive))
+
+    with patch.object(Project, "from_id", read):
+        says = await refused_change(TEAMMATES_ID, "rename")
+
+    assert says == (
+        f"You can read project {TEAMMATES_ID} (AL's), but only its owner can rename it, with a key from its "
+        "organization."
+    )
+    read.assert_awaited_once_with(TEAMMATES_ID)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        AsyncMock(side_effect=AristotleNotFoundError("project", TEAMMATES_ID, 403)),
+        AsyncMock(side_effect=AristotleAPIError("API request failed with status 503", 503)),
+        AsyncMock(return_value=_teammates(read_only=False)),
+        AsyncMock(return_value=_teammates(owner_initials="AL", can_archive=True)),
+    ],
+    ids=["can't be read", "read failed", "yours", "an admin's"],
+)
+async def test_a_refusal_of_a_project_the_caller_cant_read_owns_or_administers_says_it_isnt_found_or_isnt_theirs(read):
+    with patch.object(Project, "from_id", read):
+        says = await refused_change(TEAMMATES_ID, "unarchive", admins=True)
+
+    assert says == f"Project {TEAMMATES_ID} not found, or not yours to unarchive."
+
+
+async def test_the_read_after_a_refusal_retries_quietly(api_server, caplog):
+    caplog.set_level(logging.DEBUG)
+    api_server(*[httpx.Response(503, json={"detail": "Service Unavailable"})] * api_request.RETRY_ATTEMPTS)
+
+    says = await refused_change(TEAMMATES_ID, "rename")
+
+    assert says == f"Project {TEAMMATES_ID} not found, or not yours to rename."
+    assert [r.message for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert any(r.message.startswith(f"Project {TEAMMATES_ID} couldn't be read: ") for r in caplog.records)

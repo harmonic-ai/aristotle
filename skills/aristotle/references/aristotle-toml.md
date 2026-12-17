@@ -90,7 +90,10 @@ The exit codes:
   character.
 - 6: no run slot freed up in time, the account has used up its hourly budget of read-only Lean files, which a run
   after the hour gets past, or the organization doesn't have the credits to start a run: once they're bought on the
-  billing page the message names, run it again.
+  billing page the message names, run it again. Or the user reached their monthly credit budget, which the message
+  says, or which Aristotle's `Contact an admin of your organization to continue` shows where an older CLI goes on to
+  say where to buy credits: once an organization admin raises it, or the month ends in UTC, run it again. Don't tell
+  them to buy credits.
 - 7: the response to creating the run was lost and the run couldn't be found: check `aristotle list` before running
   again.
 

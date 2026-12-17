@@ -137,6 +137,25 @@ async def test_a_coverage_this_version_cant_read_is_none_and_the_listing_still_r
     ]
 
 
+@pytest.mark.parametrize(
+    ("priority", "reason"),
+    [(3, "A lost item corrupts every message after it."), ("high", 5), ({"level": "high"}, None)],
+    ids=["a number", "a reason that isn't text", "an object"],
+)
+async def test_a_priority_this_version_cant_read_is_none_and_the_listing_still_reads(priority: object, reason: object):
+    unreadable = {**SAMPLE_DECLARATION, "declaration_id": "unreadable", "priority": priority, "priority_reason": reason}
+    rated = {**SAMPLE_DECLARATION, "priority": "low", "priority_reason": "Only the test harness uses it."}
+    client = _mock_client({"declarations": [unreadable, rated], "pagination_key": None})
+
+    with patched_client(client):
+        declarations, _ = await Declaration.list_for_project(PROJECT_ID)
+
+    assert [(d.declaration_id, d.priority, d.priority_reason) for d in declarations] == [
+        ("unreadable", None, None),
+        ("pcpi-div-ready-single-cycle", "low", "Only the test harness uses it."),
+    ]
+
+
 def test_a_coverage_with_fields_this_version_doesnt_know_reads_without_them():
     coverage = {"percentage": 62.5, "possibly_lower": False, "covered": 5, "total": 8}
 

@@ -5,9 +5,18 @@ import os
 import tempfile
 from pathlib import Path
 
+import aristotlelib.conversation
 from aristotlelib import local_file_utils
-from aristotlelib.agent_task import AgentTask
-from aristotlelib.api_request import AristotleProjectLimitError, before_sending, quietly
+from aristotlelib.agent_task import TERMINAL_STATUSES, AgentTask
+from aristotlelib.api_request import (
+    AristotleAPIError,
+    AristotleNotFoundError,
+    AristotleNotProcessedError,
+    AristotleOutcomeUnknownError,
+    AristotleProjectLimitError,
+    before_sending,
+    quietly,
+)
 from aristotlelib.ci.runner import describe_upload
 from aristotlelib.cli import conversation
 from aristotlelib.cli.api_action import (
@@ -19,6 +28,7 @@ from aristotlelib.cli.api_action import (
     fetch_properties,
     log_download_hint,
     log_next_steps,
+    not_yours,
     print_json,
     print_questions_pending,
     read_prompt,
@@ -30,7 +40,7 @@ from aristotlelib.cli.api_action import (
 )
 from aristotlelib.cli.command.show import log_property_counts
 from aristotlelib.cli.command.submit import read_block, report_dry_run
-from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR, EXIT_SUCCESS, EXIT_USAGE_ERROR
+from aristotlelib.exit_codes import EXIT_INFRASTRUCTURE_ERROR, EXIT_NOT_FOUND, EXIT_SUCCESS, EXIT_USAGE_ERROR
 from aristotlelib.local_file_utils import LeanProjectError
 from aristotlelib.project import (
     PROMPT_NOT_SENT,
@@ -61,6 +71,8 @@ REPLACES = (
     "added; the project's other files stay."
 )
 """What a folder sent with a prompt does to the project's files, as --dry-run says it."""
+MOVE_NOT_SENT = "The prompt was not sent."
+"""Said after an error stops a prompt that would make a project with tasks a conversation; no retry gets past some."""
 
 
 class ContinueAction(APIAction):
@@ -188,6 +200,9 @@ class ContinueAction(APIAction):
         with before_sending(PROMPT_NOT_SENT):
             args.project_id = await Project.resolve_id(args.project_id)
             project = await Project.from_id(args.project_id)
+        if project.read_only:
+            logging.error(not_yours(args.project_id, project, "send it a prompt"))
+            return EXIT_NOT_FOUND
         folder = args.project_dir if args.send_folder else None
         if args.files:
             sending = "--files"
@@ -196,8 +211,25 @@ class ContinueAction(APIAction):
         # A conversation takes files while Aristotle works, and reads them at its next step.
         if sending and not project.conversation and project.status != ProjectStatus.IDLE:
             self.parser.error(files_refused_while_running(args.project_id, sending, without=_left_out(sending, args)))
-        no_questions_ignored = args.no_questions and (project.conversation or project.status != ProjectStatus.IDLE)
-        if no_questions_ignored and project.conversation:
+        # Where the account's new projects are conversations, a prompt that would start a task makes the project one,
+        # as a follow-up in the web app does once every task has ended; Project.ask takes one whose task hasn't.
+        imports = False
+        if (
+            not project.conversation
+            and project.status == ProjectStatus.IDLE
+            and (project.latest_run_status is None or project.latest_run_status in TERMINAL_STATUSES)
+        ):
+            with before_sending(PROMPT_NOT_SENT):
+                imports = await aristotlelib.conversation.conversations_enabled()
+        no_questions_ignored = args.no_questions and (
+            project.conversation or imports or project.status != ProjectStatus.IDLE
+        )
+        if no_questions_ignored and imports:
+            logging.warning(
+                f"WARNING: --no-questions doesn't carry over to the conversation project this prompt makes of project "
+                f"{args.project_id}: Aristotle can ask in it."
+            )
+        elif no_questions_ignored and project.conversation:
             logging.warning(
                 "WARNING: --no-questions applies only when a project is created, as in `aristotle submit "
                 f"--no-questions`; project {args.project_id} keeps the setting it was created with."
@@ -217,21 +249,78 @@ class ContinueAction(APIAction):
                 check_readable(folder)
                 block = read_block(folder, [], report=False, blackboxes_only=True)
             except (LeanProjectError, FilelistError, verilog_bundle.BundleError) as e:
-                logging.error(str(e))
+                # A move says, as for each error before its prompt goes, that the prompt didn't go.
+                logging.error(_not_sent(e) if imports else str(e))
                 return EXIT_USAGE_ERROR
         # Before the send, so that a file gone after it can't fail a prompt that was sent.
-        size = sum(os.path.getsize(path) for path in args.files or [])
+        try:
+            size = sum(os.path.getsize(path) for path in args.files or [])
+        except OSError as e:
+            gone = ArchiveError.wrapping(e)
+            logging.error(_not_sent(gone) if imports else str(gone))
+            return EXIT_INFRASTRUCTURE_ERROR
         not_applied = None
         try:
-            if project.conversation:
-                await conversation.send(
-                    project, args.prompt, uploads, folder, block, include_ignored=args.include_ignored
-                )
+            if project.conversation or imports:
+                if imports:
+                    logging.info(
+                        f"This prompt makes project {args.project_id} a conversation project for good, as a follow-up "
+                        "in the web app does. Aristotle copies its files first, which can take minutes for a large "
+                        "project. From then on, the CLI shows its work as one task, whose id is the project's: "
+                        "`aristotle tasks` no longer lists the earlier ones, which the web app still shows, and "
+                        f"`aristotle show {args.project_id} --task <task-id>` still shows one."
+                    )
+                try:
+                    await conversation.send(
+                        project,
+                        args.prompt,
+                        uploads,
+                        folder,
+                        block,
+                        include_ignored=args.include_ignored,
+                        moves=imports,
+                    )
+                except AristotleOutcomeUnknownError as e:
+                    if not imports:
+                        raise
+                    raise AristotleOutcomeUnknownError(
+                        f"{e} If it did, the prompt was sent, and the project becomes a conversation project once "
+                        f"Aristotle has copied its files. {_move_check(args.project_id)}",
+                        e.status_code,
+                        e.error_code,
+                    ) from e
+                except (KeyboardInterrupt, asyncio.CancelledError):
+                    if imports and not aristotlelib.conversation.move_sent.get():
+                        logging.warning(
+                            f"Interrupted before the prompt was sent: project {args.project_id} is as it was."
+                        )
+                    elif imports:
+                        logging.warning(
+                            f"Interrupted during the move: if the prompt went out, Aristotle may still take it, and "
+                            f"make project {args.project_id} a conversation project once it has copied its files. "
+                            f"{_move_check(args.project_id)}"
+                        )
+                    raise
+                except AristotleNotFoundError as e:
+                    if not imports:
+                        raise
+                    # Read just now, so the project takes a prompt only from its owner, with a key from its organization.
+                    refused = (
+                        f"Error: this account can't send this project a prompt ({e.status_code})\n\n"
+                        "Hint: check its id. Only the project's owner can send it a prompt, with a key from the "
+                        "project's organization."
+                    )
+                    raise AristotleNotProcessedError(f"{refused} {MOVE_NOT_SENT}", e.status_code) from e
+                except AristotleAPIError as e:
+                    # Sent once, a move that Aristotle answered with an error, or whose upload failed, took no prompt.
+                    if not imports:
+                        raise
+                    raise AristotleNotProcessedError(_not_sent(e), e.status_code, e.error_code) from e
                 logging.info(f"Prompt submitted to project {args.project_id}, task {args.project_id}")
                 if args.files:
                     logging.info(_uploaded([name for _, name in uploads], size))
                 return await conversation.report(
-                    self.parser, project, args, ContinueResult, follow=args.wait, save=False
+                    self.parser, project, args, ContinueResult, follow=args.wait, save=False, sent=True
                 )
             task = await project.ask(
                 args.prompt,
@@ -245,10 +334,11 @@ class ContinueAction(APIAction):
         except AristotleProjectLimitError as e:
             raise refused_run(e, PROMPT_NOT_SENT) from e
         except (LeanProjectError, verilog_bundle.BundleError) as e:
-            logging.error(str(e))
+            # After the notice that the prompt makes the project a conversation, which it didn't.
+            logging.error(_not_sent(e) if imports else str(e))
             return EXIT_USAGE_ERROR
         except ArchiveError as e:
-            logging.error(str(e))
+            logging.error(_not_sent(e) if imports else str(e))
             return EXIT_INFRASTRUCTURE_ERROR
         except FolderNotAppliedError as e:
             task, not_applied = e.task, e
@@ -370,6 +460,23 @@ def _left_out(sending: str, args: argparse.Namespace) -> str:
     if args.project_dir is not None:
         return f"{sending} and --project-dir"
     return sending
+
+
+def _move_check(project_id: str) -> str:
+    """How to tell whether a move whose answer never came took its prompt, which stays unknown until it shows."""
+    return (
+        f"Check `aristotle tasks {project_id}`, which lists the prompt once Aristotle has taken it. Until then, whether "
+        "it lists only the earlier tasks, as while Aristotle copies the files, or says the project isn't found, as "
+        "while Aristotle moves the project and records the prompt, the prompt may still go in, and sending it again "
+        "could send it twice: if it still doesn't show after a few minutes, look at the project in the web app."
+    )
+
+
+def _not_sent(error: Exception) -> str:
+    """``error``'s message, as one sentence, then MOVE_NOT_SENT."""
+    message = str(error).rstrip()
+    stop = "" if message.endswith((".", "!", "?")) else "."
+    return f"{message}{stop} {MOVE_NOT_SENT}"
 
 
 def _uploaded(files: list[str], size: int) -> str:

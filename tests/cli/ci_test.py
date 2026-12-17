@@ -76,6 +76,7 @@ from tests.cli.conversation_test import (
     events,
     message,
     project,
+    property_page,
     snapshot,
     stated,
     status_event,
@@ -1159,15 +1160,17 @@ async def _follow(
     prompt: str | None = None,
     tasks: int = 1,
     status: TaskStatus = TaskStatus.COMPLETE,
+    project: Project | None = None,
     **kwargs,
 ) -> tuple[Run, AsyncMock]:
-    """_run with --project 1a2b, which resolves to _project()'s run, the first of its ``tasks``, started with ``prompt``,
-    by default one from this checkout and manifest, the latest in ``status``; returns the run and the resolve mock."""
+    """_run with --project 1a2b, which resolves to the run of ``project``, by default _project(), the first of its
+    ``tasks``, started with ``prompt``, by default one from this checkout and manifest, the latest in ``status``; returns
+    the run and the resolve mock."""
     fetch_prompt = AsyncMock(side_effect=lambda task: _started_here(action) if prompt is None else prompt)
     listed = [Mock(spec=AgentTask, status=status)] * tasks
     with (
         patch.object(Project, "_resolve", AsyncMock(return_value=("test-123", None))) as resolve,
-        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
+        patch.object(Project, "from_id", AsyncMock(return_value=project or _project())),
         patch.object(Project, "get_tasks", AsyncMock(return_value=(listed, None))),
         patch("aristotlelib.cli.command.ci.runner.fetch_prompt", fetch_prompt),
     ):
@@ -1217,10 +1220,14 @@ async def _refused(
     argv: tuple[str, ...] = (),
     tasks: int = 1,
     status: TaskStatus = TaskStatus.COMPLETE,
+    project: Project | None = None,
 ) -> str:
-    """Follow a run started with ``prompt``; assert --project exits 2 before waiting or reporting, and return why."""
+    """Follow a run of ``project`` started with ``prompt``; assert --project exits 2 before waiting or reporting, and
+    return why."""
     with caplog.at_level(logging.INFO, logger="aristotle"):
-        (run, _) = await _follow(action, ["--directory", str(repo), *argv], prompt=prompt, tasks=tasks, status=status)
+        (run, _) = await _follow(
+            action, ["--directory", str(repo), *argv], prompt=prompt, tasks=tasks, status=status, project=project
+        )
 
     assert run.code == EXIT_USAGE_ERROR
     run.wait.assert_not_awaited()
@@ -1408,6 +1415,21 @@ async def test_project_says_how_to_stop_a_run_of_other_properties_that_has_not_e
     )
 
     assert refusal.endswith(f"Pass the manifest the run was started with, or {FRESH}.{GOING}")
+
+
+async def test_project_suggests_no_cancel_for_a_refused_run_of_someone_elses_that_has_not_ended(
+    action: CIAction, repo: Path, caplog
+):
+    # Only its owner can cancel it.
+    started = _record(repo)
+    (repo / "fifo.v").write_text(PLANTED_BUG)
+    teammates = _project().model_copy(update={"read_only": True})
+
+    refusal = await _refused(
+        action, repo, caplog, _prompt_ending(started), status=TaskStatus.IN_PROGRESS, project=teammates
+    )
+
+    assert refusal.endswith(f"Report on that run from the files it started with, or {FRESH} to check these.")
 
 
 @pytest.mark.parametrize(("prompt", "tasks"), [(None, 2), ("Prove that the FIFO never overflows.", 1)])
@@ -1703,6 +1725,18 @@ async def test_project_says_it_left_the_run_going_by_default(action: CIAction, r
         await _follow(action, ["--directory", str(repo), "--no-junit"], final_status=None)
 
     assert caplog.messages[-1].startswith("The run goes on, as --project leaves it going.\n")
+    assert caplog.messages[-1].endswith("Cancel it with: aristotle cancel test-123")
+
+
+async def test_project_left_going_names_no_cancel_for_someone_elses_run(action: CIAction, repo: Path, caplog):
+    # Only its owner can cancel it.
+    teammates = _project().model_copy(update={"read_only": True})
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        await _follow(action, ["--directory", str(repo), "--no-junit"], final_status=None, project=teammates)
+
+    assert caplog.messages[-1].startswith("The run goes on, as --project leaves it going.\n")
+    assert caplog.messages[-1].endswith("Follow it with: aristotle show test-123")
 
 
 @pytest.mark.parametrize(("argv", "hinted"), [([], True), (["--on-timeout", "cancel"], False)])
@@ -6001,7 +6035,7 @@ def conversations() -> Iterator[None]:
 
 def _conversation(status: str, properties: list[dict], **fields) -> Callable[[httpx.Request], httpx.Response]:
     """What the server answers to each request of a run that is a conversation, one that ended as ``status`` with
-    ``properties``."""
+    ``properties``, two to a page of their route."""
     prompts = ["Check it"]
 
     def answer(request: httpx.Request) -> httpx.Response:
@@ -6022,9 +6056,13 @@ def _conversation(status: str, properties: list[dict], **fields) -> Callable[[ht
                 message(3, "agent", "All checked."),
                 status_event(4, status),
             )
+        if request.url.path.endswith("/properties"):
+            start = int(request.url.params.get("page_token", 0))
+            following = str(start + 2) if start + 2 < len(properties) else None
+            return property_page(*properties[start : start + 2], next_page_token=following, total=len(properties))
         if request.method == "POST":
             prompts.append(json.loads(request.content)["prompt"])
-        return snapshot(status, index=4, properties=properties, **fields)
+        return snapshot(status, index=4, **fields)
 
     return answer
 
@@ -6042,10 +6080,11 @@ def test_ci_checks_a_manifest_s_properties_in_a_conversation(
 ):
     # A conversation registers a property under a UUID, so each of the manifest's goes up with one, and comes back
     # under its own id.
+    # One of the manifest's comes on the second page of the conversation's properties.
     properties = [
         stated("proved") | {"property_id": runner.property_uuid("write_when_full")},
-        stated("refuted") | {"property_id": runner.property_uuid("read_when_empty")},
         stated("proved"),
+        stated("refuted") | {"property_id": runner.property_uuid("read_when_empty")},
     ]
     requests = api_server(*[_conversation("idle", properties)] * 20)
     report = tmp_path / "report.xml"
@@ -6069,13 +6108,29 @@ def test_ci_checks_a_manifest_s_properties_in_a_conversation(
         "write_when_full": True,
         "read_when_empty": False,
     }
+    pages = [r.url.params.get("page_token") for r in requests if r.url.path.endswith(f"/{PROJECT_ID}/properties")]
+    assert pages == [None, "2"]
 
 
+@pytest.mark.parametrize(
+    ("paused", "said"),
+    [
+        (
+            {"pause_reason": "credit_check_in", "credit_check_in": CHECK_IN},
+            "Aristotle paused at a credit check-in after using 1,200 credits.",
+        ),
+        (
+            {"pause_reason": "out_of_credits", "out_of_credits_scope": "member"},
+            "Aristotle paused because you reached your monthly credit budget. It keeps what it did. Nothing runs until "
+            "an organization admin raises that budget or the month ends in UTC",
+        ),
+    ],
+    ids=["check-in", "a member's monthly budget"],
+)
 def test_ci_stops_waiting_for_a_conversation_that_paused_for_credits(
-    repo: Path, api_server, conversations, monkeypatch, caplog
+    repo: Path, api_server, conversations, monkeypatch, caplog, paused, said
 ):
     properties = [stated("in_progress") | {"property_id": runner.property_uuid("write_when_full")}]
-    paused = {"pause_reason": "credit_check_in", "credit_check_in": CHECK_IN}
     api_server(*[_conversation("paused", properties, **paused)] * 20)
 
     with caplog.at_level(logging.INFO, logger="aristotle"):
@@ -6084,7 +6139,7 @@ def test_ci_stops_waiting_for_a_conversation_that_paused_for_credits(
     assert "Run paused: nothing runs until its owner resumes it or cancels it." in caplog.messages
     shown = next(m for m in caplog.messages if "formal verification" in m)
     assert "  SKIP  write_when_full  (in progress)\n  SKIP  read_when_empty  (not registered, run cut short)\n" in shown
-    assert "Aristotle paused at a credit check-in after using 1,200 credits." in shown
+    assert said in shown
 
 
 def test_ci_fails_a_conversation_that_aristotle_stopped_for_the_user(

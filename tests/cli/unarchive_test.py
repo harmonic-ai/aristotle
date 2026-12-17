@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from aristotlelib import api_request
-from aristotlelib.api_request import AristotleAPIError
+from aristotlelib.api_request import AristotleAPIError, AristotleNotFoundError
 from aristotlelib.cli.command.unarchive import UnarchiveAction
 from aristotlelib.cli.controller import main
 from aristotlelib.project import Project, ProjectStatus
@@ -76,7 +76,12 @@ async def test_unarchive_of_a_project_you_cannot_unarchive_exits_4(caplog, capsy
     action = _action()
     not_found = AristotleAPIError("API request failed with status 404: Project not found", status_code=404)
 
-    with patch(UNARCHIVE_BY_ID, AsyncMock(side_effect=not_found)):
+    unreadable = AristotleNotFoundError("project", PROJECT_ID, 403)
+
+    with (
+        patch(UNARCHIVE_BY_ID, AsyncMock(side_effect=not_found)),
+        patch.object(Project, "from_id", AsyncMock(side_effect=unreadable)),
+    ):
         assert await action.run_action(action.parser.parse_args([PROJECT_ID, "--json"])) == 4
 
     assert caplog.messages == [f"Project {PROJECT_ID} not found, or not yours to unarchive."]
@@ -132,3 +137,65 @@ def test_a_proxys_refusal_page_is_reported_as_a_refusal_not_as_a_missing_project
 
     assert "proxy" in caplog.text
     assert "not yours to unarchive" not in caplog.text
+
+
+def _teammates_archived(**fields) -> Project:
+    """Someone else's archived project in the caller's organization, as a read by its id gives it."""
+    return Project(
+        project_id=PROJECT_ID,
+        status=ProjectStatus.IDLE,
+        created_at=datetime(2026, 11, 1),
+        last_updated=datetime(2026, 11, 15),
+        description="Old fifo",
+        has_input=True,
+        has_files=True,
+        archived_at=datetime(2026, 11, 15),
+        read_only=True,
+        owner_initials="AL",
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    ("can_archive", "says"),
+    [
+        (
+            False,
+            f"You can read project {PROJECT_ID} (AL's), but only its owner or an admin of its organization "
+            "can unarchive it, with a key from its organization.",
+        ),
+        (True, f"Project {PROJECT_ID} not found, or not yours to unarchive."),
+    ],
+    ids=["a member", "an admin"],
+)
+async def test_a_404_on_unarchiving_a_teammates_project_says_whose_it_is_unless_the_caller_may_unarchive_it(
+    can_archive, says, caplog
+):
+    action = _action()
+    not_found = AristotleAPIError("API request failed with status 404: Project not found", status_code=404)
+
+    with (
+        patch(UNARCHIVE_BY_ID, AsyncMock(side_effect=not_found)) as unarchive,
+        patch.object(Project, "from_id", AsyncMock(return_value=_teammates_archived(can_archive=can_archive))),
+    ):
+        assert await action.run_action(action.parser.parse_args([PROJECT_ID])) == 4
+
+    unarchive.assert_awaited_once_with(PROJECT_ID)
+    assert caplog.messages == [says]
+
+
+async def test_unarchive_of_a_teammates_project_reads_nothing_first_so_an_admin_can_unarchive_it(caplog):
+    unarchived = _teammates_archived(can_archive=True).model_copy(update={"archived_at": None})
+    action = _action()
+
+    with (
+        patch(UNARCHIVE_BY_ID, AsyncMock(return_value=unarchived)) as unarchive,
+        patch.object(Project, "from_id", AsyncMock()) as from_id,
+        caplog.at_level(logging.INFO),
+    ):
+        assert await action.run_action(action.parser.parse_args([PROJECT_ID])) is None
+
+    # Aristotle decides who may unarchive it: its owner, or an admin of its organization.
+    from_id.assert_not_awaited()
+    unarchive.assert_awaited_once_with(PROJECT_ID)
+    assert caplog.messages == [f"Project {PROJECT_ID} unarchived."]

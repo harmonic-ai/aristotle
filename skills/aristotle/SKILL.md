@@ -1,15 +1,60 @@
 ---
 name: aristotle
-description: Formally verify code with Harmonic's Aristotle through the `aristotle` CLI. Submits a project, answers its questions, reports which properties were proved or refuted, and keeps an existing `aristotle.toml`, the properties `aristotle ci` checks, in step with the code. Use when the user asks to prove, formally verify or find a counterexample to a property of their code, mentions Aristotle or `aristotle.toml`, or changes code or a spec that an `aristotle.toml` covers.
+description: Formally verify code with Harmonic's Aristotle, through its hosted MCP server or the `aristotle` CLI. Submits a project, answers its questions, reports which properties were proved or refuted, and keeps an existing `aristotle.toml`, the properties `aristotle ci` checks, in step with the code. Use when the user asks to prove, formally verify or find a counterexample to a property of their code, mentions Aristotle or `aristotle.toml`, or changes code or a spec that an `aristotle.toml` covers.
 ---
 
 # Aristotle
 
 Aristotle formally verifies code. You state a property in plain language, or name an assertion or a function in the
-code, and Aristotle either proves it or finds a counterexample. This skill targets **aristotlelib 3.8.0**. Its commands are for POSIX shells; in
-Windows PowerShell, read [references/windows.md](references/windows.md) first.
+code, and Aristotle either proves it or finds a counterexample. You reach it through Aristotle's hosted MCP server,
+which the Aristotle plugin connects, or through the `aristotle` CLI. This skill targets **aristotlelib 3.9.0**. Its
+CLI commands are for POSIX shells; in Windows PowerShell, read [references/windows.md](references/windows.md) first.
 
-## Before the first command
+## The MCP or the CLI
+
+Aristotle's MCP server has tools such as `start_run`, `wait_for_run` and `list_properties`. Your agent may list them
+under longer names, or only after a tool search for `aristotle`: in Claude Code,
+`mcp__plugin_aristotle_aristotle__start_run` from the plugin's server, or `mcp__aristotle__start_run` from one the user
+added as `aristotle`. In Codex, the plugin's server is itself named `aristotle`.
+
+- **First, a private deployment:** before you use the MCP, read `ARISTOTLE_WEB_URL` with
+  `printenv ARISTOTLE_WEB_URL`, or `$env:ARISTOTLE_WEB_URL` in PowerShell. When it names a host other than
+  `aristotle.harmonic.fun`, the user's Aristotle is that deployment, and the plugin's MCP server connects to the public
+  one instead. Use the CLI, which reads that variable, and don't ask the user to sign in to the MCP. If they tell you
+  they connected their deployment's own MCP server, use only that server's tools, never the plugin's server's. Tell
+  the two apart by the address `claude mcp get <name>` or `codex mcp get <name>` prints: the plugin's is
+  `https://aristotle.harmonic.fun/mcp`.
+- **The CLI for what only it does:** `aristotle ci`, `aristotle ci setup`, `aristotle review`,
+  [keeping `aristotle.toml` current](#keeping-aristotletoml-current), and anything else that reads the git checkout.
+  **The MCP for the rest:** sending code, following a run, answering its questions, reading results, continuing a
+  project and downloading its files.
+- **With only one of them,** use it for everything it can do. The MCP is there when its tools are, or when your agent
+  says its server needs sign-in; the CLI is there when `aristotle --version` prints `aristotlelib 3.`. A job only the
+  CLI does needs it installed and logged in, as [Before the first CLI command](#before-the-first-cli-command) says:
+  the MCP's sign-in doesn't carry over to the CLI.
+- **With both,** use the MCP for the rest when it's signed in, and the CLI when only the CLI is: the CLI does every job
+  this skill describes, so a user whose CLI is signed in needn't sign in to the MCP. The MCP is signed in when its
+  tools answer, and the CLI when `aristotle list --limit 1 --json` exits 0. When neither is, ask the user to sign in
+  to the MCP, which needs no API key, unless the job needs the CLI.
+- **Signing in to the MCP** is the user's to do, in their browser, with their Aristotle account. In Claude Code, if you
+  have a tool that starts the server's sign-in, call it and give the user the link it returns; otherwise ask them to
+  run `/mcp`, pick `plugin:aristotle:aristotle` (or `aristotle`, if they added the server themselves) and choose
+  Authenticate. In Codex, they run `codex mcp login aristotle`. A headless session, such as `claude -p` or
+  `codex exec`, can't sign in: use the MCP there only if it's signed in already. If the sign-in fails, or the MCP
+  answers that it isn't on for the account, use the CLI, as
+  [Before the first CLI command](#before-the-first-cli-command) says.
+- A project started one way can be followed the other way by its id, when both are signed in to the project's
+  organization: a CLI key is for one organization, and the MCP starts runs in the user's primary one unless told
+  otherwise.
+
+With the MCP, follow the server's instructions and its tools' descriptions. For code on the user's machine, call
+`create_upload`, run the commands its answer gives, which pack the folder without credentials and send it, then pass
+its `upload_id` to `start_run`, or to `continue_run` to update a project. Follow a run with `wait_for_run`, and answer
+its questions with `answer_question`, working out each answer as [Answering questions](#answering-questions) says. The
+[Ground rules](#ground-rules) hold on both paths, and so does [Reading the results](#reading-the-results): a proof is
+only as strong as its statement.
+
+## Before the first CLI command
 
 1. Run `aristotle --version`. It must print `aristotlelib 3.` followed by the rest of the version.
    - If the command isn't found, or prints `aristotlelib 2.` or older, ask the user to install it with
@@ -65,8 +110,8 @@ Windows PowerShell, read [references/windows.md](references/windows.md) first.
   user that rather than submitting one. The one exception is a statement Aristotle published, which a `lean` property
   checks once its file is committed unchanged
   ([references/aristotle-toml.md](references/aristotle-toml.md#lean-statements)). To verify existing code, always
-  pass `--project-dir`: without it only the prompt goes up, and unless the prompt includes the code itself or asks
-  Aristotle to design new hardware, the run verifies nothing.
+  send it, with `--project-dir` or `create_upload`: without it only the prompt goes up, and unless the prompt includes
+  the code itself or asks Aristotle to design new hardware, the run verifies nothing.
 - Every run is a paid agent run. Most take under an hour, about one in ten a few hours and a rare one a day or more,
   since a proof can take verification specialists weeks to months by hand: tell the user so when one starts (in a
   [headless session](#long-waits), in your final report instead), and treat a long run as working, not stuck. Start
@@ -87,6 +132,17 @@ Windows PowerShell, read [references/windows.md](references/windows.md) first.
   `aristotle.toml` so CI checks this property?". The exception is code that an `aristotle.toml` already covers: a change
   you make to it keeps the manifest current (see [Keeping aristotle.toml current](#keeping-aristotletoml-current)).
 - Pass a project's full id, rather than a prefix of it or its name.
+- For a teammate's project, take the full id from the link to it in the web app, or find it with
+  `aristotle list --organization --limit 100 --json`, passing each page's `pagination_key` back as `--pagination-key`
+  for older ones, and pass its `project_id`: a name or id prefix finds only the user's own projects. The list holds the
+  organization's projects where the organization shares projects between its members, and otherwise the command exits 4.
+  In the list, `read_only` is `true` for each that isn't the user's, with its `owner`. If stderr says other members'
+  conversation projects are left out, as an older server's list does, ask the user for the link when the project isn't
+  listed. Read it with `show`, `properties` and `download`, but don't change it: only its owner can, though an admin of
+  the organization can also archive, unarchive or delete it. For anyone else, a command that would change it exits 4,
+  saying whose it is. Only its owner can answer its questions: a `--non-interactive` wait on it doesn't stop for them,
+  and exits 10 while Aristotle waits for its owner's answers, with stdout holding the project, not the questions. Tell
+  the user, rather than answer.
 - If git refuses a folder (its message names `safe.directory`), ask the user what to do: never change git's
   configuration yourself. Ask the user before changing their ignore rules, too.
 
@@ -165,16 +221,22 @@ with `--json` in place of `--non-interactive`, and without `timeout` or `--desti
 is sent. Until `task.status` shows the run has finished, run `aristotle show <project-id> --json` and
 `aristotle questions <project-id> --json`, which don't wait, then `sleep 100`, as one foreground command, and answer
 what Aristotle asks. Then run `aristotle download <project-id> --destination <out>/result.tar.gz`, and read the last
-`show --json`, which exits 0 whatever the status, as the exit-code table reads a finished run.
+`show --json`, which exits 0 whatever the status, as the exit-code table reads a finished run. A `PAUSED` status stops
+the polling short of the download: tell the user what the exit-10 row says to tell them. Once they say to resume a
+project of their own, run `aristotle continue <project-id> Continue --json`, without `--wait`, which returns once the
+prompt is sent, then poll again.
 
 ### Finding a run that may exist
 
 A `submit` or `aristotle ci` that exited 7, or a `submit` that stopped before stderr showed `Project created:`, may have
 made its project, which can take a few minutes to appear. Look in `aristotle list --json` for a project created after
 the command started (`created_at`, in UTC), and again a few minutes later: a `submit` whose reply was lost may not carry
-its `--name`. After `continue`, look in `aristotle tasks <id> --json`; after `questions --answer`, in
-`aristotle questions <id> --json`, where an answered question has `response` set. Carry on with what you find, and send
-the request again only if it isn't there.
+its `--name`. After `continue`, look in `aristotle tasks <id> --json`, and again a few minutes later, as a prompt that
+moves an older project to a conversation project goes in once Aristotle has copied its files. Until that prompt shows
+there, its outcome is unknown, whether the list holds only the earlier tasks or the project isn't found: don't send it
+again, and if it still doesn't show a few minutes later, tell the user, who can look at the project in the web app.
+After `questions --answer`, look in `aristotle questions <id> --json`, where an answered question has `response` set.
+Carry on with what you find, and send any other request again only if it isn't there.
 
 ## Exit codes and what to do next
 
@@ -188,12 +250,12 @@ command again, or resume a run it had already started rather than start another.
 |---|---|---|
 | 0 | The run finished `COMPLETE`. | [Read the results](#reading-the-results). |
 | 1 | The run finished without completing the request. | Report what `task.output_summary` and the properties say was and wasn't established. If `task.budget_failure_reason_name` is set, billing stopped the run: tell the user what the summary says. Resume it in a few minutes for `BILLING_UNAVAILABLE`, and otherwise only once an organization admin has bought credits or, for `TRIAL_CREDIT_CONCURRENCY_LIMIT`, once their other project has finished. |
-| 10 | Aristotle is waiting for answers; stdout holds the questions. | [Answer them](#answering-questions), then resume. |
+| 10 | Aristotle is waiting for answers; stdout holds the questions. Or a conversation project's run paused for credits, and stdout holds the project, with `task.status` `PAUSED`. | [Answer them](#answering-questions), then resume. For a paused run, tell the user what `task.output_summary` says, and only once they say to, run the `aristotle continue <project-id> Continue` command that stderr names, which spends credits, in a `timeout` slice as under [Long waits](#long-waits): running `show` again doesn't end a pause. If `task.out_of_credits_scope` is `member`, they reached their monthly credit budget, which an organization admin can raise: don't tell them to buy credits. On a teammate's project, where `task.read_only` is `true`, stderr names no such command, since only the project's owner can resume it, and scope `member` means the owner reached their budget. |
 | 2 | Usage error, such as a bad argument or an ambiguous project name. | Read stderr and fix the command. Use the full project id. |
-| 3 | The run failed or was cancelled, or the command couldn't finish. | If stderr says nothing was done or no run was started (under `--json`, `{"outcome": "not_processed"}`), run the same command again, after the wait its message asks for, if any; if the files weren't saved, run `aristotle download <id> --destination <out>/result.tar.gz`. Otherwise read `task.status` with `aristotle show <id> --json`: resume a `QUEUED` or `IN_PROGRESS` run, report a `FAILED` or `CANCELED` one, and otherwise retry later. |
+| 3 | The run failed or was cancelled, or the command couldn't finish. | If stderr says nothing was done or no run was started (under `--json`, `{"outcome": "not_processed"}`), run the same command again, after the wait its message asks for, if any, unless it says the project can't run anymore or its files need more disk than their sandbox can hold, which only the user can settle: report that; if the files weren't saved, run `aristotle download <id> --destination <out>/result.tar.gz`. Otherwise read `task.status` with `aristotle show <id> --json`: resume a `QUEUED` or `IN_PROGRESS` run, report a `FAILED` or `CANCELED` one, and otherwise retry later. |
 | 4 | Not found, or refused: a closed question or an ended run. | Check the ids, for example with `aristotle questions <id> --json`. Don't retry the same command. |
 | 5 | No API key, or Aristotle rejected it, or it can't be sent (blank, or a space, a control or a non-ASCII character in it). From `aristotle login`, the user denied the login or its code expired. | Ask the user which way to log in (see above). After a denied or expired login, ask before starting another. |
-| 6 | Rate limited: too many projects in progress, or too many requests. Or the organization doesn't have the credits to start a run. | If stderr says the organization needs credits, tell the user what it says: where to buy them, and, when Aristotle names it, which organization needs them. Run the command again only once that's done, or, when it says each active run needs a credit, once another of the organization's runs has finished. If it says too many runs or projects are in progress, `aristotle list --status RUNNING --json` shows what is running: wait for one to finish and retry, or ask the user whether to cancel one of theirs. If it names the account's hourly budget of read-only .lean files, run `aristotle ci` again once the hour it says ends is out. Otherwise wait a minute and run the same command again. |
+| 6 | Rate limited: too many projects in progress, or too many requests. Or the organization doesn't have the credits to start a run, or the user reached their monthly credit budget. | If stderr says the user reached their monthly credit budget, or Aristotle's message says `Contact an admin of your organization to continue`, they reached the monthly credit budget an organization admin set for them: tell them that an admin can raise it, not to buy credits, even where an older CLI goes on to say where to buy them, and run the command again only once an admin has, or once the month ends in UTC. Otherwise, if stderr says the organization needs credits, tell the user what it says: where to buy them, and, when Aristotle names it, which organization needs them. Run the command again only once that's done, or, when it says each active run needs a credit, once another of the organization's runs has finished. If it says too many runs or projects are in progress, `aristotle list --status RUNNING --json` shows what is running: wait for one to finish and retry, or ask the user whether to cancel one of theirs. If it names the account's hourly budget of read-only .lean files, run `aristotle ci` again once the hour it says ends is out. Otherwise wait a minute and run the same command again. |
 | 7 | The request may have gone through, but its response was lost. | Don't send it again yet: [look for it](#finding-a-run-that-may-exist). If stderr says an earlier copy was still in progress, wait a minute first. |
 | 124, 130 | `timeout` ended a slice (124), or Ctrl-C did (130). | Resume, as under [Long waits](#long-waits). |
 | 141 | stdout or stderr was closed early, for example by `\| head`. | Don't send it again: resume, with stdout and stderr going to files. |
@@ -238,8 +300,9 @@ run ended), `task.output_summary` (Aristotle's summary) and:
 - `properties`: each one's `name`, `outcome` (`proved`, `refuted`, `in_progress`, `unresolved` or `unchecked`) and
   `source_name` (`USER` if the user asked for it, `AGENT` if Aristotle suggested it).
 
-All three are `null` when the project's tasks couldn't be listed (exit 3, or 6 from `show`). Never send the run again
-for that: `task.status` says whether it has finished, and a later `aristotle show <id> --json` gets them.
+All three are `null` when the project's tasks couldn't be listed (exit 3, or 6 from `show`), or when its properties
+couldn't be read, which leaves the exit code as it is. Never send the run again for that: `task.status` says whether it
+has finished, and a later `aristotle show <id> --json` gets them.
 
 `aristotle properties <id> --json` lists every property under `declarations`, with its `description` (the property as
 Aristotle formalized it), `source_file` and `source_anchor` (the text of its line, to look for if the file has
@@ -251,6 +314,13 @@ Every `REFUTED` property requires `evidence`: 1 (`COUNTEREXAMPLE`), 2 (`NEGATION
 `EVIDENCE` column or `Evidence` field, and `aristotle property` shows the message before `Artifacts`.
 Use `--status REFUTED` to list all refutations; the status filter does not select evidence kinds. A property with
 `BOTH` counts once in `refuted`.
+Each property can also have a `priority`, `high`, `medium` or `low`, with a `priority_reason`: how bad it is for the
+people who ship or run the code if the property doesn't hold, whatever its status, as Aristotle rated it. A null
+priority means none is available, because Aristotle didn't rate the property or the account isn't shown priority, not
+that it's low. Read priorities with `aristotle properties <id> --json`, which lists the highest priority first; the
+`properties` in submit, show and continue results don't carry them. Where the MCP's `list_properties` and
+`get_property` results have `priority` and `priority_reason`, they mean the same. Report high priority refutations
+first.
 
 `aristotle download <id> --destination <out>/result.tar.gz` saves the project's files, including any that Aristotle
 wrote. Extract them into a scratch directory and compare. Never unpack them over the user's files.
@@ -369,9 +439,10 @@ Then check it:
 
 - **3.0.0**, and the pre-releases below, work as described here, except:
   - A refusal for credits exits 3, quoting Aristotle's answer with `OUT_OF_CREDITS`, with nothing on stdout under
-    `--json`: no run was started, so go by the exit-6 row, and tell the user that an organization admin can buy
-    credits at https://aristotle.harmonic.fun/settings/billing. A `submit` or `continue` whose stderr quotes
-    `BILLING_UNAVAILABLE` exits 7, though nothing was created: run it again in a few minutes.
+    `--json`: no run was started, so go by the exit-6 row. Unless the answer's `scope` is `member`, tell the user that
+    an organization admin can buy credits at https://aristotle.harmonic.fun/settings/billing. A `submit` or
+    `continue` whose stderr quotes `BILLING_UNAVAILABLE` exits 7, though nothing was created: run it again in a few
+    minutes.
   - A run billing stopped says only that it ran out of budget, and results have no `budget_failure_reason`:
     `task.output_summary` says when billing stopped it.
 - **3.0.0 pre-releases** (`3.0.0rc` and a number) work as described here, except:

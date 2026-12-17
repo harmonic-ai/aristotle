@@ -27,9 +27,11 @@ FIELDS = {
     "ProjectAnswerRequest": "operation_id answer",
     "ProjectInterruptRequest": "operation_id",
     "Upload": "upload_id upload_url",
-    "Project": "project_id title created_at archived_at status unresolved_reason blocked pause_reason credit_check_in "
-    "has_files questions properties index",
-    "ProjectSummary": "project_id title created_at archived_at status unresolved_reason blocked has_files",
+    "Project": "project_id title created_at archived_at status unresolved_reason blocked pause_reason "
+    "out_of_credits_scope credit_check_in has_files questions properties index",
+    "ProjectSummary": "project_id title created_at archived_at status unresolved_reason blocked has_files owner read_only "
+    "can_archive",
+    "APIProjectOwner": "display_name initials",
     "ProjectPage": "projects next_page_token",
     "ProjectCreditCheckIn": "credits_used",
     "ProjectQuestion": "question_id content suggestions response",
@@ -37,7 +39,8 @@ FIELDS = {
     "ProjectProperty": "property_id name lean_declaration_fully_qualified_name description source status "
     "unresolved_reason files",
     "ProjectDatedProperty": "property_id name lean_declaration_fully_qualified_name description source status "
-    "unresolved_reason files finalized",
+    "unresolved_reason files finalized priority priority_reason",
+    "ProjectPropertyPage": "properties next_page_token",
     "ProjectPropertyFile": "kind file anchor line_range",
     "ProjectFileLineRange": "start_line end_line",
     "ProjectFileRef": "path",
@@ -48,10 +51,17 @@ FIELDS = {
     "ProjectPropertyEvent": "index created_at kind property_id property change previous",
     "ProjectSubagentEvent": "index created_at kind status",
     "ProjectCreditCheckInEvent": "index created_at kind",
-    "ProjectOutOfCreditsEvent": "index created_at kind",
+    "ProjectOutOfCreditsEvent": "index created_at kind scope",
 }
-# The fields of FIELDS that can't be null but that a server may not send yet: each reads as null where it is left out.
-NOT_YET_SENT = {"ProjectDatedProperty": "finalized"}
+# Fields of FIELDS that the API never sends as null but that a server may leave out: one it doesn't send yet, or one
+# it may no longer send, such as a project's properties. Each reads as null where it is left out. The document must
+# still list each one.
+NOT_YET_SENT = {
+    "Project": "properties",
+    "ProjectDatedProperty": "finalized",
+    "ProjectSummary": "owner read_only can_archive",
+    "ProjectOutOfCreditsEvent": "scope",
+}
 
 
 def main() -> None:
@@ -73,7 +83,7 @@ def main() -> None:
         unsent = NOT_YET_SENT.get(name, "").split()
         schema["required"] = [
             field
-            for field in schema["required"]
+            for field in schema.get("required", [])
             if field in schema["properties"]
             and field not in unsent
             and {"type": "null"} not in schema["properties"][field].get("anyOf", [])

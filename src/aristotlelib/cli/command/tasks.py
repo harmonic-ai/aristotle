@@ -70,7 +70,7 @@ class TasksAction(APIAction):
         project = await project_from_reference(args.project_id)
         if project.conversation:
             # A conversation has no tasks, and shows its work as one.
-            task, _ = await conversation.read(project.project_id)
+            task, _ = await conversation.read(project.project_id, project.read_only)
             tasks, pagination_key = [task], None
         else:
             try:

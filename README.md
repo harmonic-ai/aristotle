@@ -14,7 +14,8 @@ Which to use:
 
 - In a chat assistant such as claude.ai, Claude Desktop or ChatGPT, connect the [hosted MCP server](#mcp-server).
 - In a terminal, a coding agent working in your checkout, a script or CI, use this CLI. It uploads the folder, follows
-  long runs and saves the results.
+  long runs and saves the results. In Claude Code, the [Aristotle plugin](#coding-agents) gives a coding agent the
+  hosted MCP server too.
 - In the browser, the [web app](https://aristotle.harmonic.fun) shows your projects, their questions and their results.
 
 ## Quick start
@@ -103,7 +104,7 @@ Wherever a command takes a project, you can give its id, the first 8 or more cha
 
 | Command | What it does |
 |---|---|
-| `aristotle list` | Lists your recent projects, and whether each one is running. |
+| `aristotle list` | Lists your recent projects, and whether each one is running. Where your organization shares projects between its members, `--organization` lists theirs too, with their owners. |
 | `aristotle show <project>` | Shows the status of the latest run. At a terminal, it follows a running one. |
 | `aristotle continue <project> "<prompt>" --wait` | Sends a project another instruction. The run in progress picks it up, or a new run starts. With `--send-folder`, it also sends the `--project-dir` folder to an idle project, each file replacing the project's at its path. |
 | `aristotle questions <project>` | Lists Aristotle's questions, and lets you answer the pending ones. |
@@ -116,6 +117,11 @@ Wherever a command takes a project, you can give its id, the first 8 or more cha
 | `aristotle delete <project>` | Deletes a project for good, after asking. Its runs and results go with it, and its shared link stops working. |
 | `aristotle archive <project>` | Archives a project: `aristotle list` leaves it out, and `aristotle list --archived` lists it. Until it's unarchived, commands other than `unarchive` take it only by its full id, which `aristotle list --archived` shows. Given a name or id prefix no other project has, they say how to bring it back. |
 | `aristotle unarchive <project>` | Brings an archived project back. |
+
+Where your organization shares projects between its members, these commands take a teammate's project too, by its full
+id, as `aristotle list --organization` shows it or the link to it in the web app gives it: a name or id prefix finds
+only your own. You can read a teammate's project, but only its owner can change it, though an admin of the organization
+can also archive, unarchive or delete it.
 
 During a run, Aristotle may ask how you want your code verified, such as which reset polarity or input ranges to
 assume, and it waits up to 15 minutes for each answer. With `--wait`, the CLI shows each question as it comes, with
@@ -191,14 +197,20 @@ itself, which you approve in your browser, or whether you'd rather run `aristotl
 then checks that it can reach Aristotle, and reports what it set up and anything left for you to do.
 
 The skill, [`skills/aristotle`](https://github.com/harmonic-ai/aristotle/tree/main/skills/aristotle), is an
-[Agent Skill](https://agentskills.io) that teaches your agent to use the CLI. With it, an agent submits projects,
-answers Aristotle's questions from your code and docs, reads which properties hold, and keeps `aristotle.toml` in
-step with the code it changes. To install the skill yourself in Claude Code:
+[Agent Skill](https://agentskills.io) that teaches your agent to use the [hosted MCP server](#mcp-server) and the CLI.
+With it, an agent submits projects, answers Aristotle's questions from your code and docs, reads which properties
+hold, and keeps `aristotle.toml` in step with the code it changes. To install it yourself in Claude Code, as the
+Aristotle plugin:
 
 ```bash
 claude plugin marketplace add harmonic-ai/aristotle
 claude plugin install aristotle@harmonic
 ```
+
+The plugin also connects the hosted MCP server, so your first run needs no CLI and no API key. Sign in with your
+Aristotle account when your agent asks, or run `/mcp` in a session, pick `plugin:aristotle:aristotle`, and choose
+Authenticate. The agent still uses the CLI for what only the CLI does, such as `aristotle ci`, and when the MCP
+isn't on for your account.
 
 The line you paste points to the
 [agent setup guide](https://github.com/harmonic-ai/aristotle/blob/main/docs/agent-setup.md), which has every step,
@@ -210,12 +222,17 @@ Aristotle runs a hosted MCP server at `https://aristotle.harmonic.fun/mcp`. Conn
 OAuth, such as claude.ai, Claude Desktop, ChatGPT in developer mode, Cursor, Codex, or VS Code, and sign in with your
 Aristotle account.
 
-In Claude Code, add the server with this command. Then run `/mcp` in a session, pick `aristotle`, and choose
-Authenticate:
+In Claude Code, the [Aristotle plugin](#coding-agents) connects the server for you. Without the plugin, add the server
+with this command. Then run `/mcp` in a session, pick `aristotle`, and choose Authenticate:
 
 ```bash
 claude mcp add --transport http --scope user aristotle https://aristotle.harmonic.fun/mcp
 ```
+
+The plugin's server is the one at `aristotle.harmonic.fun`. On a private deployment, add your deployment's server with
+the command above, its address in place of `aristotle.harmonic.fun`, and turn the plugin's server off in `/mcp`. While
+`ARISTOTLE_WEB_URL` names your deployment, the plugin's skill uses the CLI, unless you tell your agent you've connected
+your deployment's server.
 
 ## Scripts and automation
 
@@ -246,9 +263,9 @@ Every command exits with one of these codes, so a script can tell a failed run f
 | 3 | The command couldn't complete: the run failed or was cancelled, a wait ended before the run did, or an error outlasted the retries. |
 | 4 | No such project, run, property, or question for your key, or Aristotle refused the action on it. |
 | 5 | No API key, Aristotle rejected the key, or a login was denied in the browser or its code expired. |
-| 6 | Rate limited: too many runs in progress, or too many requests at once. Or your organization doesn't have the credits to start a run. |
+| 6 | Rate limited: too many runs in progress, or too many requests at once. Or your organization doesn't have the credits to start a run, or you reached the monthly credit budget an organization admin set for you. |
 | 7 | The request may have gone through. Check before you send it again. |
-| 10 | A `--non-interactive` wait stopped for Aristotle's questions. |
+| 10 | A `--non-interactive` wait stopped for Aristotle's questions, or a wait ended where a conversation project's run paused. |
 | 130 | Interrupted by Ctrl-C or SIGTERM. A run you were following keeps going, unless `aristotle ci` or `aristotle review` started it. |
 | 141 | stdout or stderr closed early, for example by `\| head`, on Linux and macOS. |
 
@@ -257,9 +274,12 @@ minutes. A wait survives an outage of up to 10 minutes. The CLI sends a `submit`
 when Aristotle can't have acted on it.
 
 When a request may have gone through, the CLI exits 7. Check for it (`aristotle list`, `aristotle tasks <project>`,
-or `aristotle questions <project> --json`) before you send it again. When the CLI says nothing was done or no run was
-started (exit 3, or 6 when rate limited or out of credits), it's safe to run the same command again, once an
-organization admin has bought credits if it was refused for them.
+or `aristotle questions <project> --json`) before you send it again, except a `continue` that moves an older project
+to a conversation project: until its prompt shows in `aristotle tasks`, its outcome stays unknown, and sending it again
+could send it twice, as the CLI says. When the CLI says nothing was done or no run was started (exit 3, or 6 when rate
+limited or out of credits), it's safe to run the same command again, once an organization admin has bought credits if
+it was refused for them. If you reached your monthly credit budget, run it again once an organization admin has raised
+it, or once the month ends in UTC.
 
 The [CLI reference](https://github.com/harmonic-ai/aristotle/blob/main/docs/cli-reference.md) has every `--json`
 shape and field, each exit code in full, and a script that answers questions.

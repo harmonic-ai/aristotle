@@ -289,7 +289,7 @@ it makes without publishing it goes unseen.
 
 The GitLab and Jenkins recipes below pull the image `ghcr.io/harmonic-ai/aristotle:3`, which
 each release publishes. The GitHub Action runs the same image at its own release's version, so
-`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.8.0` stays on 3.8.0. The image is
+`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.9.0` stays on 3.9.0. The image is
 built for x86-64 (`linux/amd64`) only, so a runner on Arm needs x86-64 emulation to run it.
 
 Until Aristotle can re-check results it has already established, every `aristotle ci` run is a
@@ -517,6 +517,208 @@ verify from the files git tracks: the files it lets up go with the design, and o
 verifies them. What the option never lets
 through is under [Security and data handling](#security-and-data-handling).
 
+### Rust crates and Cargo workspaces
+
+The step uploads a Rust crate as it does any code: the files git tracks in the folder it checks, less those a
+`.gitignore` rule matches. For a single crate, that folder must hold its `Cargo.toml`, its sources, any other file its
+build reads, and each crate it depends on by `path`. A crate in a git submodule, or a file there that a build reads,
+doesn't go up when the step checks a folder above the submodule, as git tracks the submodule's commit there, not its
+files. When the step checks a folder in the submodule, the files the submodule's own git tracks there go up, and the
+run takes its name from the submodule's repository and commit. To upload such a crate or file with the crates outside
+the submodule, check the submodule out and copy it into a folder of the checkout, as below, without any `.git` file or
+folder in the copy, so that `git add` stages its files. A file the build reads doesn't go up under a name the step
+takes for a credential's, such as one ending in `.pem` or `.key`, which [Security and data
+handling](#security-and-data-handling) lists: the step names each such file it leaves out. Give such a file another
+name, and write that name where your code names it. Cargo checks each file a vendored crate's `.cargo-checksum.json`
+lists, whether the build reads it or not: where the step leaves one out, take its entry out of that file. A symbolic
+link goes up only where the file it points to goes up too, and a link to a folder never does: where the build reads
+through one, put the folder's files at the link's path. Cargo also reads a `.cargo/config.toml` in each folder above
+the crate, but only one inside the folder goes up. Name the folder with `--directory`, or the GitHub Action's
+`working-directory`, unless it is the checkout's top. Commit its `Cargo.lock` too, and drop any `.gitignore` rule that
+matches it, so that the run builds the versions it pins: without one, Aristotle generates its own. Aristotle's
+preparation fails on a `Cargo.toml` that spells `dev_dependencies` or `build_dependencies` with an underscore, which
+Cargo takes with a warning before edition 2024, and on a workspace root `Cargo.toml` that starts with a byte-order
+mark: spell those tables with a hyphen, and save that file without the mark. The step warns of a dependency on a
+relative path outside the folder, which Aristotle leaves out of the workspace it prepares, so the code that needs it
+can't build. In your pipeline's path filter, list the crate's `Cargo.toml`, `Cargo.lock`, sources and any other file
+its build reads, the folder of each path dependency, and `aristotle.toml`.
+
+A Cargo workspace whose crates are all in the folder of its root `Cargo.toml`, none of them, nor any file their build
+reads, in a submodule, goes up whole when the step checks that folder: the simplest upload, even when the properties
+are about one or two of its crates. A crate's own folder holds neither the workspace's `Cargo.lock` nor the root's
+`Cargo.toml`, whose `[patch]`, `[profile]` and `resolver` settings apply to every member, nor the crates beside it.
+Without them, a crate that takes values with `workspace = true`, or depends on a crate beside it, doesn't build, and
+one that builds may build differently. Aristotle fetches dependencies only from crates.io and from public HTTPS Git
+repositories on GitHub, GitLab and Codeberg, not over SSH or with credentials. To upload only the crates you check, as
+when the whole workspace is over the 100 MB limit, or a crate you don't check needs a dependency from anywhere else,
+make a smaller workspace from them in a folder of the checkout:
+
+1. Copy in, each at its path from the workspace's root, the root's `Cargo.toml`, its `Cargo.lock` where it has one,
+   the folder of each crate you check, and those of the crates they need to build: each path dependency that isn't
+   optional or a dev-dependency, and each folder that a `[patch]` entry you keep names. Kept at those paths, the path
+   entries of the root's `Cargo.toml` still lead where they did. Copy only the files the upload would hold, those git
+   tracks less those a `.gitignore` rule matches, as the example does with `git ls-files`, or with the submodule's own
+   for a crate in one: a file such a rule keeps out, tracked or not, would go up from the copy wherever the rule no
+   longer matches it at its new path. Lean's build files are the exception, as the step uploads `lakefile.lean`,
+   `lakefile.toml`, `lake-manifest.json` and `lean-toolchain` whenever git tracks them: keep any that the example's
+   second `git ls-files` line would take out, and stage them with `git add -f`, as `git add .` passes over one that a
+   rule still matches at its new path. A submodule inside a folder you copy stops the example's `cp`, as git lists it
+   as one entry: leave it out of `paths` with `:!` and its path, and copy in the files of it that the build reads with
+   the submodule's own `git ls-files`. Keep each symbolic link a link, as the example's `cp -P` does, and copy in the
+   file that each one the build reads points to: a copy that follows the link would carry the file's content up from
+   wherever on the machine it points. Where the build reads through a link to a folder, put the folder's files in the
+   copy at the link's path, in place of the link. Copy any other file their build reads too, such as one outside their
+   folders that an `include_str!` names. Copy a path dependency, a folder that a `[patch]` entry you keep names, or a
+   file the build reads, from outside the workspace's root into the folder too, and write its new path where it is
+   named. List each path dependency and `[patch]` folder copied in so under `exclude` in the copy's `[workspace]`, not
+   `members`: Cargo would otherwise take the dependency as a member, building it with its `default` features and
+   loading its dev-dependencies, and give either one the copy root's values for any it takes with `workspace = true`.
+   Where either takes values from a workspace root of its own that way, write them in its `Cargo.toml` in place of
+   `workspace = true`, or the step stops, as nothing in the upload gives them. Put the settings of each
+   `.cargo/config.toml` the build takes them from, the root's or one in a folder above it, in one at the folder's top
+   as well: Cargo may still find those files above the folder in the checkout, but the upload holds only the folder.
+   Write any relative path in them from there, to a file or folder you copy in. Copy the vendored sources the
+   `[source]` tables name into a folder directly at the folder's top, beside `.cargo`, the one place Aristotle takes
+   them from: it treats vendored code as code you supplied, while without those tables it would fetch the registry's
+   crates, without any edit you made to them, and verify less of their code. Drop the settings that only the crates
+   you leave out need, such as a `[registries]` table, and those Aristotle doesn't take, such as an `[http]` table or
+   a `[source]` table that replaces crates.io with a registry mirror, as its preparation fails on them. Put
+   `aristotle.toml` at the folder's top, where the step reads it, with only the properties about the crates you copy,
+   their paths written from the workspace's root, and the files of any `lean` property in it, as [Lean
+   statements](#lean-statements) lists them.
+2. In the copy of the root's `Cargo.toml`, have `members` list only the crates you copied, and `default-members` too
+   where it is set. Where `default-members` lists none of them, take it out, as an empty one leaves Cargo no package
+   to build when it runs without `--workspace`. A glob such as `crates/*` can stay where each folder it now matches
+   holds a crate you copied, and it matches one at least. Otherwise name in its place the copied crates it matched, as
+   Cargo takes a glob that matches nothing as written. Keep `[workspace.dependencies]`, as Cargo reads an entry there
+   only for a crate that takes it with `workspace = true`, and by default only warns of one that no crate takes. Take
+   out each entry Aristotle can't fetch that no crate you copy takes, though, such as one from a private registry or
+   one with an SSH Git URL, as Aristotle reads every entry. Where Cargo denies its warning of an entry no crate takes,
+   as `[workspace.lints.cargo]` can through `unused_workspace_dependencies`, or a `build.warnings` setting of
+   `"deny"`, take out the entries Cargo names. Take out also each `[patch]` entry for a crate that none of the crates
+   you copy needs, directly or through the crates they depend on, which step 4 checks: Cargo loads such an entry all
+   the same, and kept, it needs its folder in the copy, or a source Aristotle can fetch. Where a crate you copy needs
+   a crate Aristotle can't fetch, through one of these entries, its own `Cargo.toml` or another crate it needs, copy
+   that crate into the folder instead, as `Cargo.lock` pins it, without any `.git` in the copy, and point the entry
+   that names it there with `path`, in place of its `git`, `registry` or `registry-index` key, listing the crate under
+   `exclude` and writing in its `Cargo.toml` any values it takes with `workspace = true`, as step 1 does for a crate
+   from outside the root: without a `[patch]` entry it uses, Cargo builds the crates.io crate in its place, and every
+   check still passes. Take out a `[replace]` section too, and a `[patch]` table for a source other than crates.io,
+   where only the crates you leave out need them: Aristotle takes neither. Where the root's `Cargo.toml` is a package
+   too, which you don't check and no crate you copy depends on, take its `[package]` table out of the copy, with the
+   tables only a package can have, such as `[dependencies]` and `[features]`: Cargo refuses to load the workspace
+   while one is left, and names one at a time. Where `[workspace]` then sets no `resolver`, write there the one the
+   package gave it, `"2"` for edition 2021, `"3"` for 2024, or the one its `[package]` set, as a workspace root
+   without a package takes `"1"`, which turns on more features. Where you check that package, or a crate you copy
+   depends on it, copy its sources and the crates it needs instead.
+3. Cargo loads every path dependency of a workspace member, even an optional one no feature turns on, a
+   dev-dependency, or one taken from `[workspace.dependencies]` with `workspace = true`. For an optional one or a
+   dev-dependency on a crate you didn't copy, copy that crate too, or take the dependency out of the member's
+   `Cargo.toml`, and out of each feature that names it, in any crate you copy: below, `stats = ["dep:metrics"]`
+   becomes `stats = []`. Take an optional one out only when nothing you copy turns it on, through a feature in
+   `default` or one that another crate you copy asks for: the code that uses it wouldn't build without it. Without a
+   dev-dependency, only the tests, examples and benches that use it don't build. Take out as well a dev-dependency, or
+   an optional dependency nothing you copy turns on, from a source Aristotle can't fetch, as it fetches the
+   dependencies of every `Cargo.toml` it reads. A feature that only a crate you leave out turns on is off in the copy,
+   as `stats` is below, so a run checks none of the code behind it: to check that code, copy the crates it needs, and
+   turn the feature on in the copy, as in the crate's `default` features.
+4. Run `cargo fetch` in the folder. It drops from `Cargo.lock` the crates the smaller workspace doesn't use, and keeps
+   the versions of the rest, or writes a `Cargo.lock` where you copied none, without asking the registries of the
+   crates it drops, which may be private ones that only the crates you leave out use. Aristotle can't prepare the
+   workspace from a `Cargo.lock` that isn't up to date, which `cargo fetch --locked` refuses too. Each `source` line
+   left in it names where Aristotle has to fetch a crate from, so copy in, as step 2 says, any crate whose line names
+   neither crates.io's registry nor a public HTTPS repository on GitHub, GitLab or Codeberg. Where it still lists a
+   crate whose `[patch]` entry you took out, a crate you copy needs it, and Cargo builds the crates.io crate in its
+   place while every check still passes: make the folder again with that entry kept, and any folder it names copied
+   in, as `cargo fetch` has already pinned the crates.io crate in this copy's `Cargo.lock`. As for a single crate, a
+   `.gitignore` rule that matches `Cargo.lock` keeps it out of the upload, and Aristotle then generates its own.
+5. Stage the folder with `git add`, as the step uploads only what git tracks, and name it with `--directory`, or the
+   GitHub Action's `working-directory`. Stage it before anything builds there, or a `target` folder may go up with it,
+   and make it afresh each time, as the example does: a workspace kept between builds still holds the last build's.
+   `git status --short` in the folder lists what it staged. Then build it with `cargo check --locked --workspace`:
+   nothing so far has built it, so a file the build reads that you didn't copy, or a dependency a feature still needs,
+   shows only now. That build uses the runner's compiler, in Cargo's dev profile, while Aristotle builds with one
+   nightly toolchain, for Linux on x86-64, in the release profile unless you ask for a debug build, and with
+   `--cfg=miri`, as [Compiler versioning and build
+   configuration](https://aristotle.harmonic.fun/docs/software/rust#compiler-versioning-and-build-configuration) in
+   the Rust guide says: code that only such a build compiles, such as code behind `#[cfg(miri)]` or
+   `#[cfg(not(debug_assertions))]`, isn't built, so a file it reads that you didn't copy doesn't show, nor does code
+   that only the runner's compiler takes. To build the folder in that mode too, install the toolchain that section
+   names, now `nightly-2026-05-01`, with `rustup toolchain install`, and run
+   `RUSTFLAGS=--cfg=miri cargo +nightly-2026-05-01 check --locked --workspace --release --ignore-rust-version` in it,
+   on an x86-64 Linux runner: the `+` toolchain and `--ignore-rust-version` set aside a `rust-toolchain.toml` file and
+   a `rust-version` field, as Aristotle does. That command is for a project that sets no `rustflags` of its own. One
+   whose folder's `.cargo/config.toml` sets them writes them into the command's `RUSTFLAGS` beside `--cfg=miri`
+   instead, as that variable takes the place of every other `rustflags` setting, and leaves that file as it is, as the
+   step uploads it as it finds it. Flags that only the job's environment sets don't go up with the folder: where the
+   build needs them, write them in that file. A `.cargo/config.toml` left above the folder doesn't show, as Cargo
+   still finds it there, nor does a path dependency, a `[patch]` folder or a file from outside the workspace's root
+   that you didn't copy, or what a relative path in the folder's own `.cargo/config.toml` leads out to, where the
+   copy's relative paths still reach it in the checkout. Nor does a copied file that a `.gitignore` rule matches at
+   its new path, which `git add` passes over though the build reads it: `git status --ignored` lists such files. Nor
+   does a file with a credential's name, which `git add` stages and the step leaves out, naming it, or a symbolic link
+   whose target the folder lacks, where the link still reaches it in the checkout, as an absolute one does, or one to
+   a folder: the step leaves such a link out and names it too.
+
+Make the folder inside the checkout, where git can stage it, and the run's name keeps the checkout's commit: a folder
+elsewhere, such as in `${{ runner.temp }}`, goes up only as a git repository of its own. In CI, the step also stops
+with exit `2` when run from a folder outside the workspace the CI system names. On GitHub, whose hosted runners have
+Cargo, a `run:` step can make the folder before the action. Here the properties are about `crates/buffer` and
+`crates/codec`, and `crates/buffer` takes `metrics` from `[workspace.dependencies]` as an optional dependency, behind
+its feature `stats`, which only `crates/cli` turns on:
+
+```yaml
+    steps:
+      - uses: actions/checkout@v4
+      - name: Make a workspace of the crates to check
+        run: |
+          paths="Cargo.toml Cargo.lock aristotle.toml crates/buffer crates/codec"
+          rm -rf aristotle-crates
+          mkdir aristotle-crates
+          git ls-files -z -- $paths | xargs -0 cp -P --parents -t aristotle-crates
+          git ls-files -z -ci --exclude-per-directory=.gitignore -- $paths |
+            (cd aristotle-crates && xargs -0 -r rm -f --)
+          cd aristotle-crates
+          sed -i 's|^members = .*|members = ["crates/buffer", "crates/codec"]|' Cargo.toml
+          sed -i -e '/^metrics = /d' -e 's|^stats = .*|stats = []|' crates/buffer/Cargo.toml
+          cargo fetch
+          git add .
+          cargo check --locked --workspace
+      - uses: harmonic-ai/aristotle@v3
+        with:
+          api-key: ${{ secrets.ARISTOTLE_API_KEY }}
+          working-directory: aristotle-crates
+```
+
+Its `sed` lines fit this example's manifests, whose `members` is on one line: edit your copies as your own manifests
+need. In the workflow's path filter, list each file and folder the job copies. On another CI system, make the folder
+in a job that has Cargo and pass it on without the `target` folder its build leaves there, as [Generated sources and
+shared folders](#generated-sources-and-shared-folders) does with `gen/`, then stage it with `git add` in the job that
+runs the step: an artifact carries the files, but not what git staged. Either way, the run's name ends in `+changes`,
+as no commit holds the folder's files. Its annotations and JUnit report name the files in the folder, such as
+`aristotle-crates/crates/buffer/src/lib.rs`, rather than those the pull request changed.
+
+Before anything goes up, the step reads the `Cargo.toml` files in the upload, without running Cargo. When the Rust
+workspace at the top of the upload, the one the `Cargo.toml` in the folder the step checks belongs to, lacks a path
+its `Cargo.toml` files ask for, the step exits `2`, as Cargo couldn't build it and a run would get no verdict on that
+code. Here the copy kept the optional dependency:
+
+```
+ERROR - The upload lacks a path that a Cargo.toml in it asks for, so Cargo couldn't build the Rust code that needs it, and a run would get no verdict on that code:
+  crates/metrics, which crates/buffer/Cargo.toml asks for in dependencies.metrics, inherited from workspace.dependencies.metrics in Cargo.toml
+Upload it, or take it out of the workspace. The step uploads the files git tracks in the folder it checks, less those a .gitignore rule matches.
+```
+
+Each line names a path the upload lacks, the `Cargo.toml` that asks for it and the key there, and, for a dependency
+taken with `workspace = true`, the entry that gives its path. Upload it, by copying it in and staging it, or take it
+out of the workspace: a crate out of `members`, a dependency out of the member's `Cargo.toml`, as step 3 says, or a
+`[patch]` entry for a crate that none of the crates you copy needs out of the root's, as step 2 says. A crate whose
+folder the step checks alone, and which takes values with `workspace = true`, gets
+`a workspace root above the folder the step uploads` instead, with the advice to set `--directory` to the root's
+folder, or write the values in the crate's `Cargo.toml` in place of `workspace = true`. The check doesn't read
+`Cargo.lock`, so it passes one that isn't up to date. [Exit codes](#exit-codes) lists what else stops the step, and
+what only gets a warning.
+
 ---
 
 ## What your team sees
@@ -623,11 +825,12 @@ the property alone. On GitHub, the failure is also an annotation, on that line o
 there is one. On GitLab and Jenkins, it lands in the native test report with full history, so
 you can see which commit turned a property red.
 
-Proof coverage isn't in the log, the JUnit report or the job summary. On a Verilog design, for an account with
-proof coverage turned on, `aristotle properties <project-id>` shows how much of the design each proved property's
-proofs use, and its `--json` gives each declaration's `coverage`, for a later step to read
-([Proof coverage](cli-reference.md#proof-coverage)). The run's project id ends the log's `Full run:` link, and the
-JUnit report's `aristotle.project_url` property.
+On a Verilog design, for an account with proof coverage turned on, the run's summary reports proof coverage. The
+log, the JUnit report and the job summary have it only where they quote that summary, and `aristotle show <project-id>`
+prints it in full ([Proof coverage](cli-reference.md#proof-coverage)). The run's project id ends the log's `Full run:`
+link, and the JUnit report's `aristotle.project_url` property. For a later step to read,
+`aristotle properties <project-id> --json` gives each proved property's own figure as `coverage`, an upper bound for
+that property alone:
 
 ```bash
 aristotle properties <project-id> --json | jq '.declarations[] | select(.coverage) | {name, coverage}'
@@ -1039,8 +1242,9 @@ manifest or an unreadable repository, `3` when the service cannot be reached or 
 cuts the run, `5` for a missing or rejected API key, or one that can't be sent, such as a secret
 with a space or a non-ASCII character in it (whitespace around it is ignored), `6` for too many requests at once, when no run slot frees up in time (see
 [Concurrent pipelines](#concurrent-pipelines)), when the account has used up its hourly budget of read-only Lean files,
-or when your organization doesn't have the credits to start a run, and `7` when the response to creating the
-run was lost and the step can't find the run among your newest projects. To gate on some properties and not
+when your organization doesn't have the credits to start a run, or when you reached the monthly credit budget an
+organization admin set for you, and `7` when the response to creating the run was lost and the step can't find the
+run among your newest projects. To gate on some properties and not
 the rest, put the advisory ones in a second manifest and run a second step with `manifest`
 pointing at it and `fail-on: never`; each step is a full run of its own, and that step still
 exits `3` when its time budget cuts its run, so let it fail without failing the pipeline, as for

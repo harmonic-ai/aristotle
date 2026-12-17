@@ -212,6 +212,9 @@ class AgentTask(AristotleObject):
     status: TaskStatus
     # Set when billing stopped the run, which ends OUT_OF_BUDGET; None otherwise, and for someone else's shared project.
     budget_failure_reason: BudgetFailureReason | None = None
+    # Whose credits ran out while a conversation's work is PAUSED out of credits: `organization`, or `member` for the
+    # project's owner at their monthly credit budget; None otherwise, and from a server that doesn't say.
+    out_of_credits_scope: str | None = None
     created_at: UTCDatetime
     last_updated_at: UTCDatetime
     # When the run's job started, shortly before the run reports IN_PROGRESS. None while it is queued, for a run

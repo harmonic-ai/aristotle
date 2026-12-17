@@ -87,6 +87,19 @@ NAMED_ORGANIZATION = {
 }
 """What a refusal for credits adds to its detail when Aristotle names the organization that needs them."""
 
+MEMBER_BUDGET = {
+    "code": "OUT_OF_CREDITS",
+    "message": "You are out of credits. Contact an admin of your organization to continue.",
+    "scope": "member",
+}
+"""The detail of Aristotle's 402 for new work of a member at the monthly credit budget an admin set for them."""
+
+RAISE_BUDGET = (
+    "You reached your monthly credit budget. An organization admin can raise it, or you can try again once the month "
+    "ends in UTC."
+)
+"""What a refusal at a member's monthly credit budget says after Aristotle's message, in place of BUY_CREDITS."""
+
 OBJECT_REFUSALS = {
     "Forbidden": (
         "Error: this account can't see or change this project or task (403)\n\n"
@@ -344,7 +357,8 @@ def interrupt_handlers() -> Iterator[None]:
 def projects_with_tasks() -> Generator[None, None, None]:
     """An account whose projects all have tasks, on a server that offers no conversations, so a test that serves a
     command's requests in order needn't serve the ones that ask for them: a create's question whether a new project is
-    one, and the list of them that `list` and a lookup read. The tests of conversations override it."""
+    one, a follow-up's whether its prompt makes an idle project one, and the list of them that `list` and a lookup read.
+    The tests of conversations override it."""
     with (
         patch("aristotlelib.conversation.conversations_enabled", AsyncMock(return_value=False)),
         patch.object(Conversation, "list_projects", AsyncMock(return_value=None)),

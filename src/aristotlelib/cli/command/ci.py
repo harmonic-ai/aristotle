@@ -827,7 +827,7 @@ class VerifyAction(APIAction):
                 f"properties. {_summary_pointer(run_results)} {project.web_url()}"
             )
         if left is not None:
-            logger.info(f"{left}\n{self._later_hint(project)}{follow_hint(project.project_id)}")
+            logger.info(f"{left}\n{self._later_hint(project)}{follow_hint(project.project_id, project.read_only)}")
 
         exit_code = run_results.exit_code(args.fail_on)
         if exit_code == EXIT_SUCCESS and args.fail_on == results.FailOn.FAILURE and run_results.from_manifest:
@@ -1237,10 +1237,11 @@ async def _refusal(
         )
     here = _checkout_record(root, scope_result, checked)
     # The record shows `aristotle ci` started the run, so whoever collects it likely started it too; left going, a fresh
-    # run would pay for both, and wait on it where an account runs one project at a time.
+    # run would pay for both, and wait on it where an account runs one project at a time. Only the project's owner can
+    # stop it.
     going = (
         f" That run hasn't ended: if a fresh run replaces it, stop it first with `aristotle cancel {project.project_id}`."
-        if tasks[0].status not in TERMINAL_STATUSES
+        if tasks[0].status not in TERMINAL_STATUSES and not project.read_only
         else ""
     )
     if record.files != here.files:
