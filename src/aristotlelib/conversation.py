@@ -126,6 +126,8 @@ def as_project(listed: ProjectSummary | Project) -> project.Project:
         has_input=False,
         has_files=listed.has_files,
         archived_at=listed.archived_at,
+        # Project reads a value this version doesn't know as None, which `aristotle list` shows as `?`, not as private.
+        visibility=listed.visibility,
         owner=None if owner is None else project.owner_name(owner.display_name, owner.initials),
         read_only=summary is not None and bool(summary.read_only),
         can_archive=summary is not None and bool(summary.can_archive),

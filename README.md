@@ -113,6 +113,8 @@ Wherever a command takes a project, you can give its id, the first 8 or more cha
 | `aristotle download <project>` | Saves the result archive, or with `--artifact`, selected files from the project. |
 | `aristotle tasks <project>` | Lists a project's runs. |
 | `aristotle cancel <project>` | Cancels the run in progress. |
+| `aristotle share <project>` | Makes a project public and prints its link: anyone with the link can view and download it, and only you can change it. |
+| `aristotle unshare <project>` | Makes a project private again. |
 | `aristotle rename <project> "<name>"` | Renames a project. |
 | `aristotle delete <project>` | Deletes a project for good, after asking. Its runs and results go with it, and its shared link stops working. |
 | `aristotle archive <project>` | Archives a project: `aristotle list` leaves it out, and `aristotle list --archived` lists it. Until it's unarchived, commands other than `unarchive` take it only by its full id, which `aristotle list --archived` shows. Given a name or id prefix no other project has, they say how to bring it back. |

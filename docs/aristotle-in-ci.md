@@ -273,15 +273,20 @@ hour is out, or with fewer files listed. A run that lists more files than the wh
 checked: Aristotle refuses it at once, and the step exits `2`, as for a manifest to change.
 
 A `lean` property passes or fails on the statement it names alone. Whatever its verdict, it fails the
-build as `not the committed statement` when the run registered it under another name, in another file,
-or with text that isn't the whole of its declaration as the file holds it, or when the run published its
+build as `not the committed statement` when the run registered it under another name, in another file, or
+with text that isn't the whole of its declaration as the file holds it, or when the run published its
 file, or a file it imports, changed. For a conversation project, it fails the same way when the lines the
-run registered don't declare the name the manifest gives, or when the run didn't publish its file. It fails as `statement doesn't build` when Aristotle reports that the
-statement no longer builds against the code, as when a signal it names was renamed, with Lean's error where
-Aristotle gives it. Then make the code fit the statement again, or replace the property: in plain
-language, or with a statement a new run publishes for the code as it is now, which `aristotle ci setup`
-saves. Until Aristotle enforces read-only files, a run is asked to leave them as they are, and a change
-it makes without publishing it goes unseen.
+run registered don't declare the name the manifest gives. Where the run didn't publish its file, or
+linked only files such as a reproducer to it, the property names no statement of its own, so it's
+reported on the committed one: it fails as `refuted` when Aristotle refuted it, as
+`statement doesn't build` when Aristotle reports that, and otherwise as `not the committed statement`,
+since Aristotle registered it with no file. A property the manifest expects refuted fails as
+`not the committed statement` there, even when Aristotle refuted it, since it passes only where the run
+registered the committed statement. A `lean` property fails as `statement doesn't build` when Aristotle reports that the statement no longer builds against the code,
+as when a signal it names was renamed, with Lean's error where Aristotle gives it. Then make the code fit
+the statement again, or replace the property: in plain language, or with a statement a new run publishes
+for the code as it is now, which `aristotle ci setup` saves. Until Aristotle enforces read-only files, a
+run is asked to leave them as they are, and a change it makes without publishing it goes unseen.
 
 ---
 
@@ -289,7 +294,7 @@ it makes without publishing it goes unseen.
 
 The GitLab and Jenkins recipes below pull the image `ghcr.io/harmonic-ai/aristotle:3`, which
 each release publishes. The GitHub Action runs the same image at its own release's version, so
-`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.9.0` stays on 3.9.0. The image is
+`harmonic-ai/aristotle@v3` runs the newest 3.x release and `@v3.10.0` stays on 3.10.0. The image is
 built for x86-64 (`linux/amd64`) only, so a runner on Arm needs x86-64 emulation to run it.
 
 Until Aristotle can re-check results it has already established, every `aristotle ci` run is a
@@ -813,6 +818,9 @@ A failing row shows the property as Aristotle formalized it. When Aristotle link
 refuted property, such as its counterexample's waveform (a VCD) or a testbench that reproduces
 it, the row lists them under `Artifacts`, with the `aristotle download --artifact` command that
 saves them into `aristotle-artifacts`, and so do the property's annotation and its JUnit failure.
+For a conversation project, a Lean proof of the property's negation comes first, under
+`Proof of negation`, and the command saves it too; a property refuted only by that proof has no
+`Artifacts`.
 The command names only paths that read the same in every shell, so it pastes safely on any
 machine; a path that would need quoting is listed but left out of it.
 A counterexample Aristotle describes in plain language comes in the run's summary, which the log

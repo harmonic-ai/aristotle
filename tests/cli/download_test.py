@@ -398,6 +398,27 @@ def test_a_path_the_project_has_no_file_at_is_named_the_rest_are_saved_and_it_ex
         assert out == ""
 
 
+@pytest.mark.parametrize("json_flag", [[], ["--json"]])
+def test_a_proxys_html_404_on_an_artifact_stops_the_command_as_a_refusal_where_aristotles_names_a_missing_file(
+    json_flag, api_server, tmp_path, capsys, caplog
+):
+    # A proxy's or a gateway's 404 as an HTML page, where Aristotle's is JSON.
+    proxied = httpx.Response(404, html="<html><title>404 Not Found</title></html>")
+    requests = api_server(_project_record(), _no_such_file, _file(b"vcd"), proxied)
+
+    argv = ["--artifact", "sim/gone.vcd", "--artifact", "sim/cex.vcd", "--artifact", "sim/cex_tb.sv"]
+    code = _run([PROJECT_ID, *argv, "--artifact", "sim/cex.log", "--destination", str(tmp_path), *json_flag])
+
+    assert code == 4
+    assert len(requests) == 4
+    assert [p.name for p in (tmp_path / "sim").iterdir()] == ["cex.vcd"]
+    assert f"Project {PROJECT_ID} has no file sim/gone.vcd." in caplog.messages
+    assert "has no file sim/cex_tb.sv" not in caplog.text
+    assert caplog.messages[-1].startswith("Error: request ")
+    assert "404 Not Found" in caplog.messages[-1] and "proxy" in caplog.messages[-1]
+    assert capsys.readouterr().out == ""
+
+
 @pytest.mark.parametrize(
     ("artifact", "error"),
     [

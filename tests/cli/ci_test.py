@@ -6112,6 +6112,102 @@ def test_ci_checks_a_manifest_s_properties_in_a_conversation(
     assert pages == [None, "2"]
 
 
+def test_ci_shows_the_proof_of_negation_of_a_conversation_s_refuted_property(
+    repo: Path, api_server, conversations, monkeypatch, tmp_path: Path, caplog
+):
+    # As `aristotle property` and the web app show it: apart from the property's other files, under its own label.
+    files = [
+        {"kind": "disproof", "file": {"path": "Proofs/Disproof.lean"}, "anchor": None, "line_range": None},
+        {"kind": "artifact", "file": {"path": "trace.vcd"}, "anchor": None, "line_range": None},
+    ]
+    refuted = stated("refuted") | {
+        "property_id": runner.property_uuid("read_when_empty"),
+        "files": files,
+        "refutation": {"evidence": ["negation_proved"], "message": "Reading an empty queue can return an item."},
+    }
+    properties = [stated("proved") | {"property_id": runner.property_uuid("write_when_full")}, refuted]
+    api_server(*[_conversation("idle", properties)] * 20)
+    report = tmp_path / "report.xml"
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        assert _main(monkeypatch, "ci", "--directory", str(repo), "--junit", str(report)) == EXIT_VERIFICATION_FAILED
+
+    listed = "Proof of negation:\n  Proofs/Disproof.lean\nArtifacts:\n  trace.vcd\n"
+    download = f"aristotle download {PROJECT_ID} --artifact Proofs/Disproof.lean --artifact trace.vcd"
+    shown = next(m for m in caplog.messages if "formal verification" in m)
+    assert listed.replace("\n", "\n      ").removesuffix("      ") in shown
+    assert download in shown
+    failure = _testcases(report)["read_when_empty"].find("failure")
+    assert failure is not None and listed in (failure.text or "") and download in (failure.text or "")
+
+
+@pytest.mark.parametrize(
+    ("expect", "status", "description", "row", "listed"),
+    [
+        (None, "refuted", "Writing to a full FIFO overflows it.", "[refuted]", "Artifacts:\n  repro.rs\n"),
+        # A reproducer is no evidence that the statement doesn't build, so it isn't listed.
+        (None, "in_progress", "Doesn't build: unknown field `full`", "[statement doesn't build]", None),
+        # A pass rests on the committed statement, as the run registered it, and this run registered none.
+        ("refuted", "refuted", "Writing to a full FIFO overflows it.", "[not the committed statement]", None),
+    ],
+    ids=["refuted", "doesn't build", "expected refuted"],
+)
+def test_ci_fails_a_conversation_s_lean_property_linked_only_to_a_reproducer(
+    lean_repo: Path,
+    api_server,
+    conversations,
+    monkeypatch,
+    tmp_path: Path,
+    caplog,
+    expect,
+    status,
+    description,
+    row,
+    listed,
+):
+    if expect is not None:
+        (lean_repo / manifest.MANIFEST_NAME).write_text(f'{LEAN_MANIFEST}expect = "{expect}"\n')
+        git(lean_repo, "commit", "-qam", "expect")
+    # Aristotle linked no specification to it, only a file that reproduces a refutation, so it's reported on the
+    # committed statement, as a run with tasks reports one with no Lean text and no file of its own: as refuted, or as
+    # not building, unless the manifest expects it refuted, since a pass has to rest on the statement the run registered.
+    reproducer = {"kind": "artifact", "file": {"path": "repro.rs"}, "anchor": None, "line_range": None}
+    stands = stated(status) | {
+        "property_id": runner.property_uuid("fifo_no_overflow"),
+        "description": description,
+        "files": [reproducer],
+    }
+    answer = _conversation("idle", [stands])
+
+    def published_as_committed(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/file/download"):
+            committed = (lean_repo / request.url.params["file_path"]).read_bytes()
+            return httpx.Response(200, content=committed, headers={"content-type": "application/octet-stream"})
+        return answer(request)
+
+    api_server(*[published_as_committed] * 20)
+    report = tmp_path / "report.xml"
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        assert (
+            _main(monkeypatch, "ci", "--directory", str(lean_repo), "--junit", str(report)) == EXIT_VERIFICATION_FAILED
+        )
+
+    shown = next(m for m in caplog.messages if "formal verification" in m)
+    assert f"  FAIL  {row} fifo_no_overflow" in shown.splitlines()
+    if expect is None:
+        assert "not the committed statement" not in shown
+    else:
+        assert "Aristotle registered it with no file, not in Spec/Property.lean." in shown
+    failure = _testcases(report)["fifo_no_overflow"].find("failure")
+    assert failure is not None and failure.get("type") == row.strip("[]")
+    if listed is None:
+        assert "repro.rs" not in shown and "repro.rs" not in (failure.text or "")
+    else:
+        assert listed.replace("\n", "\n      ").removesuffix("      ") in shown
+        assert listed in (failure.text or "")
+
+
 @pytest.mark.parametrize(
     ("paused", "said"),
     [
@@ -6573,6 +6669,51 @@ async def test_a_lean_run_whose_files_cannot_be_compared_exits_3(action: CIActio
 
     assert run.code == EXIT_INFRASTRUCTURE_ERROR
     assert caplog.messages == ["The run finished, but its results could not be fetched: Aristotle is unavailable."]
+
+
+@pytest.mark.parametrize(
+    ("answer", "code"),
+    [
+        (httpx.Response(404, json={"detail": "Not Found"}), EXIT_SUCCESS),
+        # A proxy's or a gateway's 404 as an HTML page, where Aristotle's is JSON.
+        (httpx.Response(404, html="<html><title>404 Not Found</title></html>"), EXIT_NOT_FOUND),
+    ],
+    ids=["Aristotle's 404", "a proxy's HTML 404"],
+)
+def test_a_lean_run_compares_no_file_the_project_lacks_but_stops_at_a_proxys_html_404_on_one(
+    lean_repo: Path, api_server, conversations, monkeypatch, caplog, answer: httpx.Response, code: int
+):
+    # A conversation's property is checked by the name its lines declare, which has no namespace in the committed file.
+    (lean_repo / manifest.MANIFEST_NAME).write_text(LEAN_MANIFEST.replace("Fifo.fifo_no_overflow", "fifo_no_overflow"))
+    git(lean_repo, "commit", "-qam", "unqualified")
+    lines = {"start_line": 6, "end_line": 7}
+    spec = {"kind": "spec", "file": {"path": "Spec/Property.lean"}, "anchor": None, "line_range": lines}
+    proved = stated("proved") | {"property_id": runner.property_uuid("fifo_no_overflow"), "files": [spec]}
+    conversation = _conversation("idle", [proved])
+
+    def published(request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/file/download"):
+            return conversation(request)
+        path = request.url.params["file_path"]
+        if path == "Spec/Setup.lean":
+            return answer
+        committed = (lean_repo / path).read_bytes()
+        return httpx.Response(200, content=committed, headers={"content-type": "application/octet-stream"})
+
+    requests = api_server(*[published] * 20)
+
+    with caplog.at_level(logging.INFO, logger="aristotle"):
+        assert _main(monkeypatch, "ci", "--directory", str(lean_repo), "--no-junit") == code
+
+    downloads = [r.url.params["file_path"] for r in requests if r.url.path.endswith("/file/download")]
+    assert downloads == ["Spec/Property.lean", "Spec/Setup.lean"]
+    reports = [m for m in caplog.messages if "formal verification" in m]
+    if code == EXIT_SUCCESS:
+        assert "  PASS  fifo_no_overflow" in reports[0].splitlines()
+    else:
+        assert reports == []
+        assert caplog.messages[-1].startswith("Error: request ")
+        assert "404 Not Found" in caplog.messages[-1] and "proxy" in caplog.messages[-1]
 
 
 async def test_a_lean_property_the_server_finds_does_not_build_fails_the_build_with_lean_s_error(

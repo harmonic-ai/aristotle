@@ -52,6 +52,10 @@ def _owner(project: Project) -> str:
     return (project.owner or "-") if project.read_only else "you"
 
 
+# What the PUBLIC column shows for each visibility: None where Aristotle doesn't say.
+_PUBLIC_MARKS: dict[str | None, str] = {"public": "yes", "private": "-", None: "?"}
+
+
 class ListAction(APIAction):
     @property
     def command_name(self) -> str:
@@ -170,9 +174,12 @@ class ListAction(APIAction):
                 project.status.name,
                 # How the latest run stands or ended, which STATUS, running or idle, doesn't tell.
                 task_status_label(project.latest_run_status) if project.latest_run_status else "-",
+                # Anyone with its link can open it, as `share` makes it. A server that doesn't say gets its own mark, so
+                # that a public project there doesn't list as a private one.
+                _PUBLIC_MARKS[project.visibility],
             )
             for shown_id, project in zip(shown, projects)
         ]
         # An owner's name may be an email, as long as a project's name.
         cuttable = {2, 3} if owners else {2}
-        print_table(("ID", "CREATED", *owner_header, "NAME", "STATUS", "LAST RUN"), rows, cuttable=cuttable)
+        print_table(("ID", "CREATED", *owner_header, "NAME", "STATUS", "LAST RUN", "PUBLIC"), rows, cuttable=cuttable)

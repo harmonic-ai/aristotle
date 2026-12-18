@@ -16,7 +16,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, NamedTuple, TypeVar
+from typing import Any, BinaryIO, Literal, NamedTuple, TypeVar
 from urllib.parse import quote, urlencode
 
 import httpx
@@ -1017,6 +1017,11 @@ class AgentQuestionsSetting(SafeIntEnum):
     TIMEOUT_15_MIN = 2
 
 
+# The API's sharing_enabled values, by the visibility each gives.
+_SHARING_OF_VISIBILITY: dict[str, int] = {"private": 1, "public": 2}
+_VISIBILITY_OF_SHARING = {sharing: visibility for visibility, sharing in _SHARING_OF_VISIBILITY.items()}
+
+
 class Project(AristotleObject):
     project_id: str
     created_at: UTCDatetime
@@ -1033,6 +1038,12 @@ class Project(AristotleObject):
     archived_at: UTCDatetime | None = None
     """When the project was archived, which leaves it out of list_projects and resolve_id unless they ask for archived
     projects; None for one that isn't, and from a server that predates archiving."""
+    visibility: Literal["public", "private"] | None = pydantic.Field(
+        default=None, validation_alias=pydantic.AliasChoices("visibility", "sharing_enabled")
+    )
+    """``public`` when anyone with the project's link can view and download it, ``private`` when only its owner, and
+    members of its organization if the organization shares projects, can; None from a server that doesn't say, and for a
+    value this version doesn't know."""
     owner: str | None = None
     """The name of the owner of someone else's project, or their email where they have none, as a list of projects
     gives it; None for the caller's own, and where Aristotle doesn't say, as for a project read by its id, or
@@ -1061,6 +1072,17 @@ class Project(AristotleObject):
             logger.debug(f"Unknown latest run status {value!r}; treating as UNKNOWN")
             return TaskStatus.UNKNOWN
         return value
+
+    @pydantic.field_validator("visibility", mode="before")
+    @classmethod
+    def _visibility_from_sharing(cls, value: Any) -> Any:
+        """The API's ``sharing_enabled``, 1 disabled and 2 enabled, or a ``visibility``, as the visibility it gives;
+        None for a value this version doesn't know, so that a new one doesn't make the project unreadable."""
+        if isinstance(value, str):
+            return value if value in _SHARING_OF_VISIBILITY else None
+        if isinstance(value, int) and not isinstance(value, bool):
+            return _VISIBILITY_OF_SHARING.get(value)
+        return None
 
     @pydantic.field_validator("owner", mode="before")
     @classmethod
@@ -1585,6 +1607,40 @@ class Project(AristotleObject):
         self._adopt(await self.rename_by_id(self.project_id, name))
 
     @classmethod
+    async def set_visibility_by_id(cls, project_id: str, visibility: Literal["public", "private"]) -> "Project":
+        """Make one of your projects public or private. A public project opens for anyone with its link, signed in or
+        not: they can view and download its files, properties and results, but only you can change it. Its link stays
+        the same either way, and a run that's going carries on.
+
+        Args:
+            project_id: The project's UUID.
+            visibility: ``public`` or ``private``.
+
+        Returns:
+            The Project as Aristotle's answer gives it: its visibility is the one asked for unless the answer says
+            otherwise, and None where the answer doesn't say.
+
+        Raises:
+            ValueError: If the id is not a UUID or the visibility is neither ``public`` nor ``private``.
+            AristotleAPIError: With status 404 if you own no project with this id.
+        """
+        project_id = validate_project_id(project_id)
+        if visibility not in _SHARING_OF_VISIBILITY:
+            raise ValueError(f"visibility must be 'public' or 'private', not {visibility!r}")
+        async with api_request.AristotleRequestClient() as client:
+            changed = await client.post(
+                f"/{cls.endpoint_prefix}/{project_id}/share",
+                json={"sharing_enabled": _SHARING_OF_VISIBILITY[visibility]},
+                idempotent=True,
+                read=api_request.json_as(cls),
+            )
+        return await changed._with_run()
+
+    async def set_visibility(self, visibility: Literal["public", "private"]) -> None:
+        """Make this project public or private and update it from the server's reply; see set_visibility_by_id."""
+        self._adopt(await self.set_visibility_by_id(self.project_id, visibility))
+
+    @classmethod
     async def archive_by_id(cls, project_id: str) -> "Project":
         """Archive one of your idle projects, or, as an admin of its organization, a member's. list_projects and
         resolve_id then leave it out unless they ask for archived projects, and its shared link keeps working.
@@ -1868,6 +1924,7 @@ class Project(AristotleObject):
         Raises:
             ValueError: If saved_path() refuses a path, checked before its request and again before its write.
             AristotleNotFoundError: If the project can't be seen.
+            AristotleAPIError: If a file could not be downloaded, a 404 that comes as an HTML page included.
             OSError: If a file could not be saved.
         """
         endpoint = f"/{self.endpoint_prefix}/{self.project_id}/file/download"
@@ -1880,7 +1937,7 @@ class Project(AristotleObject):
                 except api_request.AristotleAPIError as e:
                     if e.status_code == 403 and not isinstance(e, api_request._IntermediaryError):
                         raise api_request.AristotleNotFoundError(self.endpoint_prefix, self.project_id, 403) from e
-                    if e.status_code != 404:
+                    if e.status_code != 404 or isinstance(e, api_request._IntermediaryError):
                         raise
                 if content is None:
                     yield file_path, None

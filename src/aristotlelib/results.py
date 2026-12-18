@@ -88,6 +88,8 @@ class PropertyStatus(pydantic.BaseModel):
     """``USER`` for a property you asked for, ``AGENT`` for one Aristotle suggested, as the declaration has it."""
     artifact_paths: list[str] = []
     """Paths in the project of the files Aristotle linked to the property, as ``download --artifact`` takes them."""
+    disproof_paths: list[str] = []
+    """Paths in the project of the Lean proofs of the property's negation, as the declaration has them."""
     coverage: DeclarationCoverage | None = None
     """The proof coverage of a proved property, as the declaration has it; null for any other, or when it wasn't
     measured."""
@@ -161,6 +163,7 @@ def summarize_properties(declarations: list[Declaration] | None, latest: AgentTa
             evidence_message=d.evidence_message,
             source=d.source,
             artifact_paths=d.artifact_paths,
+            disproof_paths=d.disproof_paths,
             coverage=d.coverage,
         )
         for d in listed

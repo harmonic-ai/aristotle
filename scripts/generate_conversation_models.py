@@ -28,22 +28,23 @@ FIELDS = {
     "ProjectInterruptRequest": "operation_id",
     "Upload": "upload_id upload_url",
     "Project": "project_id title created_at archived_at status unresolved_reason blocked pause_reason "
-    "out_of_credits_scope credit_check_in has_files questions properties index",
-    "ProjectSummary": "project_id title created_at archived_at status unresolved_reason blocked has_files owner read_only "
-    "can_archive",
+    "out_of_credits_scope credit_check_in has_files visibility questions properties index",
+    "ProjectSummary": "project_id title created_at archived_at status unresolved_reason blocked has_files visibility "
+    "owner read_only can_archive",
     "APIProjectOwner": "display_name initials",
     "ProjectPage": "projects next_page_token",
     "ProjectCreditCheckIn": "credits_used",
     "ProjectQuestion": "question_id content suggestions response",
     "ProjectDatedQuestion": "question_id content suggestions response",
     "ProjectProperty": "property_id name lean_declaration_fully_qualified_name description source status "
-    "unresolved_reason files",
+    "unresolved_reason files refutation",
     "ProjectDatedProperty": "property_id name lean_declaration_fully_qualified_name description source status "
-    "unresolved_reason files finalized priority priority_reason",
+    "unresolved_reason files refutation finalized priority priority_reason",
     "ProjectPropertyPage": "properties next_page_token",
     "ProjectPropertyFile": "kind file anchor line_range",
     "ProjectFileLineRange": "start_line end_line",
     "ProjectFileRef": "path",
+    "ProjectRefutation": "evidence message",
     "ProjectEventPage": "events next_after next_before",
     "ProjectMessageEvent": "index created_at kind role text",
     "ProjectStatusEvent": "index created_at kind status detail",
@@ -57,11 +58,23 @@ FIELDS = {
 # it may no longer send, such as a project's properties. Each reads as null where it is left out. The document must
 # still list each one.
 NOT_YET_SENT = {
-    "Project": "properties",
+    "Project": "properties visibility",
     "ProjectDatedProperty": "finalized",
-    "ProjectSummary": "owner read_only can_archive",
+    "ProjectSummary": "visibility owner read_only can_archive",
     "ProjectOutOfCreditsEvent": "scope",
 }
+
+
+def _without_list_bounds(node: Any) -> None:
+    """Takes ``minItems`` and ``maxItems`` out of ``node``, a schema, and out of every schema in it."""
+    if isinstance(node, dict):
+        node.pop("minItems", None)
+        node.pop("maxItems", None)
+        for value in node.values():
+            _without_list_bounds(value)
+    elif isinstance(node, list):
+        for value in node:
+            _without_list_bounds(value)
 
 
 def main() -> None:
@@ -98,6 +111,11 @@ def main() -> None:
         referenced = json.dumps([schemas[name] for name in new_names])
     if unlisted := sorted(name for name in names - set(FIELDS) if "properties" in schemas[name]):
         sys.exit(f"A field in FIELDS holds {', '.join(unlisted)}, and FIELDS lists no fields for it.")
+    # An answer's list can come with more items, or fewer, than the document allows today, as when the API adds a kind,
+    # and a read must not fail on one, so a list in what the SDK reads has no bounds. A request keeps its bounds.
+    for name in names:
+        if not name.endswith("Request"):
+            _without_list_bounds(schemas[name])
     # The API's times are in UTC, and a project's come without a zone, which UTCDatetime reads as UTC.
     times = {}
     for name in names:

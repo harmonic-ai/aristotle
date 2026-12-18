@@ -5,6 +5,7 @@ from urllib.parse import quote
 
 from aristotlelib.api_request import AristotleAPIError, get_web_url
 from aristotlelib.ci.results import refuted
+from aristotlelib.cli import conversation
 from aristotlelib.cli.api_action import (
     PROJECT_REFERENCE_HELP,
     APIAction,
@@ -98,9 +99,18 @@ def format_record(declaration: Declaration) -> str:
         and declaration.evidence_message
     ):
         lines.extend(["", "Refutation evidence:", f"  {declaration.evidence_message}"])
-    artifacts = f"\n{' ' * (LABEL_WIDTH + 1)}".join(declaration.artifact_paths) or "-"
-    lines.extend(["", f"{'Artifacts:':<{LABEL_WIDTH}} {artifacts}"])
+    lines.append("")
+    if declaration.disproof_paths:
+        # As the web app labels it.
+        lines.append(_listed("Proof of negation:", declaration.disproof_paths))
+    lines.append(_listed("Artifacts:", declaration.artifact_paths))
     return "\n".join(lines)
+
+
+def _listed(label: str, paths: list[str]) -> str:
+    """``paths`` one a line after ``label``, aligned as the record's fields are, or past a longer label; "-" for none."""
+    width = max(LABEL_WIDTH, len(label))
+    return f"{label:<{width}} " + (f"\n{' ' * (width + 1)}".join(paths) or "-")
 
 
 class PropertyAction(APIAction):
@@ -171,10 +181,12 @@ class PropertyAction(APIAction):
             raise SystemExit(EXIT_USAGE_ERROR)
 
         declaration = matches[0]
+        declaration = await conversation.with_statement(project, declaration)
         if args.json:
             print_json(DeclarationRecord.of(declaration))
             return
         print_line(format_record(declaration))
-        if hint := download_artifacts_hint(declaration.project_id, declaration.artifact_paths):
+        linked = declaration.disproof_paths + declaration.artifact_paths
+        if hint := download_artifacts_hint(declaration.project_id, linked):
             # Separate the download hint from the record.
             logging.info(f"\n{hint}")

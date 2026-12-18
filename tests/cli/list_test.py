@@ -249,6 +249,7 @@ async def test_json_prints_the_records_and_keeps_the_pagination_key_on_stderr(ca
         "has_input": True,
         "has_files": False,
         "archived_at": None,
+        "visibility": None,
         "owner": None,
         "read_only": False,
         "status_name": "RUNNING",
@@ -306,8 +307,12 @@ async def test_the_table_says_how_each_projects_latest_run_stands_or_ended(capsy
     action = ListAction(parser.add_subparsers())
     action.add_action_arguments()
     projects = [
-        _project("proj-1", ProjectStatus.IDLE).model_copy(update={"latest_run_status": TaskStatus.FAILED}),
-        _project("proj-2", ProjectStatus.RUNNING).model_copy(update={"latest_run_status": TaskStatus.IN_PROGRESS}),
+        _project("proj-1", ProjectStatus.IDLE).model_copy(
+            update={"latest_run_status": TaskStatus.FAILED, "visibility": "private"}
+        ),
+        _project("proj-2", ProjectStatus.RUNNING).model_copy(
+            update={"latest_run_status": TaskStatus.IN_PROGRESS, "visibility": "public"}
+        ),
         _project("proj-3", ProjectStatus.IDLE),
         _project("proj-4", ProjectStatus.IDLE).model_copy(
             update={"latest_run_status": TaskStatus.COMPLETE_WITH_ERRORS}
@@ -318,15 +323,21 @@ async def test_the_table_says_how_each_projects_latest_run_stands_or_ended(capsy
         await action.run_action(action.parser.parse_args([]))
 
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0].split() == ["ID", "CREATED", "NAME", "STATUS", "LAST", "RUN"]
+    assert lines[0].split() == ["ID", "CREATED", "NAME", "STATUS", "LAST", "RUN", "PUBLIC"]
     status_column, last_run_column = lines[0].index("STATUS"), lines[0].index("LAST RUN")
+    public_column = lines[0].index("PUBLIC")
     # An idle project doesn't say whether its run passed; LAST RUN does.
-    assert [(line[status_column:last_run_column].rstrip(), line[last_run_column:].rstrip()) for line in lines[2:]] == [
+    assert [
+        (line[status_column:last_run_column].rstrip(), line[last_run_column:public_column].rstrip())
+        for line in lines[2:]
+    ] == [
         ("IDLE", "FAILED"),
         ("RUNNING", "IN_PROGRESS"),
         ("IDLE", "-"),
         ("IDLE", "REVIEW SUGGESTED"),
     ]
+    # Only a project `share` made public says so, and one Aristotle doesn't say of isn't shown as private.
+    assert [line[public_column:].rstrip() for line in lines[2:]] == ["-", "yes", "?", "?"]
     assert max(map(len, lines)) <= 120
 
 
@@ -401,7 +412,7 @@ async def test_a_name_over_several_lines_stays_on_its_row(columns: int | None, c
     [row] = lines[2:]
     name, status = lines[0].index("NAME"), lines[0].index("STATUS")
     assert row[name:status] == "Here is the final version: Prove that the FIFO never overflows. "
-    assert row[status:].split() == ["IDLE", "-"]
+    assert row[status:].split() == ["IDLE", "-", "?"]
 
 
 async def test_piped_output_prints_every_name_in_full(capsys):
@@ -417,13 +428,17 @@ async def test_a_terminal_sizes_the_name_column_to_its_width(capsys):
 
     name, status = lines[0].index("NAME"), lines[0].index("STATUS")
     names = [line[name:status].rstrip() for line in lines[2:]]
-    assert names == ["acme-hw/fifo-controller: ci @ fix/overflo...", CI_RUNS[1], "counter saturation"]
+    assert names == [
+        "acme-hw/fifo-controller: ci @ fix/...",
+        "acme-hw/fifo-controller: ci @ main...",
+        "counter saturation",
+    ]
     assert max(map(len, lines)) == 109
 
 
 @pytest.mark.parametrize(
     ("columns", "shown"),
-    [(82, "acme-hw/fifo-..."), (81, "acme-hw/fifo-controller: ci...")],
+    [(89, "acme-hw/fifo-..."), (88, "acme-hw/fifo-controller: ci...")],
     ids=["fits with 16 characters", "can't fit, so 30 and wrap"],
 )
 async def test_names_keep_16_characters_to_fit_the_terminal_and_30_where_it_cant(columns: int, shown: str, capsys):
@@ -439,7 +454,7 @@ async def test_at_80_columns_the_table_shows_8_characters_of_each_id_and_fits(ca
     assert [line.split()[0] for line in lines[2:]] == ["5f0c1d2e", "9be41d07", "c3f1e8a2"]
     name, status = lines[0].index("NAME"), lines[0].index("STATUS")
     names = [line[name:status].rstrip() for line in lines[2:]]
-    assert names == ["acme-hw/fifo-controller: ci @ fix/overf...", CI_RUNS[1], "counter saturation"]
+    assert names == ["acme-hw/fifo-controller: ci @ fi...", "acme-hw/fifo-controller: ci @ ma...", "counter saturation"]
     assert max(map(len, lines)) == 79
 
 
@@ -539,7 +554,7 @@ async def test_organization_lists_the_organizations_projects_with_you_or_each_on
     code, lines, listing = await _listed(capsys, projects, "--organization")
 
     assert code is None
-    assert lines[0].split() == ["ID", "CREATED", "OWNER", "NAME", "STATUS", "LAST", "RUN"]
+    assert lines[0].split() == ["ID", "CREATED", "OWNER", "NAME", "STATUS", "LAST", "RUN", "PUBLIC"]
     owner, name = lines[0].index("OWNER"), lines[0].index("NAME")
     # A conversation project of the caller's, which its own list gives with no owner, is theirs too.
     assert [line[owner:name].rstrip() for line in lines[2:]] == ["you", "Ada Lovelace", "-", "you"]

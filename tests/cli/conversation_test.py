@@ -25,7 +25,7 @@ from aristotlelib.ci import manifest
 from aristotlelib.cli.controller import main
 from aristotlelib.conversation import Conversation, as_project
 from aristotlelib.conversation_models import ProjectDatedProperty, ProjectFileLineRange
-from aristotlelib.declaration import DeclarationStatus
+from aristotlelib.declaration import DeclarationEvidence, DeclarationStatus
 from aristotlelib.project import AgentQuestionsSetting, Project, ProjectStatus
 from tests.cli.conftest import ctrl_c_before_answering
 from tests.conftest import BUY_CREDITS, MEMBER_BUDGET, OUT_OF_CREDITS, RAISE_BUDGET, SIGNUP_GRANT_PENDING, Terminal
@@ -915,8 +915,11 @@ def test_show_json_gives_the_properties_as_a_task_s_result_does(api_server, caps
         ("p-unresolved", "unresolved"),
     ]
     assert result["properties"][3]["failure_reason_name"] == "CANCELED"
-    # The files that support a result, as `download --artifact` takes them, without the source it is about.
-    assert result["properties"][1]["artifact_paths"] == ["Spec/Queue.lean", "reports/refuted.txt"]
+    # The files that support a result, as `download --artifact` takes them, without the source it is about or the
+    # specification that states it.
+    assert result["properties"][1]["artifact_paths"] == ["reports/refuted.txt"]
+    refutation = (result["properties"][1]["evidence"], result["properties"][1]["evidence_message"])
+    assert refutation == (DeclarationEvidence.COUNTEREXAMPLE, "push(1) on a full queue")
     assert (result["project"]["status_name"], result["project"]["latest_run_status"]) == ("IDLE", "COMPLETE")
     assert result["events"] == []
     assert "conversation" not in out
@@ -1472,7 +1475,7 @@ def test_properties_lists_what_a_conversation_states(api_server, capsys):
     assert (fifo["declaration_id"], fifo["source_file"], fifo["artifact_paths"]) == (
         "p-proved",
         "queue.c",
-        ["Spec/Queue.lean", "reports/proved.txt"],
+        ["reports/proved.txt"],
     )
     # When its events say it was first and last stated.
     assert (fifo["created_at"], fifo["last_updated"]) == (
@@ -1610,7 +1613,8 @@ def test_properties_lists_a_conversation_without_priorities_as_before(api_server
 
 
 def test_property_shows_the_priority_aristotle_rated_and_why(api_server, capsys):
-    served = (project(), snapshot("idle", index=4), DONE, property_page(*RATED))
+    # Each property cites lines of its public specification, which `property` downloads for its statement.
+    served = (project(), snapshot("idle", index=4), DONE, property_page(*RATED), spec_file(CITED_SPEC))
     api_server(*served, *served)
 
     assert run("property", PROJECT_ID, "Wraps.high") == 0
@@ -1678,7 +1682,7 @@ def test_a_definition_has_no_priority_whatever_the_server_sends(api_server, caps
 
 def test_property_shows_a_priority_without_a_reason_as_its_level_alone(api_server, capsys):
     unexplained = rated("refuted", "Wraps.high", "high") | {"priority_reason": None}
-    api_server(project(), snapshot("idle", index=4), DONE, property_page(unexplained))
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(unexplained), spec_file(CITED_SPEC))
 
     assert run("property", PROJECT_ID, "Wraps.high") == 0
     record = capsys.readouterr().out.splitlines()
@@ -1704,26 +1708,333 @@ def test_properties_of_a_project_with_tasks_asks_nothing_of_a_conversation(api_s
     assert len(requests) == 2
 
 
+SPEC = "module\n\n/-- The queue keeps its order. -/\npublic def fifo : Prop :=\n  KeepsOrder\n"
+
+CITED_SPEC = (
+    "module\n"
+    "\n"
+    "/-- The queue keeps its order, and never loses or makes up an item. -/\n"
+    "public def fifo : Prop :=\n"
+    "  KeepsOrder ∧\n"
+    "  NeverLoses ∧\n"
+    "  NeverMakesUp ∧\n"
+    "  Bounded ∧\n"
+    "  Live\n"
+    "\n"
+    "public def lossless : Prop :=\n"
+    "  NeverLoses\n"
+)
+"""A public specification whose lines 3 to 9, those stated() cites, are the whole declaration of fifo."""
+
+
+def spec_file(text: str = SPEC) -> httpx.Response:
+    return httpx.Response(200, content=text.encode(), headers={"content-type": "application/octet-stream"})
+
+
 def test_property_shows_one_a_conversation_states(api_server, capsys, caplog):
-    properties = [stated("proved", name="Queue.fifo"), stated("refuted")]
-    api_server(project(), snapshot("idle", index=4), DONE, property_page(*properties))
+    lines = {"start_line": 3, "end_line": 5}
+    spec = {"kind": "spec", "file": {"path": "Spec/Queue.lean"}, "anchor": None, "line_range": lines}
+    proved = stated("proved", name="Queue.fifo")
+    properties = [proved | {"files": [spec, *proved["files"][1:]]}, stated("refuted")]
+    requests = api_server(project(), snapshot("idle", index=4), DONE, property_page(*properties), spec_file())
 
     assert run("property", PROJECT_ID, "fifo") == 0
 
     record = capsys.readouterr().out.splitlines()
     assert record[0] == "Queue.fifo"
     # The line that the property points at comes with the property's file, and its public specification is a file of
-    # a kind of its own.
+    # a kind of its own, which states it at its lines.
     for line in (
         "Status:        PROVED",
         "Source:        queue.c",
         "Anchor:        int push(int value);",
         "Generated:     Spec/Queue.lean",
-        "Artifacts:     Spec/Queue.lean",
-        "               reports/proved.txt",
+        "Artifacts:     reports/proved.txt",
     ):
         assert line in record
-    assert f"aristotle download {PROJECT_ID} --artifact Spec/Queue.lean --artifact reports/proved.txt" in caplog.text
+    statement = record.index("Lean statement:")
+    assert record[statement + 1 : statement + 4] == [
+        "/-- The queue keeps its order. -/",
+        "public def fifo : Prop :=",
+        "  KeepsOrder",
+    ]
+    assert requests[-1].url.params["file_path"] == "Spec/Queue.lean"
+    assert f"aristotle download {PROJECT_ID} --artifact reports/proved.txt" in caplog.text
+    assert "WARNING" not in caplog.text
+
+
+def test_property_json_gives_a_conversation_s_property_with_its_statement(api_server, capsys):
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(stated("proved")), spec_file(CITED_SPEC))
+
+    assert run("property", PROJECT_ID, "p-proved", "--json") == 0
+
+    record = json.loads(capsys.readouterr().out)
+    assert (record["filename"], record["artifact_paths"]) == ("Spec/Queue.lean", ["reports/proved.txt"])
+    assert record["lean_code"] == "\n".join(CITED_SPEC.split("\n")[2:9])
+
+
+RUNNING_SHOWN = (
+    "WARNING: Aristotle is still working, so the Lean statement is lines 3 to 9 of Spec/Queue.lean as last published, "
+    "which can lag the property and may not hold its statement yet."
+)
+
+
+@pytest.mark.parametrize(
+    ("conversation", "served", "shown", "warning"),
+    [
+        ("running", spec_file(CITED_SPEC), CITED_SPEC.split("\n")[2], RUNNING_SHOWN),
+        # A version of the file whose lines 3 to 9 run across two declarations.
+        (
+            "running",
+            spec_file(SPEC * 2),
+            "-",
+            "WARNING: Aristotle is still working, and Spec/Queue.lean as last published has no whole declaration at "
+            "lines 3 to 9 yet, so no Lean statement shows: the file can lag the property.",
+        ),
+        # A property listed before the project published its file: the API lists only those it did, so it takes a race.
+        (
+            "running",
+            NOT_OFFERED,
+            "-",
+            "WARNING: Aristotle is still working, and the download found no Spec/Queue.lean, so no Lean "
+            "statement shows.",
+        ),
+        # A run paused at a credit check-in hasn't ended either, though nothing works on it.
+        (
+            "paused",
+            spec_file(CITED_SPEC),
+            CITED_SPEC.split("\n")[2],
+            "WARNING: Aristotle's run is paused, so the Lean statement is lines 3 to 9 of Spec/Queue.lean as last "
+            "published, which can lag the property and may not hold its statement yet.",
+        ),
+        (
+            "paused",
+            spec_file(SPEC * 2),
+            "-",
+            "WARNING: Aristotle's run is paused, and Spec/Queue.lean as last published has no whole declaration at "
+            "lines 3 to 9 yet, so no Lean statement shows: the file can lag the property.",
+        ),
+        (
+            "paused",
+            NOT_OFFERED,
+            "-",
+            "WARNING: Aristotle's run is paused, and the download found no Spec/Queue.lean, so no Lean "
+            "statement shows.",
+        ),
+    ],
+    ids=[
+        "running_shown",
+        "running_not_shown",
+        "running_unpublished",
+        "paused_shown",
+        "paused_not_shown",
+        "paused_unpublished",
+    ],
+)
+def test_property_says_a_conversation_s_statement_can_lag_until_its_run_ends(
+    api_server, capsys, caplog, conversation, served, shown, warning
+):
+    # The project's own record says IDLE, with no run, as a conversation's always does: how its run stands comes from
+    # the conversation that its properties are read from.
+    api_server(project(), snapshot(conversation, index=4), DONE, property_page(stated("proved")), served)
+
+    assert run("property", PROJECT_ID, "p-proved") == 0
+
+    record = capsys.readouterr().out.splitlines()
+    assert record[record.index("Lean statement:") + 1] == shown
+    assert [message for message in caplog.messages if message.startswith("WARNING")] == [warning]
+
+
+def test_property_does_not_warn_when_the_record_says_running_but_the_conversation_is_idle(api_server, capsys, caplog):
+    # A full id reads the project before the run ends, and its properties after: the conversation they're read from,
+    # idle, says how the run stands, not the record.
+    api_server(
+        project(status=1), snapshot("idle", index=4), DONE, property_page(stated("proved")), spec_file(CITED_SPEC)
+    )
+
+    assert run("property", PROJECT_ID, "p-proved") == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[lines.index("Lean statement:") + 1] == CITED_SPEC.split("\n")[2]
+    assert not [message for message in caplog.messages if message.startswith("WARNING")]
+
+
+@pytest.mark.usefixtures("project_lookup", "status_read")
+@pytest.mark.parametrize(
+    ("conversation", "warning"),
+    [
+        ("running", RUNNING_SHOWN),
+        ("paused", RUNNING_SHOWN.replace("Aristotle is still working", "Aristotle's run is paused")),
+    ],
+    ids=["running", "paused"],
+)
+def test_property_says_a_conversation_s_statement_can_lag_where_the_start_of_its_id_finds_its_listed_record(
+    api_server, caplog, conversation, warning
+):
+    # A message makes a project with tasks a conversation, which a server can list among them, its record saying IDLE
+    # with no run. Found there by the start of its id, the project is that record, as nothing reads its run.
+    found = {"projects": [listed()], "pagination_key": None, "name": PROJECT_ID[:8], "id_prefix": PROJECT_ID[:8]}
+    requests = api_server(
+        httpx.Response(200, json=found),
+        snapshot(conversation, index=4),
+        DONE,
+        property_page(stated("proved")),
+        spec_file(CITED_SPEC),
+    )
+
+    assert run("property", PROJECT_ID[:8], "p-proved") == 0
+
+    assert [message for message in caplog.messages if message.startswith("WARNING")] == [warning]
+    assert paths(requests)[:2] == ["GET /project", f"GET /projects/{PROJECT_ID}"]
+
+
+NOT_ONE_DECLARATION = (
+    "WARNING: Lines {} to {} of Spec/Queue.lean aren't one whole declaration whose text the file holds only once, as "
+    "`aristotle ci setup` checks a statement, so no Lean statement shows."
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "lines", "warning"),
+    [
+        ((SPEC * 2), (3, 9), NOT_ONE_DECLARATION.format(3, 9)),
+        (SPEC, (5, 5), NOT_ONE_DECLARATION.format(5, 5)),
+        (SPEC, (3, 4), NOT_ONE_DECLARATION.format(3, 4)),
+        # The whole declaration of fifo, whose text the file holds twice.
+        ((SPEC * 2), (3, 5), NOT_ONE_DECLARATION.format(3, 5)),
+        # A version of the file shorter than the lines the property cites.
+        (SPEC, (3, 9), "WARNING: Spec/Queue.lean has no lines 3 to 9, so no Lean statement shows."),
+    ],
+    ids=["across_two_declarations", "inside_a_declaration", "part_of_a_declaration", "held_twice", "too_short"],
+)
+def test_property_says_why_it_shows_no_statement_where_a_conversation_s_lines_are_not_one_whole_declaration(
+    api_server, capsys, caplog, text, lines, warning
+):
+    # As a published file that lags the property can hold other text at its lines.
+    proved = stated("proved")
+    spec = proved["files"][0] | {"line_range": {"start_line": lines[0], "end_line": lines[1]}}
+    proved = proved | {"files": [spec, *proved["files"][1:]]}
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(proved), spec_file(text))
+
+    assert run("property", PROJECT_ID, "p-proved", "--json") == 0
+
+    assert json.loads(capsys.readouterr().out)["lean_code"] is None
+    assert [message for message in caplog.messages if message.startswith("WARNING")] == [warning]
+
+
+@pytest.mark.parametrize(
+    ("kinds", "shown"),
+    [
+        (["counterexample"], "COUNTEREXAMPLE"),
+        (["negation_proved"], "NEGATION_PROVED"),
+        (["counterexample", "negation_proved"], "BOTH"),
+        # A kind of a newer server, alone or beside those this version knows, and as many kinds as it sends.
+        (["simulation"], "UNKNOWN"),
+        (["counterexample", "simulation"], "COUNTEREXAMPLE"),
+        (["counterexample", "negation_proved", "simulation"], "BOTH"),
+        ([], "UNKNOWN"),
+    ],
+)
+def test_property_says_how_a_conversation_s_property_was_refuted(api_server, capsys, kinds, shown):
+    refuted = stated("refuted") | {"refutation": {"evidence": kinds, "message": "push(1) on a full queue"}}
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(refuted), spec_file(CITED_SPEC))
+
+    assert run("property", PROJECT_ID, "p-refuted") == 0
+
+    record = capsys.readouterr().out.splitlines()
+    assert f"Evidence:      {shown}" in record
+    assert record[record.index("Refutation evidence:") + 1] == "  push(1) on a full queue"
+
+
+def test_property_shows_no_evidence_of_a_refutation_a_server_does_not_explain(api_server, capsys):
+    refuted = stated("refuted") | {"files": [], "refutation": None}
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(refuted))
+
+    assert run("property", PROJECT_ID, "p-refuted") == 0
+
+    record = capsys.readouterr().out.splitlines()
+    assert "Evidence:      UNKNOWN" in record
+    assert "Refutation evidence:" not in record
+
+
+DISPROOF_AND_REPRODUCER = [
+    {"kind": "disproof", "file": {"path": "Proofs/Disproof.lean"}, "anchor": None, "line_range": None},
+    {"kind": "artifact", "file": {"path": "repro.rs"}, "anchor": None, "line_range": None},
+    {"kind": "artifact", "file": {"path": "repro.log"}, "anchor": None, "line_range": None},
+]
+
+
+def test_property_names_no_generated_file_for_a_conversation_s_property_without_a_specification(
+    api_server, capsys, caplog
+):
+    refuted = stated("refuted") | {"files": DISPROOF_AND_REPRODUCER}
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(refuted))
+
+    assert run("property", PROJECT_ID, "p-refuted") == 0
+
+    record = capsys.readouterr().out.splitlines()
+    # The proof of its negation shows apart from its artifacts, under the web app's label.
+    for line in (
+        "Generated:     -",
+        "Proof of negation: Proofs/Disproof.lean",
+        "Artifacts:     repro.rs",
+        "               repro.log",
+    ):
+        assert line in record
+    assert record[record.index("Lean statement:") + 1] == "-"
+    download = (
+        f"aristotle download {PROJECT_ID} --artifact Proofs/Disproof.lean --artifact repro.rs --artifact repro.log"
+    )
+    assert download in caplog.text
+
+
+def test_properties_json_gives_a_conversation_s_proof_of_negation_apart_from_its_artifacts(api_server, capsys):
+    refuted = stated("refuted") | {"files": DISPROOF_AND_REPRODUCER}
+    api_server(project(), snapshot("idle", index=4), DONE, property_page(refuted, stated("proved")))
+
+    assert run("properties", PROJECT_ID, "--json", "--sort", "name") == 0
+
+    listed = json.loads(capsys.readouterr().out)["declarations"]
+    assert [(declared["disproof_paths"], declared["artifact_paths"]) for declared in listed] == [
+        ([], ["reports/proved.txt"]),
+        (["Proofs/Disproof.lean"], ["repro.rs", "repro.log"]),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("served", "warned"),
+    [
+        (httpx.Response(404, json={"detail": "Not Found"}), None),
+        # As long as the lines it cites.
+        (
+            httpx.Response(200, content=b"\xff\n" * 9, headers={"content-type": "application/octet-stream"}),
+            "the file isn't UTF-8 text.",
+        ),
+        (httpx.ConnectError("refused"), ""),
+        # A proxy's or a gateway's 404 as an HTML page, where Aristotle's is JSON.
+        (httpx.Response(404, html="<html><title>404 Not Found</title></html>"), "Error: request "),
+    ],
+    ids=["unpublished", "not_utf8", "unreachable", "a_proxys_html_404"],
+)
+def test_property_shows_a_conversation_s_property_without_a_statement_it_cannot_read(
+    api_server, capsys, caplog, served, warned
+):
+    retries = [served] * api_request.RETRY_ATTEMPTS if isinstance(served, Exception) else [served]
+    requests = api_server(project(), snapshot("idle", index=4), DONE, property_page(stated("proved")), *retries)
+
+    assert run("property", PROJECT_ID, "p-proved") == 0
+
+    assert requests[-1].url.params["file_path"] == "Spec/Queue.lean"
+    record = capsys.readouterr().out.splitlines()
+    assert "Generated:     Spec/Queue.lean" in record
+    assert record[record.index("Lean statement:") + 1] == "-"
+    # Where the file can't be read, nobody takes it that the property has no statement.
+    warnings = [message for message in caplog.messages if message.startswith("WARNING")]
+    if warned is None:
+        assert warnings == []
+    else:
+        [warning] = warnings
+        assert warning.startswith(f"WARNING: The statement in Spec/Queue.lean couldn't be read: {warned}")
 
 
 def test_property_shows_a_dash_for_each_file_a_conversation_s_property_lacks(api_server, capsys):
@@ -2858,6 +3169,18 @@ def test_rename_prints_a_running_conversation_as_running(api_server, capsys):
 
 
 @pytest.mark.usefixtures("status_read")
+def test_share_prints_a_running_conversation_as_running(api_server, capsys):
+    requests = api_server(project(sharing_enabled=2), snapshot())
+
+    assert run("share", PROJECT_ID, "--json") == 0
+
+    shared = json.loads(capsys.readouterr().out)
+    assert shared["visibility"] == "public"
+    assert (shared["status_name"], shared["latest_run_status"]) == ("RUNNING", "IN_PROGRESS")
+    assert paths(requests) == [f"POST /project/{PROJECT_ID}/share", f"GET /projects/{PROJECT_ID}"]
+
+
+@pytest.mark.usefixtures("status_read")
 def test_a_rename_that_went_through_does_not_fail_where_the_conversation_cannot_be_read(api_server, caplog):
     unavailable = [httpx.Response(503, text="Unavailable")] * api_request.RETRY_ATTEMPTS
     requests = api_server(project(description="fifo"), *unavailable)
@@ -2935,6 +3258,31 @@ def test_list_shows_conversations_among_the_other_projects_by_creation_and_pages
     assert page["pagination_key"] is None
     assert requests[-2].url.params["pagination_key"] == "key-mid"
     assert requests[-1].url.params["page_token"] == "token-newest"
+
+
+@pytest.mark.parametrize("flags", [(), ("--json",)])
+def test_list_says_which_conversations_are_public_and_where_aristotle_doesnt_say(api_server, capsys, flags):
+    # Public, private, a value this version doesn't know, and a server that leaves it out.
+    without = [
+        summary(NEWEST, "2026-11-04T00:00:00") | {"visibility": "public"},
+        summary(NEW, "2026-11-03T00:00:00"),
+        summary(MID, "2026-11-02T00:00:00") | {"visibility": "unlisted"},
+        {key: value for key, value in summary(OLD, "2026-11-01T00:00:00").items() if key != "visibility"},
+    ]
+    api_server(
+        httpx.Response(200, json={"projects": [], "pagination_key": None}),
+        httpx.Response(200, json={"projects": without, "next_page_token": None}),
+    )
+
+    assert run("list", *flags) == 0
+
+    out = capsys.readouterr().out
+    if flags:
+        assert [shown["visibility"] for shown in json.loads(out)["projects"]] == ["public", "private", None, None]
+    else:
+        lines = out.splitlines()
+        public = lines[0].index("PUBLIC")
+        assert [line[public:].rstrip() for line in lines[2:]] == ["yes", "-", "?", "?"]
 
 
 def test_list_shows_once_a_project_that_both_lists_hold(api_server, capsys):
@@ -3017,7 +3365,7 @@ def test_list_shows_ids_in_full_for_conversations_which_only_their_full_id_finds
     assert run("list") == 0
 
     row = capsys.readouterr().out.splitlines()[2].split()
-    assert (row[0], row[-2], row[-1]) == (NEW, "IDLE", "PAUSED")
+    assert (row[0], row[-3], row[-2], row[-1]) == (NEW, "IDLE", "PAUSED", "-")
 
 
 @pytest.mark.parametrize("answer", [NOT_OFFERED, httpx.Response(200, json={"projects": [], "next_page_token": None})])

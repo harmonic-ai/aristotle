@@ -16,7 +16,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import pydantic
 
@@ -24,6 +24,7 @@ from aristotlelib import local_file_utils, progress_utils
 from aristotlelib.agent_task import TERMINAL_STATUSES, AgentTask, TaskStatus, ending_notice, follow_hint
 from aristotlelib.api_request import MEMBER_SCOPE, AristotleAPIError
 from aristotlelib.aristotle_object import AristotleObject
+from aristotlelib.ci import statements
 from aristotlelib.cli.api_action import (
     REJECTED_PAGINATION_KEY,
     interrupted_save_hint,
@@ -52,6 +53,7 @@ from aristotlelib.conversation_models import (
     ProjectOutOfCreditsEvent,
     ProjectPropertyEvent,
     ProjectQuestionEvent,
+    ProjectRefutation,
     ProjectStatusEvent,
     ProjectSubagentEvent,
 )
@@ -297,19 +299,38 @@ async def _state(
     return task, questions, stated_at
 
 
+def _evidence(refutation: ProjectRefutation | None) -> DeclarationEvidence:
+    """How ``refutation`` shows a property false, by the kinds of evidence its list contains, whatever else it holds:
+    UNKNOWN where it holds neither kind this version knows, or the server doesn't say."""
+    kinds = [] if refutation is None else refutation.evidence
+    counterexample, negation_proved = "counterexample" in kinds, "negation_proved" in kinds
+    if counterexample and negation_proved:
+        return DeclarationEvidence.BOTH
+    if counterexample:
+        return DeclarationEvidence.COUNTEREXAMPLE
+    if negation_proved:
+        return DeclarationEvidence.NEGATION_PROVED
+    return DeclarationEvidence.UNKNOWN
+
+
 async def _declarations(project: Conversation, stated_at: dict[str, tuple[datetime, datetime]]) -> list[Declaration]:
     """``project``'s properties and definitions, in the order of Conversation.get_properties(), each first and last
     stated when ``stated_at`` says, or at the project's start."""
     project_id = str(project.project_id)
+    # As as_project() reads how its work stands. A paused run hasn't ended either: its properties aren't final.
+    run: Literal["running", "paused"] | None = (
+        "running" if project.status == "running" else "paused" if run_status(project) == TaskStatus.PAUSED else None
+    )
     declarations = []
     for stated in await project.get_properties():
-        sources = [linked for linked in stated.files if linked.kind == "source"]
-        # A file of another kind, such as a public specification, shows as an artifact does.
-        artifacts = [linked.file.path for linked in stated.files if linked.kind != "source"]
+        spec = next((linked for linked in stated.files if linked.kind == "spec"), None)
+        source = next((linked for linked in stated.files if linked.kind == "source"), None)
+        disproofs = [linked.file.path for linked in stated.files if linked.kind == "disproof"]
+        # A file of another kind, such as a counterexample, shows as an artifact does.
+        artifacts = [linked.file.path for linked in stated.files if linked.kind not in ("spec", "source", "disproof")]
         created_at, last_updated = stated_at.get(stated.property_id, (project.created_at, project.created_at))
+        refutation = stated.refutation
         # Unvalidated: its description is plain text.
-        # shortcut: a refutation's evidence reads as UNKNOWN and its message is dropped, read ``stated.refutation``
-        # when the CLI should show how a property was refuted.
         declaration = Declaration.model_construct(
             project_id=project_id,
             declaration_id=stated.property_id,
@@ -320,23 +341,92 @@ async def _declarations(project: Conversation, stated_at: dict[str, tuple[dateti
             # A definition is in progress forever, as the other projects' are.
             status=_PROPERTY_STATUSES.get(stated.status, DeclarationStatus.IN_PROGRESS),
             failure_reason=_UNRESOLVED_REASONS.get(stated.unresolved_reason or ""),
-            evidence=DeclarationEvidence.UNKNOWN if stated.status == "refuted" else None,
-            filename=artifacts[0] if artifacts else "",
-            source_file=sources[0].file.path if sources else None,
-            source_anchor=sources[0].anchor if sources else None,
+            evidence=_evidence(refutation) if stated.status == "refuted" else None,
+            evidence_message=None if refutation is None else refutation.message,
+            filename="" if spec is None else spec.file.path,
+            source_file=None if source is None else source.file.path,
+            source_anchor=None if source is None else source.anchor,
             description=stated.description,
             artifact_paths=artifacts,
+            disproof_paths=disproofs,
             # A definition has no priority, whatever the server sends.
             priority=None if stated.status == "definition" else stated.priority,
             priority_reason=None if stated.status == "definition" else stated.priority_reason,
             created_at=created_at,
             last_updated=last_updated,
         )
-        spec = next((linked for linked in stated.files if linked.kind == "spec"), None)
-        if spec is not None and spec.line_range is not None and spec.file.path == declaration.filename:
+        if spec is not None and spec.line_range is not None:
             declaration._lean_lines = (spec.line_range.start_line, spec.line_range.end_line)
+        declaration._run = run
         declarations.append(declaration)
     return declarations
+
+
+async def with_statement(project: Project, declaration: Declaration) -> Declaration:
+    """``declaration``, one of ``project``'s, with the lines its public specification cites as its ``lean_code``, as
+    the project last published that file, which can lag the property while Aristotle works; as it is where it has its
+    Lean text already or cites no lines, or the project has no such file, or the file has no such lines or they aren't
+    one whole declaration, as `aristotle ci setup` checks them, since a file that lags can hold other text there; and
+    as it is, with a warning that says why, where the file can't be read. Where the project's run was going or paused
+    as ``declaration`` was read, a warning says that the file can lag the property, whether its lines show or not, or
+    that the download found no such file; otherwise, where the file was read, one says why its lines don't show.
+    That reading, not ``project``'s status, says how the run stands: a listed record of a conversation says IDLE.
+
+    A conversation's declarations leave ``lean_code`` empty: each would take a download, and `aristotle ci` reads the
+    lines itself, from the files it downloads anyway."""
+    lines = declaration._lean_lines
+    if declaration.lean_code or lines is None:
+        return declaration
+    file = declaration.filename
+    text = None
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            async for _, saved in project.save_files([file], folder):
+                text = None if saved is None else statements.normalized(saved.read_bytes())
+    except UnicodeDecodeError:
+        logging.warning(f"WARNING: The statement in {file} couldn't be read: the file isn't UTF-8 text.")
+        return declaration
+    except (AristotleAPIError, OSError, ValueError) as e:
+        # So the property still shows, without its statement, and nobody takes it that it has none.
+        logging.warning(f"WARNING: The statement in {file} couldn't be read: {e}")
+        return declaration
+    code = None if text is None else _declaration_at(text, lines)
+    first, last = lines
+    if declaration._run is not None:
+        working = "Aristotle is still working" if declaration._run == "running" else "Aristotle's run is paused"
+        if text is None:
+            # Usually the project hasn't published the file yet, but any 404 that isn't an HTML page lands here, a
+            # gateway's plain-text one included, so this says what the download saw rather than why.
+            logging.warning(f"WARNING: {working}, and the download found no {file}, so no Lean statement shows.")
+        elif code is None:
+            logging.warning(
+                f"WARNING: {working}, and {file} as last published has no whole declaration at lines {first} to "
+                f"{last} yet, so no Lean statement shows: the file can lag the property."
+            )
+        else:
+            logging.warning(
+                f"WARNING: {working}, so the Lean statement is lines {first} to {last} of {file} as last published, "
+                "which can lag the property and may not hold its statement yet."
+            )
+    elif code is None and text is not None:
+        if statements.cited_lines(text, lines) is None:
+            logging.warning(f"WARNING: {file} has no lines {first} to {last}, so no Lean statement shows.")
+        else:
+            logging.warning(
+                f"WARNING: Lines {first} to {last} of {file} aren't one whole declaration whose text the file holds "
+                "only once, as `aristotle ci setup` checks a statement, so no Lean statement shows."
+            )
+    return declaration if code is None else declaration.model_copy(update={"lean_code": code})
+
+
+def _declaration_at(text: str, lines: tuple[int, int]) -> str | None:
+    """``lines``, the first and last, 1-based, of ``text``, Lean, where they are one whole declaration, as
+    `aristotle ci setup` checks them; else None."""
+    code = statements.cited_lines(text, lines)
+    declared = None if code is None else statements.declared_at(text, *lines)
+    if code is None or declared is None or not statements.whole_declaration(text, code, declared):
+        return None
+    return code
 
 
 async def read(project_id: str, read_only: bool = False) -> tuple[AgentTask, list[Question]]:

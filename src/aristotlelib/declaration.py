@@ -7,7 +7,7 @@ import logging
 import re
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pydantic
@@ -133,6 +133,9 @@ class Declaration(pydantic.BaseModel):
     """Plain text; the server's HTML escaping is undone on validation."""
     artifact_paths: list[str] = []
     """Paths in the project of the files Aristotle linked to it, such as a counterexample's trace; a null reads as []."""
+    disproof_paths: list[str] = []
+    """Paths in the project of the Lean proofs of a conversation's property's negation, which the web app shows as its
+    proof of negation; empty for any other declaration."""
     coverage: DeclarationCoverage | None = None
     """The proof coverage of a proved property, as Aristotle last measured its proofs; null for any other, when it
     wasn't measured, and from a server that doesn't send it."""
@@ -148,6 +151,9 @@ class Declaration(pydantic.BaseModel):
     # The first and last line, 1-based, of the declaration in ``filename`` that states a conversation's property in Lean,
     # which the project gives instead of ``lean_code``; None for any other.
     _lean_lines: tuple[int, int] | None = pydantic.PrivateAttr(default=None)
+    # How a conversation's run stood as its properties were read, while the files it published can lag them: going or
+    # paused; None once it ended, and for any other project's. The project's own record says neither.
+    _run: Literal["running", "paused"] | None = pydantic.PrivateAttr(default=None)
 
     @pydantic.model_validator(mode="before")
     @classmethod

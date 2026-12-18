@@ -6,6 +6,66 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [3.10.0] - 2026-12-18
+
+### Added
+
+- `aristotle share <project>` makes a project public and prints its link, and `aristotle unshare <project>` makes it
+  private again, as Share does in the web app. Anyone with a public project's link can view and download it, signed in
+  or not, and only you can change it. On a teammate's project, each says whose it is and exits 4. Where Aristotle's
+  answer says the project is private after `share`, or public after `unshare`, the command says so and exits 4; where
+  the answer doesn't say, it warns and exits 0. `aristotle list` has a PUBLIC column: `yes`, `-` for private, or `?`
+  where Aristotle doesn't say. A project's JSON, from `list --json`, `share --json` and the rest, carries `visibility`:
+  `public`, `private`, or `null` from a server that doesn't say or a value this version doesn't know. In Python,
+  `Project.set_visibility_by_id()` and `Project.set_visibility()` do the same, `Project.visibility` reads it, and each
+  project of `Conversation.list_projects()` has its `visibility` too. (#431)
+
+### Changed
+
+- For a conversation project, `artifact_paths` in `properties --json`, `show --json`, `submit --json`,
+  `continue --json` and `Project.get_declarations()` no longer holds a property's public specification or the proof of
+  its negation, as the web app's list of artifacts doesn't. The proof of the negation is in a new `disproof_paths`, on
+  each declaration and on each property of `show --json`, `submit --json` and `continue --json`. The specification is
+  the declaration's `filename`, which those commands' properties don't have, so their output no longer gives its path.
+  `aristotle ci` lists a refuted property's proof of negation under `Proof of negation`, before its other files under
+  `Artifacts`, in the console, GitHub and JUnit reports, and no longer lists the specification. A manifest's `lean`
+  property that Aristotle linked to no specification, only to files such as a reproducer, is reported on the committed
+  statement: a refuted one fails as `refuted`, with those files, and one Aristotle says doesn't build fails as
+  `statement doesn't build`. Before, each failed as `not the committed statement`, as if Aristotle had registered it in
+  the reproducer. One the manifest expects refuted still fails as `not the committed statement` unless Aristotle says it
+  doesn't build, since a pass has to rest on the committed statement. The exit code doesn't change. `ci setup --from`
+  reads such an entry the same way, so for one that doesn't build it now notes that Aristotle reports its statement
+  doesn't build and warns that `aristotle ci` fails on it. Before, it only quoted Aristotle's description and didn't
+  warn. (#436, #443)
+
+### Fixed
+
+- `aristotle property` shows a conversation project's property with its Lean statement: the lines of the public
+  specification that state it, as the project last published that file. While Aristotle works, that file can lag the
+  property, so `property` shows `-` where those lines aren't one whole declaration. Where the file can't be downloaded,
+  or isn't UTF-8 text, it says why on stderr and shows `-`. Otherwise, while a run is going or paused, it warns on
+  stderr that the file can lag, whether the statement shows or not, or that the download found no such file;
+  after a run, where the file lacks those lines or they aren't one whole declaration found once in it, a warning on
+  stderr says so, and a project that doesn't hold the file shows `-` with no warning. `Generated` names that
+  specification, or `-` for a property without one, where it named the first file Aristotle linked to the property, such
+  as a reproducer. A refuted property shows its kind of evidence, `COUNTEREXAMPLE`, `NEGATION_PROVED` or `BOTH`, and
+  under `Refutation evidence` the explanation Aristotle wrote, where it showed `UNKNOWN` and no explanation. The proof
+  of a property's negation shows as `Proof of negation`, as the web app labels it, before `Artifacts`, and the download
+  command after them gets both. `property --json` gives the statement as `lean_code`. `properties --json`,
+  `show --json`, `submit --json`, `continue --json` and `Project.get_declarations()` give the evidence and
+  `evidence_message`; `properties --json` and `Project.get_declarations()` leave a conversation project's `lean_code`
+  null, as each statement takes a download. In the SDK, each of `Conversation.get_properties()`'s properties has its
+  `refutation`. (#436, #443)
+- A file download that a proxy or a gateway answers with a 404 of its own, an HTML page where Aristotle's is JSON,
+  reads as the refused request it is, as a proxy's 403 does:
+  `request blocked by a proxy (404 Not Found, via proxy.example.com)`, or `request refused (404 Not Found)` where no
+  proxy is set. `download --artifact` stops there and prints no `--json` result, `aristotle ci` stops before its
+  report, and `aristotle ci setup` writes nothing, each exiting 4. Before, each took it for a file the project doesn't
+  have: `download --artifact` said the project had no such file, `aristotle ci` didn't compare it with the committed
+  version, so a build could pass on a file the run changed, and `aristotle ci setup` wrote the manifest as if the
+  project didn't hold it. A 404 of Aristotle's still means the project has no file at that path. In the SDK,
+  `Project.save_files()` raises such a 404 as an `AristotleAPIError` where it yielded None. (#444)
+
 ## [3.9.0] - 2026-12-17
 
 ### Added

@@ -220,12 +220,24 @@ class ProjectSummary(BaseModel):
     """Whether the latest prompt finished with work left that the agent could not finish on its own, such as a decision that only the user can make or code it could not translate. The agent marked its goal `blocked`, and its last message says what remains. False until the prompt finishes (`unresolved_reason` is `incomplete`)."""
     has_files: bool
     """Whether the project has published files to download."""
+    visibility: str | None = None
+    """`public` when anyone with the link can read the project, else `private`. Members of an organization that shares projects can read a `private` project too. More values can come, so treat a value you do not know as not public."""
     owner: APIProjectOwner | None = None
     """Who created the project."""
     read_only: bool | None = None
     """Whether someone else owns the project, so the viewer can only read it."""
     can_archive: bool | None = None
     """Whether the viewer may archive, unarchive or delete the project: its owner, or an admin of an organization that shares projects."""
+
+
+class ProjectRefutation(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    evidence: list[str]
+    """The kinds of evidence: a concrete `counterexample`, a formal proof of the negation (`negation_proved`), or both, with `counterexample` first. Check whether the list contains a kind."""
+    message: str
+    """The explanation of the evidence that the agent wrote for the user."""
 
 
 class ProjectDatedProperty(BaseModel):
@@ -245,6 +257,8 @@ class ProjectDatedProperty(BaseModel):
     """How the prompt ended, for an `unresolved` property: stopped (`canceled`), stopped while paused at a credit check-in (`stopped_at_check_in`), finished (`incomplete`), at a usage limit (`out_of_budget`), or by an error (`system_error`). `incomplete` for a finalized property, however the prompt ended."""
     files: list[ProjectPropertyFile]
     """The published files of the property: the public specification first, then the source, the proof of its negation, and the artifacts in the agent's order. Leaves out each file the project has not published. Each read checks publication, so a publish can add a file with no property event: read the project again after a `file` event. Show a `kind` you do not know as a plain file."""
+    refutation: ProjectRefutation | None = None
+    """Why the property is false. Set exactly when `status` is `refuted`, and null otherwise."""
     finalized: bool | None = None
     """Whether the agent completed the work that the property belongs to, after which it cannot change the property. Completion needs a check to pass that builds the Lean proof of each `proved` property, and of the negation of each `refuted` one whose evidence lists `negation_proved`, and rejects `sorry` and axioms it does not allow. It does not check a counterexample. Until then, and if the prompt ends first, no such check backs `status`, and the agent can still revise or withdraw the property. No event says when a property becomes finalized, so read the project again."""
     priority: str | None = None
@@ -278,6 +292,8 @@ class ProjectProperty(BaseModel):
     """How the prompt ended, for an `unresolved` property: stopped (`canceled`), stopped while paused at a credit check-in (`stopped_at_check_in`), finished (`incomplete`), at a usage limit (`out_of_budget`), or by an error (`system_error`). `incomplete` for a finalized property, however the prompt ended."""
     files: list[ProjectPropertyFile]
     """The published files of the property: the public specification first, then the source, the proof of its negation, and the artifacts in the agent's order. Leaves out each file the project has not published. Each read checks publication, so a publish can add a file with no property event: read the project again after a `file` event. Show a `kind` you do not know as a plain file."""
+    refutation: ProjectRefutation | None = None
+    """Why the property is false. Set exactly when `status` is `refuted`, and null otherwise."""
 
 
 class ProjectPropertyEvent(BaseModel):
@@ -326,6 +342,8 @@ class Project(BaseModel):
     """The credit check-in the prompt is paused at. Set while `pause_reason` is `credit_check_in`, for a viewer who may see what the project spent."""
     has_files: bool
     """Whether the project has published files to download."""
+    visibility: str | None = None
+    """`public` when anyone with the link can read the project, else `private`. Members of an organization that shares projects can read a `private` project too. More values can come, so treat a value you do not know as not public."""
     questions: list[ProjectDatedQuestion]
     properties: list[ProjectDatedProperty] | None = None
     index: int

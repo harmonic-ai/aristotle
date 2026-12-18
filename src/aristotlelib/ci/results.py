@@ -280,22 +280,41 @@ class PropertyResult:
             return self.declaration.description
         return self.requested
 
+    def _refuting(self) -> Declaration | None:
+        """The declaration of a property that fails as refuted, whose linked files the reports list; None for any
+        other, such as a ``lean`` one with a statement_failure."""
+        if self.declaration is None or self.statement_failure is not None or not (self.failed and self.refuted):
+            return None
+        return self.declaration
+
     @property
     def artifact_paths(self) -> list[str]:
-        """The files Aristotle linked to a property that fails as refuted, such as its counterexample's trace; none
-        for any other, such as a ``lean`` one with a statement_failure."""
-        if self.declaration is None or self.statement_failure is not None or not (self.failed and self.refuted):
-            return []
-        return self.declaration.artifact_paths
+        """The files Aristotle linked to a property that fails as refuted, such as its counterexample's trace, other
+        than the proofs of its negation, which disproof_paths holds; none for any other property."""
+        refuting = self._refuting()
+        return [] if refuting is None else refuting.artifact_paths
+
+    @property
+    def disproof_paths(self) -> list[str]:
+        """The proofs of its negation that Aristotle linked to a property that fails as refuted; none for any other
+        property."""
+        refuting = self._refuting()
+        return [] if refuting is None else refuting.disproof_paths
 
 
 def artifact_lines(result: PropertyResult) -> list[str]:
-    """``result``'s artifact_paths under "Artifacts:", one a line, each kept to it by on_one_line(), then the command
-    that downloads them, as download_artifacts_hint() gives it; none without."""
-    if result.declaration is None or not result.artifact_paths:
+    """``result``'s disproof_paths under "Proof of negation:", as the web app labels them, and its artifact_paths under
+    "Artifacts:", one a line, each kept to it by on_one_line(), then the command that downloads them all, as
+    download_artifacts_hint() gives it; none without."""
+    linked = result.disproof_paths + result.artifact_paths
+    if result.declaration is None or not linked:
         return []
-    hint = download_artifacts_hint(result.declaration.project_id, result.artifact_paths) or ""
-    return ["Artifacts:", *(f"  {on_one_line(path)}" for path in result.artifact_paths), *hint.splitlines()]
+    lines = []
+    for label, paths in (("Proof of negation:", result.disproof_paths), ("Artifacts:", result.artifact_paths)):
+        if paths:
+            lines.extend([label, *(f"  {on_one_line(path)}" for path in paths)])
+    hint = download_artifacts_hint(result.declaration.project_id, linked) or ""
+    return [*lines, *hint.splitlines()]
 
 
 def _reported_properties(declarations: list[Declaration]) -> list[Declaration]:

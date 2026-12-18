@@ -197,21 +197,30 @@ def namespace_at(text: str, line: int) -> str | None:
     return ".".join(part for part in scopes if part)
 
 
-def cited(text: str, lines: tuple[int, int]) -> tuple[str, str] | None:
-    """The Lean text of ``lines``, the first and last, 1-based, of ``text``, as a conversation's property cites its
-    statement, and the name the declaration there gives in full, with the namespace around it; None where ``text`` has
-    no such lines, as another version of the file has, or declared_at() or namespace_at() is unsure of the name."""
+def cited_lines(text: str, lines: tuple[int, int]) -> str | None:
+    """The text of ``lines``, the first and last, 1-based, of ``text``, as a conversation's property cites its
+    statement; None where ``text`` has no such lines, as another version of the file has."""
     first, last = lines
     held = text.removesuffix("\n").split("\n")
     if not 1 <= first <= last <= len(held):
         return None
-    declared = declared_at(text, first, last)
-    namespace = namespace_at(text, first)
+    return "\n".join(held[first - 1 : last])
+
+
+def cited(text: str, lines: tuple[int, int]) -> tuple[str, str] | None:
+    """The Lean text of ``lines`` in ``text``, as cited_lines() gives it, and the name the declaration there gives in
+    full, with the namespace around it; None where cited_lines() gives none, or declared_at() or namespace_at() is
+    unsure of the name."""
+    code = cited_lines(text, lines)
+    if code is None:
+        return None
+    declared = declared_at(text, *lines)
+    namespace = namespace_at(text, lines[0])
     if declared is None or namespace is None:
         return None
     rooted = declared.startswith("_root_.")
     name = declared.removeprefix("_root_.") if rooted or not namespace else f"{namespace}.{declared}"
-    return "\n".join(held[first - 1 : last]), name
+    return code, name
 
 
 def whole_declaration(text: str, snippet: str, identifier: str) -> bool:

@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from aristotlelib import api_request, local_file_utils
@@ -4144,6 +4145,53 @@ async def test_from_writes_nothing_when_a_statement_file_cannot_be_downloaded(re
         f"The files of project {PROJECT_ID}'s Lean statements couldn't be downloaded, so nothing was written: "
         "Aristotle is unavailable.\nOnce that is fixed, run it again with:"
     )
+
+
+@pytest.mark.parametrize(
+    ("answer", "code"),
+    [
+        (httpx.Response(404, json={"detail": "Not Found"}), EXIT_SUCCESS),
+        # A proxy's or a gateway's 404 as an HTML page, where Aristotle's is JSON.
+        (httpx.Response(404, html="<html><title>404 Not Found</title></html>"), EXIT_NOT_FOUND),
+    ],
+    ids=["Aristotle's 404", "a proxy's HTML 404"],
+)
+async def test_from_takes_a_file_the_project_lacks_as_missing_but_writes_nothing_at_a_proxys_html_404_on_one(
+    repo: Path, api_server, caplog, answer: httpx.Response, code: int
+):
+    def published(request: httpx.Request) -> httpx.Response:
+        path = request.url.params["file_path"]
+        if path == "Spec/Setup.lean":
+            return answer
+        content = PUBLISHED[path].encode()
+        return httpx.Response(200, content=content, headers={"content-type": "application/octet-stream"})
+
+    requests = api_server(published, published)
+    args, action = _parse(["setup", "--from", PROJECT_ID])
+    assert action.preflight(args) is None
+    with (
+        patch.object(Project, "from_id", AsyncMock(return_value=_project())),
+        patch.object(Project, "get_tasks", AsyncMock(return_value=([_task()], None))),
+        patch.object(Project, "get_declarations", AsyncMock(return_value=[_stating()])),
+        caplog.at_level(logging.ERROR, logger="aristotle"),
+    ):
+        assert await action.run_action(args) == code
+
+    assert [request.url.params["file_path"] for request in requests] == list(STATEMENT_FILES)
+    if code == EXIT_SUCCESS:
+        [written] = manifest.load(repo / "aristotle.toml").properties
+        assert written.kind == manifest.Kind.NATURAL_LANGUAGE
+        assert "imports Spec/Setup.lean, which the project doesn't hold" in (repo / "aristotle.toml").read_text(
+            encoding="utf-8"
+        )
+    else:
+        assert not (repo / "aristotle.toml").exists()
+        assert not (repo / "Spec").exists()
+        assert caplog.messages[-1].startswith(
+            f"The files of project {PROJECT_ID}'s Lean statements couldn't be downloaded, so nothing was written: "
+            "Error: request "
+        )
+        assert "404 Not Found" in caplog.messages[-1] and "proxy" in caplog.messages[-1]
 
 
 async def test_a_setup_run_writes_a_lean_property_for_a_statement_it_published(repo: Path):

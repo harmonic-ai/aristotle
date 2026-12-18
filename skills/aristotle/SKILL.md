@@ -7,7 +7,7 @@ description: Formally verify code with Harmonic's Aristotle, through its hosted 
 
 Aristotle formally verifies code. You state a property in plain language, or name an assertion or a function in the
 code, and Aristotle either proves it or finds a counterexample. You reach it through Aristotle's hosted MCP server,
-which the Aristotle plugin connects, or through the `aristotle` CLI. This skill targets **aristotlelib 3.9.0**. Its
+which the Aristotle plugin connects, or through the `aristotle` CLI. This skill targets **aristotlelib 3.10.0**. Its
 CLI commands are for POSIX shells; in Windows PowerShell, read [references/windows.md](references/windows.md) first.
 
 ## The MCP or the CLI
@@ -215,6 +215,8 @@ under [Keeping aristotle.toml current](#keeping-aristotletoml-current)). To stop
 Never delete a project the user didn't ask you to delete. `--yes` skips the prompt, so you ask in its place: tell the
 user the project's id and name (its `description` in `aristotle show <project> --json`), and wait for their yes
 before running `aristotle delete <full project-id> --yes`, which can't be undone.
+Never make a project public the user didn't ask you to: once `aristotle share <project>` runs, anyone with its link
+can view and download its code and results, and `aristotle unshare <project>` can't take back what they saved.
 
 Where `timeout` is missing (exit 127; on macOS it may be `gtimeout`, from `brew install coreutils`), start the run
 with `--json` in place of `--non-interactive`, and without `timeout` or `--destination`, so it returns once the run
@@ -326,9 +328,12 @@ first.
 wrote. Extract them into a scratch directory and compare. Never unpack them over the user's files.
 
 When a refutation has a counterexample, its `artifact_paths` identify files such as a waveform or a testbench that
-reproduces it. Fetch them with `aristotle download <id> --artifact <path> --destination <out>/artifacts`, with
-`--artifact` once for each path. They arrive without execute permission. A script among them is code Aristotle
-wrote: read it before you run it, with the interpreter its `#!` line names, such as `bash`.
+reproduces it. On a conversation project, the Lean proof of a property's negation (`NEGATION_PROVED` or `BOTH`) is in
+`disproof_paths` instead, which `aristotle property` lists as `Proof of negation`; where results have no
+`disproof_paths`, as from an older CLI, it's among `artifact_paths`. Fetch them with
+`aristotle download <id> --artifact <path> --destination <out>/artifacts`, with `--artifact` once for each path.
+They arrive without execute permission. A script among them is code Aristotle wrote: read it before you run it, with
+the interpreter its `#!` line names, such as `bash`.
 
 When you report, remember that a proof is only as strong as its statement. Compare each `description` with what the
 user asked for, and say when it is weaker, for example because of an extra assumption or a narrower range.

@@ -35,6 +35,7 @@ from aristotlelib.cli.command.property import PropertyAction
 from aristotlelib.cli.command.questions import QuestionsAction
 from aristotlelib.cli.command.rename import RenameAction
 from aristotlelib.cli.command.review import ReviewAction
+from aristotlelib.cli.command.share import ShareAction, UnshareAction
 from aristotlelib.cli.command.show import ShowAction
 from aristotlelib.cli.command.submit import SubmitAction
 from aristotlelib.cli.command.tasks import TasksAction
@@ -70,6 +71,8 @@ def test_action_classes_returns_all_actions_in_priority_order():
         TasksAction,  # 70
         QuestionsAction,  # 75
         CancelAction,  # 80
+        ShareAction,  # 83
+        UnshareAction,  # 84
         RenameAction,  # 85
         DeleteAction,  # 86
         ArchiveAction,  # 87

@@ -2803,6 +2803,22 @@ async def test_a_file_the_project_lacks_yields_none_and_the_rest_are_still_saved
     assert sorted(p.name for p in (tmp_path / "sim").iterdir()) == ["cex.log", "cex.vcd"]
 
 
+async def test_a_404_that_comes_as_an_html_page_is_raised_and_no_later_file_is_asked_for(api_server, tmp_path: Path):
+    # A proxy's or a gateway's 404 as an HTML page, where Aristotle's is JSON.
+    proxied = httpx.Response(404, html="<html><title>404 Not Found</title></html>")
+    requests = api_server(_file(b"vcd"), proxied)
+    files = _project_with_artifacts().save_files(["sim/cex.vcd", "sim/cex_tb.sv", "sim/cex.log"], tmp_path)
+
+    assert await files.__anext__() == ("sim/cex.vcd", tmp_path / "sim" / "cex.vcd")
+    with pytest.raises(api_request._IntermediaryError) as raised:
+        await files.__anext__()
+
+    assert raised.value.status_code == 404
+    assert "404 Not Found" in str(raised.value)
+    assert len(requests) == 2
+    assert [p.name for p in (tmp_path / "sim").iterdir()] == ["cex.vcd"]
+
+
 async def test_a_project_the_key_cannot_see_is_not_found(api_server, tmp_path: Path):
     api_server(httpx.Response(403, json={"detail": "Forbidden"}))
 
@@ -9129,3 +9145,80 @@ async def test_a_subclass_lists_instances_of_itself(listing, answer, kind, api_s
 
     items = listed[0] if isinstance(listed, tuple) else listed
     assert [type(item) for item in items] == [kind]
+
+
+@pytest.mark.parametrize(
+    ("answer", "visibility"),
+    [
+        ({"sharing_enabled": 2}, "public"),
+        ({"sharing_enabled": 1}, "private"),
+        ({"sharing_enabled": 9}, None),
+        ({"sharing_enabled": True}, None),
+        ({"visibility": "public"}, "public"),
+        ({"visibility": "unlisted"}, None),
+        ({}, None),
+    ],
+)
+def test_a_projects_visibility_is_read_from_its_sharing_setting_and_round_trips(answer, visibility):
+    fields = {
+        "project_id": "1b4e28ba-2fa1-11d2-883f-0016d3cca427",
+        "status": 2,
+        "created_at": "2024-01-01T00:00:00",
+        "last_updated": "2024-01-01T01:00:00",
+        "description": None,
+        "has_input": False,
+        "has_files": False,
+    }
+    project = Project.model_validate({**fields, **answer})
+    assert project.visibility == visibility
+    dumped = project.model_dump(mode="json", by_alias=True)
+    assert dumped["visibility"] == visibility
+    assert Project.model_validate(dumped).visibility == visibility
+
+
+async def test_set_visibility_by_id_refuses_a_visibility_it_doesnt_know_before_sending_anything():
+    with pytest.raises(ValueError, match="'public' or 'private'"):
+        await Project.set_visibility_by_id("1b4e28ba-2fa1-11d2-883f-0016d3cca427", "secret")  # type: ignore[arg-type]
+
+
+SHARED_ID = "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
+
+
+def _shared(sharing_enabled: int, **fields) -> dict:
+    return {
+        "project_id": SHARED_ID,
+        "status": 2,
+        "created_at": "2024-01-01T00:00:00",
+        "last_updated": "2024-01-01T01:00:00",
+        "description": "Prove the queue is FIFO",
+        "has_input": False,
+        "has_files": False,
+        "sharing_enabled": sharing_enabled,
+        **fields,
+    }
+
+
+async def test_set_visibility_sends_the_sharing_setting_and_updates_the_instance_from_the_reply(api_server):
+    project = Project.model_validate(_shared(1, description="Old name"))
+    sent = api_server(httpx.Response(200, json=_shared(2)))
+
+    await project.set_visibility("public")
+
+    (request,) = sent
+    assert (request.method, request.url.path) == ("POST", f"/api/v{api_request.API_VERSION}/project/{SHARED_ID}/share")
+    assert json.loads(request.content) == {"sharing_enabled": 2}
+    # Updated from the reply, not only the field asked for.
+    assert (project.visibility, project.description) == ("public", "Prove the queue is FIFO")
+
+
+async def test_set_visibility_of_a_conversation_tries_to_read_how_its_work_stands_and_keeps_the_reply_where_it_cant(
+    api_server,
+):
+    api_server(httpx.Response(200, json=_shared(2, conversation=True)))
+    from_id = AsyncMock(side_effect=AristotleAPIError("API request failed with status 503", status_code=503))
+
+    with patch("aristotlelib.conversation.Conversation.from_id", from_id):
+        project = await Project.set_visibility_by_id(SHARED_ID, "public")
+
+    from_id.assert_awaited_once_with(SHARED_ID)
+    assert (project.visibility, project.conversation) == ("public", True)
